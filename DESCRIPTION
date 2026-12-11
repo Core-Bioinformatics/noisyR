@@ -1,12 +1,12 @@
 Package: noisyr
 Type: Package
 Title: Noise Quantification in High Throughput Sequencing Output
-Version: 1.2.0
+Version: 2.0.0.9000
 Authors@R: c(
-            person("Ilias", "Moutsopoulos", , "im383@cam.ac.uk", c("aut", "cre")),
-            person("Irina", "Mohorianu", , "iim22@cam.ac.uk", role = c("aut","ctb")),
-            person("Hajk-Georg", "Drost", , "hajk-georg.drost@tuebingen.mpg.de", role="ctb"),
-            person("Elze", "Lauzikaite", , "el523@cam.ac.uk", role = "ctb")
+            person("Ilias", "Moutsopoulos", email = "im383@cam.ac.uk", role = c("aut", "cre")),
+            person("Irina", "Mohorianu", email = "iim22@cam.ac.uk", role = c("aut", "ctb")),
+            person("Hajk-Georg", "Drost", email = "hajk-georg.drost@tuebingen.mpg.de", role = "ctb"),
+            person("Elze", "Lauzikaite", email = "el523@cam.ac.uk", role = "ctb")
             )
 Maintainer: Ilias Moutsopoulos <im383@cam.ac.uk>
 Description: Quantifies and removes technical noise from high-throughput 
@@ -14,15 +14,15 @@ Description: Quantifies and removes technical noise from high-throughput
         matrix, and one using the alignment BAM files directly.
         Contains several options for every step of the process, as well
         as tools to quality check and assess the stability of output.
-Depends: R (>= 3.1.2)
+Depends: R (>= 3.5.0)
 Imports: 
     utils, 
+    stats,
     grDevices, 
     tibble, 
     dplyr, 
     magrittr, 
     ggplot2,
-    preprocessCore, 
     IRanges, 
     GenomicRanges, 
     Rsamtools,

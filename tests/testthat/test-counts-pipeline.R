@@ -94,3 +94,71 @@ test_that("casting keeps dimnames and works for a single row", {
   expect_equal(dimnames(out), dimnames(x))
   expect_equal(as.vector(out), c(1, 2, 0))
 })
+
+test_that("internal quantile normalisation matches Bolstad tie-aware formula", {
+  # Exact hand-checked odd & even tie blocks matching preprocessCore qnorm_c
+  m <- matrix(
+    c(0, 0, 0, 1, 2, 5,
+      0, 0, 1, 1, 1, 10,
+      0, 2, 2, 2, 2, 20),
+    nrow = 6, ncol = 3,
+    dimnames = list(paste0("g", 1:6), c("S1", "S2", "S3"))
+  )
+  qn <- noisyr:::.quantile_normalise(m)
+  expect_equal(dimnames(qn), dimnames(m))
+  # Sorted column means: row_mean = c(0, 2/3, 1, 4/3, 5/3, 35/3)
+  rm_exp <- c(0, 2 / 3, 1, 4 / 3, 5 / 3, 35 / 3)
+  # Col 1: 3 tied zeros -> rank 2 (odd block -> rm_exp[2])
+  expect_equal(unname(qn[1:3, 1]), rep(rm_exp[2], 3))
+  expect_equal(unname(qn[4:6, 1]), rm_exp[4:6])
+  # Col 2: 2 tied zeros -> rank 1.5 (even block -> 0.5*(rm_exp[1]+rm_exp[2]))
+  expect_equal(unname(qn[1:2, 2]), rep(0.5 * (rm_exp[1] + rm_exp[2]), 2))
+  # Col 2: 3 tied ones -> rank 4 (odd block -> rm_exp[4])
+  expect_equal(unname(qn[3:5, 2]), rep(rm_exp[4], 3))
+  # Col 3: 4 tied twos -> rank 3.5 (even block -> 0.5*(rm_exp[3]+rm_exp[4]))
+  expect_equal(unname(qn[2:5, 3]), rep(0.5 * (rm_exp[3] + rm_exp[4]), 4))
+
+  # Continuous matrix without ties: all columns get identical sorted values
+  set.seed(11)
+  mc <- matrix(stats::rnorm(60), nrow = 20, ncol = 3)
+  qnc <- noisyr:::.quantile_normalise(mc)
+  expect_equal(sort(qnc[, 1]), sort(qnc[, 2]))
+  expect_equal(sort(qnc[, 1]), sort(qnc[, 3]))
+
+  # NA-tolerant path preserves NA positions and finite values elsewhere
+  m_na <- mc
+  m_na[3, 1] <- NA_real_
+  qn_na <- noisyr:::.quantile_normalise(m_na)
+  expect_true(is.na(qn_na[3, 1]))
+  expect_true(all(is.finite(qn_na[!is.na(m_na)])))
+})
+
+test_that("remove_noise_from_matrix keeps matrix dimensions when one gene survives", {
+  m <- matrix(c(1, 1, 100, 1, 2, 120), nrow = 3, ncol = 2,
+              dimnames = list(c("g1", "g2", "g3"), c("S1", "S2")))
+  out <- suppressMessages(remove_noise_from_matrix(m, noise.thresholds = c(50, 50)))
+  expect_true(is.matrix(out))
+  expect_equal(dim(out), c(1L, 2L))
+  expect_equal(rownames(out), "g3")
+})
+
+test_that("get_methods_correlation_distance stays aligned with philentropy", {
+  nms <- get_methods_correlation_distance(names = TRUE)
+  tps <- get_methods_correlation_distance(names = FALSE)
+  expect_equal(length(nms), length(tps))
+  expect_equal(length(nms), 3L + length(philentropy::getDistMethods()))
+})
+
+test_that("plot_expression_similarity renders without errors under ggplot2", {
+  m <- simulate_counts(n.genes = 400, n.samples = 3, seed = 7)
+  es <- suppressMessages(calculate_expression_similarity_counts(m, n.elements.per.window = 40))
+  plots <- plot_expression_similarity(es, show.counts = TRUE, add.threshold = 0.25)
+  expect_length(plots, 6L)
+  tf <- tempfile(fileext = ".pdf")
+  on.exit(unlink(tf), add = TRUE)
+  grDevices::pdf(tf)
+  on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+  for (p in plots) {
+    expect_no_error(suppressWarnings(print(p)))
+  }
+})

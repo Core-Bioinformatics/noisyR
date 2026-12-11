@@ -116,10 +116,7 @@ calculate_noise_threshold_curves <- function(
         base::colSums(expression.matrix)*
         stats::median(base::colSums(expression.matrix))
     }else if(method == "Quantile_normalisation"){
-      expression.matrix.normalised <- preprocessCore::normalize.quantiles(expression.matrix)
-      rownames(expression.matrix.normalised) <- base::rownames(expression.matrix)
-      colnames(expression.matrix.normalised) <- base::colnames(expression.matrix)
-      expression.matrix <- expression.matrix.normalised
+      expression.matrix <- .quantile_normalise(expression.matrix)
     }
     curves$fixed <- noisyr::calculate_first_minimum_density(expression.matrix)
   }
@@ -209,4 +206,67 @@ noise_thresholds_from_curves <- function(curves, similarity.threshold=0.25){
     2^curve$breaks[base::max(base::match(
       v[v<similarity.threshold][base::sum(v<similarity.threshold)], v) + 1, 1)]
   }, base::numeric(1)))
+}
+
+# Bolstad (2003) quantile normalisation matching preprocessCore::normalize.quantiles()
+# (tie-aware midpoint interpolation on average ranks) without the fragile pthread
+# dependency that fails with pthread_create() errno 22 on modern Linux/glibc stacks.
+.quantile_normalise <- function(x) {
+  n <- base::nrow(x)
+  p <- base::ncol(x)
+  if (n == 0L || p == 0L) {
+    return(x)
+  }
+  out <- base::matrix(NA_real_, nrow = n, ncol = p, dimnames = base::dimnames(x))
+  if (!base::anyNA(x)) {
+    sorted <- base::matrix(0, nrow = n, ncol = p)
+    for (j in base::seq_len(p)) {
+      sorted[, j] <- base::sort(x[, j])
+    }
+    row_mean <- base::rowMeans(sorted)
+    for (j in base::seq_len(p)) {
+      r <- base::rank(x[, j], ties.method = "average")
+      lo <- base::as.integer(base::floor(r))
+      hi <- base::as.integer(base::ceiling(r))
+      out[, j] <- 0.5 * (row_mean[lo] + row_mean[hi])
+    }
+    return(out)
+  }
+  # NA-tolerant fallback: interpolate each column's non-NA sorted values onto 1..n
+  grid <- base::seq(0, 1, length.out = n)
+  acc <- base::numeric(n)
+  n_valid_cols <- 0L
+  for (j in base::seq_len(p)) {
+    v <- x[!base::is.na(x[, j]), j]
+    m <- base::length(v)
+    if (m == 0L) next
+    n_valid_cols <- n_valid_cols + 1L
+    if (m == 1L) {
+      acc <- acc + base::rep(v, n)
+    } else if (m == n) {
+      acc <- acc + base::sort(v)
+    } else {
+      acc <- acc + stats::approx(base::seq(0, 1, length.out = m), base::sort(v), xout = grid)$y
+    }
+  }
+  if (n_valid_cols == 0L) {
+    return(out)
+  }
+  row_mean <- acc / n_valid_cols
+  for (j in base::seq_len(p)) {
+    ok <- !base::is.na(x[, j])
+    m <- base::sum(ok)
+    if (m == 0L) next
+    if (m == 1L) {
+      out[ok, j] <- row_mean[1L]
+    } else {
+      r <- base::rank(x[ok, j], ties.method = "average")
+      pos <- (r - 1) / (m - 1) * (n - 1) + 1
+      lo <- base::as.integer(base::floor(pos))
+      hi <- base::as.integer(base::ceiling(pos))
+      frac <- pos - lo
+      out[ok, j] <- (1 - frac) * row_mean[lo] + frac * row_mean[hi]
+    }
+  }
+  out
 }

@@ -40,7 +40,7 @@ plot_expression_similarity <- function(expression.summary,
     sample.names <- base::colnames(expression.matrix)
   }
 
-  x=NULL; y=NULL; median=NULL
+  x=NULL; y=NULL
   if(only.boxplot){log.transform <- TRUE}
   if(log.transform){expression.levels <- base::log2(expression.levels+1)}
   if(base::is.null(min.y) & base::is.null(max.y)){
@@ -87,13 +87,14 @@ plot_expression_similarity <- function(expression.summary,
       plot.id = plot.id + 1
     }
     if(log.transform){
-      n.intervals <- base::ceiling(base::max(df$x))/binsize-1
-      while(base::sum(df$x>(binsize*n.intervals))<last.together){
+      max.x <- base::max(base::ceiling(base::max(df$x, na.rm=TRUE)), binsize)
+      n.intervals <- base::max(base::floor(max.x / binsize) - 1, 0)
+      while(n.intervals > 0 && base::sum(df$x > (binsize * n.intervals), na.rm=TRUE) < last.together){
         n.intervals = n.intervals - 1}
       n.intervals = n.intervals + 1
       breaks <- base::unique(base::c(0,
                                      (1:n.intervals)*binsize,
-                                     base::ceiling(base::max(df$x))))
+                                     max.x))
       x.binned <- base::cut(df$x, breaks, right=FALSE)
       df <- df %>% dplyr::mutate(x.binned=x.binned)
       plot <- ggplot2::ggplot(df) +
@@ -107,9 +108,11 @@ plot_expression_similarity <- function(expression.summary,
       if(show.counts){
         plot <- plot +
           ggplot2::stat_summary(ggplot2::aes(x.binned, y),
-                                fun.data = function(x) return(base::c(y = max.y*1.05,
-                                                                      label = base::length(x))),
-                                geom = "text", fun = median)
+                                fun.data = function(x) base::data.frame(
+                                  y = max.y * 1.05,
+                                  label = base::length(x)
+                                ),
+                                geom = "text")
       }
       if(!base::is.null(add.threshold)){
         plot = plot + ggplot2::geom_hline(yintercept=add.threshold, color="green")

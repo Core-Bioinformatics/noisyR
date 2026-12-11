@@ -52,8 +52,8 @@ remove_noise_from_matrix <- function(
     base::message("    removing noisy genes")
     above.noise.threshold <- base::as.vector(
       base::rowSums(expression.matrix >= threshold.matrix) > 0)
-    expression.matrix.denoised <- expression.matrix.denoised[above.noise.threshold,]
-    threshold.matrix <- threshold.matrix[above.noise.threshold,]
+    expression.matrix.denoised <- expression.matrix.denoised[above.noise.threshold, , drop=FALSE]
+    threshold.matrix <- threshold.matrix[above.noise.threshold, , drop=FALSE]
   }
   if(average.threshold){
     noise.thresholds.mean <- base::mean(noise.thresholds)

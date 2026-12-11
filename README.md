@@ -94,17 +94,16 @@ Transcript approach, on simulated data (2,000 exons, 4 BAM files of 400,000 read
 
 ### CRAN (use *install.packages()*) ###
 * utils
+* stats
 * grDevices
+* parallel
 * tibble
 * dplyr
 * magrittr
 * ggplot2
 * philentropy
-* doParallel
-* foreach
 
 ### Bioconductor (use *BiocManager::install()*) ###
-* preprocessCore
 * IRanges
 * GenomicRanges
 * Rsamtools

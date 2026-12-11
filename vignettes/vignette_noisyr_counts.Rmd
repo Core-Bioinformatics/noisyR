@@ -33,8 +33,7 @@ The **count matrix approach** uses the original, un-normalised count matrix, as 
 
 To install the package, first install all bioconductor dependencies:
 ```{r bioc_install, eval = FALSE}
-packages.bioc <- c("preprocessCore",
-                   "IRanges",
+packages.bioc <- c("IRanges",
                    "GenomicRanges",
                    "Rsamtools")
 new.packages.bioc <- packages.bioc[!(packages.bioc %in% installed.packages()[,"Package"])]
@@ -51,14 +50,14 @@ install.packages("noisyr")
 To install the latest stable version from GitHub, first install CRAN dependencies:
 ```{r github_install, eval = FALSE}
 packages.cran <- c("utils",
+                   "stats",
                    "grDevices",
+                   "parallel",
                    "tibble",
                    "dplyr",
                    "magrittr",
                    "ggplot2",
-                   "philentropy",
-                   "doParallel",
-                   "foreach")
+                   "philentropy")
 new.packages.cran <- packages.cran[!(packages.cran %in% installed.packages()[,"Package"])]
 if(length(new.packages.cran))
   install.packages(new.packages.cran)

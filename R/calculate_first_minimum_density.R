@@ -51,21 +51,28 @@ calculate_first_minimum_density = function(mat, log.transform=TRUE, adjust=2, ma
     if(!something.is.wrong){
       xmain <- dens$x[i:length(dens$x)]
       ymain <- dens$y[i:length(dens$x)]
-      secondmax <- xmain[ymain==base::max(ymain)]
-      firstmin <- xmain[ymain==base::min(ymain[xmain<secondmax])]
-      if(makeplots){
-        x=NULL; y=NULL
-        print(ggplot2::ggplot(data=base::data.frame("x"=dens$x, "y"=dens$y)) +
-                ggplot2::theme_minimal() +
-                ggplot2::geom_line(mapping=ggplot2::aes(x=x, y=y)) +
-                ggplot2::geom_vline(xintercept=firstmin, color="blue"))
+      secondmax <- xmain[base::which.max(ymain)]
+      below.secondmax <- xmain < secondmax
+      if(!base::any(below.secondmax)){
+        something.is.wrong <- TRUE
+      }else{
+        firstmin <- xmain[below.secondmax][base::which.min(ymain[below.secondmax])]
       }
-      if(log.transform){
-        firstmax = 2^firstmax
-        secondmax = 2^secondmax
-        firstmin = 2^firstmin
+      if(!something.is.wrong){
+        if(makeplots){
+          x=NULL; y=NULL
+          print(ggplot2::ggplot(data=base::data.frame("x"=dens$x, "y"=dens$y)) +
+                  ggplot2::theme_minimal() +
+                  ggplot2::geom_line(mapping=ggplot2::aes(x=x, y=y)) +
+                  ggplot2::geom_vline(xintercept=firstmin, color="blue"))
+        }
+        if(log.transform){
+          firstmax = 2^firstmax
+          secondmax = 2^secondmax
+          firstmin = 2^firstmin
+        }
+        firstmin.vector[j] <- firstmin
       }
-      firstmin.vector[j] <- firstmin
     }
   }
   if(base::sum(firstmin.vector == 0) > base::length(firstmin.vector) / 2){

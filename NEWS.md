@@ -1,3 +1,26 @@
+# noisyr 2.0.0.9000
+
+## Compatibility and bug fixes (R 4.5 / modern libraries)
+
+* Replaced the `preprocessCore::normalize.quantiles()` call in
+  `calculate_noise_threshold_curves()` with an internal tie-aware Bolstad
+  quantile normalisation helper (`.quantile_normalise()`), dropping the
+  `preprocessCore` dependency and avoiding the `pthread_create()` errno 22
+  crash on modern Linux/glibc builds.
+* Updated `inst/CITATION` from deprecated `citHeader()`/`citEntry()` to
+  `bibentry()` for R 4.5 / CRAN compliance.
+* Fixed `.onAttach()` warning when loading from source or non-default libraries
+  by passing `lib.loc = libname` to `utils::citation()` with a safe fallback.
+* Updated `plot_expression_similarity()` for `ggplot2` 4.x compatibility
+  (removed duplicate `fun = median` in `stat_summary()`, returned a
+  `data.frame` from `fun.data`, and guarded zero-expression binning).
+* Added `drop = FALSE` in `remove_noise_from_matrix()` so matrices with a
+  single surviving feature preserve matrix dimensions and dimnames.
+* Propagated worker errors and capped `n.cores` in parallel
+  `calculate_expression_similarity_counts()`, and made density extrema lookup
+  tie-safe in `calculate_first_minimum_density()`.
+* Excluded `analysis/` in `.Rbuildignore` and declared `stats` in `Imports`.
+
 # noisyr 1.2.0
 
 ## Performance (same results as 1.1.0)

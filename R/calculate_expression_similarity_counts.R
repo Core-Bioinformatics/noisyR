@@ -88,6 +88,9 @@ calculate_expression_similarity_counts = function(
   nsequence = base::seq(1, (base::nrow(expression.matrix)-n.elements.per.window+1), n.step)
   window.offsets <- base::seq_len(n.elements.per.window) - 1
   n.samples <- base::ncol(expression.matrix)
+  if(n.samples < 2){
+    base::stop("expression.matrix must have at least 2 samples (columns)")
+  }
   expression.matrix.unnamed <- base::unname(expression.matrix)
 
   ## for one sample, returns the average expression level of each sliding window
@@ -109,7 +112,15 @@ calculate_expression_similarity_counts = function(
   }
 
   if(n.cores > 1 && .Platform$OS.type == "unix"){
+    avail.cores <- parallel::detectCores()
+    if(!base::is.na(avail.cores) && avail.cores >= 1){
+      n.cores <- base::min(n.cores, avail.cores)
+    }
     by.sample <- parallel::mclapply(base::seq_len(n.samples), process_sample, mc.cores=n.cores)
+    failed <- base::vapply(by.sample, base::inherits, base::logical(1), what="try-error")
+    if(base::any(failed)){
+      base::stop("Similarity calculation failed: ", by.sample[[base::which(failed)[1]]])
+    }
   }else{
     by.sample <- base::lapply(base::seq_len(n.samples), process_sample)
   }
