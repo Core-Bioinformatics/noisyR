@@ -5,6 +5,7 @@ docs
 ^docs$
 ^pkgdown$
 ^NEWS\.md$
+^CHANGELOG\.md$
 ^OPTIMISATION\.md$
 ^\.claude$
 ^slides$
