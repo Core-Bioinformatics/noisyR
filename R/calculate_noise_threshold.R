@@ -203,8 +203,9 @@ noise_thresholds_from_curves <- function(curves, similarity.threshold=0.25){
   # Boxplot: start of the bin after the last bin below the threshold
   return(base::vapply(curves$by.sample, function(curve){
     v <- curve$y
-    2^curve$breaks[base::max(base::match(
-      v[v<similarity.threshold][base::sum(v<similarity.threshold)], v) + 1, 1)]
+    below <- base::which(v < similarity.threshold)
+    idx <- if(base::length(below) == 0L) 1L else base::max(below) + 1L
+    2^curve$breaks[idx]
   }, base::numeric(1)))
 }
 

@@ -60,7 +60,7 @@ optimise_window_length = function(
   base::message("    minimum similar windows: ", minimum.similar.windows)
   base::message("Calculating expression summary and JSE for each window...")
 
-  tbl.jse.all <- tibble::tibble()
+  tbl.jse.list <- base::vector("list", base::length(window.lengths))
   for(cnt in base::rev(base::seq_along(window.lengths))){
 
     window.length <- window.lengths[cnt]
@@ -79,17 +79,20 @@ optimise_window_length = function(
     x=base::abs(row.means[!base::is.na(row.means)])
     x.length <- base::length(x)
     if(cnt == base::length(window.lengths)) subsize <- x.length
-    yy=base::seq(from=base::min(abs(row.means), na.rm=TRUE),
-                 to=base::max(row.means, na.rm=TRUE),
-                 length.out=subsize)
+    if(x.length >= subsize && subsize > 0L){
+      yy=base::seq(from=base::min(abs(row.means), na.rm=TRUE),
+                   to=base::max(row.means, na.rm=TRUE),
+                   length.out=subsize)
 
-    for(iter in base::seq_len(iteration.number)){
-      xx <- x[base::sort(base::sample(1:x.length, subsize))]
-      tbl.jse.temp[iter, "JSE"] <- philentropy::jensen_shannon(xx, yy, testNA=FALSE, unit="log")
+      for(iter in base::seq_len(iteration.number)){
+        xx <- x[base::sort(base::sample(1:x.length, subsize))]
+        tbl.jse.temp[iter, "JSE"] <- philentropy::jensen_shannon(xx, yy, testNA=FALSE, unit="log")
+      }
     }
 
-    tbl.jse.all <- base::rbind(tbl.jse.temp, tbl.jse.all)
+    tbl.jse.list[[cnt]] <- tbl.jse.temp
   }
+  tbl.jse.all <- dplyr::bind_rows(tbl.jse.list)
 
   JSE=NULL
   p <- ggplot2::ggplot(tbl.jse.all) +
@@ -127,7 +130,7 @@ optimise_window_length = function(
   }else{
     optimal.window.length <- NULL
     base::message("Optimal window not found, consider less stringent parameters, e.g.")
-    base::message("    > reducing minimum.smaller.windows")
+    base::message("    > reducing minimum.similar.windows")
     base::message("    > reducing iteration.number")
     base::message("    > reducing window.length.by")
   }

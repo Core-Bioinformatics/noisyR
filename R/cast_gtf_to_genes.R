@@ -28,16 +28,24 @@ cast_gtf_to_genes = function(
                                           "character"))
   base::colnames(gtf) <- base::c("seqid", "source", "feature", "start",
                                  "end", "score", "strand", "frame", "attributes")
-  gtf <- gtf[gtf$feature == feature, ]
+  gtf <- gtf[gtf$feature == feature, , drop = FALSE]
+  if(base::nrow(gtf) == 0L){
+    return(tibble::tibble(gene_id = base::character(0), seqid = base::character(0),
+                          start = base::integer(0), end = base::integer(0)))
+  }
 
-  # the value of the first attribute that matches att_of_interest, for all rows at once
-  att <- base::strsplit(gtf$attributes, "; ", fixed=TRUE)
+  # Extract the value of the exact attribute key `att_of_interest` for all rows at once,
+  # supporting both GTF (`key "val";`) and GFF3 (`key=val;`) formats without substring collisions.
+  att <- base::strsplit(gtf$attributes, ";[[:space:]]*", perl = TRUE)
   att.row <- base::rep(base::seq_along(att), base::lengths(att))
-  att <- base::gsub("\"", "", base::unlist(att))
-  matches <- base::grep(att_of_interest, att)
+  att.flat <- base::trimws(base::unlist(att))
+  key.escaped <- base::gsub("([][{}()+*^$.|\\\\?])", "\\\\\\1", att_of_interest)
+  pattern <- base::paste0("^", key.escaped, "([[:space:]]+|=)")
+  matches <- base::grep(pattern, att.flat, perl = TRUE)
   first.match <- matches[base::match(base::seq_len(base::nrow(gtf)), att.row[matches])]
-  gene_id <- base::vapply(base::strsplit(att[first.match], " ", fixed=TRUE),
-                          function(x) x[2], base::character(1))
+  raw.vals <- base::sub(pattern, "", att.flat[first.match], perl = TRUE)
+  gene_id <- base::gsub('^"|"$|;$', "", base::trimws(raw.vals))
+  gene_id[base::is.na(first.match)] <- NA_character_
 
   genes <- tibble::tibble(gene_id = gene_id, seqid = gtf$seqid,
                           start = gtf$start, end = gtf$end)

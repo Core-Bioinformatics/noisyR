@@ -66,7 +66,8 @@ ui <- page_navbar(
         numericInput("window_length", "Genes per window", value = NA, min = 2),
         helpText("Leave empty for the default (10% of genes)."),
         sliderInput("step_fraction", "Step (fraction of window)", 0.01, 0.5, 0.05, 0.01),
-        numericInput("n_cores", "Cores", value = 1, min = 1, max = parallel::detectCores()),
+        numericInput("n_cores", "Cores", value = 1, min = 1,
+                     max = max(1L, parallel::detectCores(), na.rm = TRUE)),
         actionButton("run_similarity", "Compute similarity", class = "btn-primary"),
         hr(),
         actionButton("run_optimise", "Suggest window length (slower)", class = "btn-outline-secondary")
@@ -175,8 +176,9 @@ server <- function(input, output, session) {
       p <- add_lines(p, x = log2(es$expression.levels[, j] + 1), y = es$expression.levels.similarity[, j],
                      name = sample_names()[j])
     }
+    meas <- if (!is.null(summary_params())) summary_params()$similarity.measure else input$similarity_measure
     layout(p, xaxis = list(title = "window mean expression, log2(count + 1)"),
-           yaxis = list(title = input$similarity_measure))
+           yaxis = list(title = meas))
   })
 
   optimised <- eventReactive(input$run_optimise, {
@@ -227,7 +229,7 @@ server <- function(input, output, session) {
   }, digits = 1)
   output$threshold_cv <- renderText({
     thr <- noise_thresholds()
-    if (length(thr) > 1) sprintf("CV across samples: %.3f", stats::sd(thr) / mean(thr)) else ""
+    if (length(thr) > 1 && mean(thr) > 0) sprintf("CV across samples: %.3f", stats::sd(thr) / mean(thr)) else ""
   })
 
   stats_table <- eventReactive(input$run_stats, {
@@ -248,7 +250,9 @@ server <- function(input, output, session) {
       event_register("plotly_click")
   })
   observeEvent(event_data("plotly_click", source = "stats"), {
+    req(stats_table())
     click <- event_data("plotly_click", source = "stats")
+    req(!is.null(click), !is.null(click$x), !is.null(click$y))
     updateSelectInput(session, "method_chosen", selected = click$y)
     updateSliderInput(session, "similarity_threshold", value = click$x)
   })
@@ -266,8 +270,9 @@ server <- function(input, output, session) {
     if (input$average_threshold || length(thr) == 1) round(mean(thr)) else paste(round(range(thr)), collapse = "-")
   })
   output$denoise_plot <- renderPlotly({
-    before <- stats::density(log2(as.vector(counts()) + 1))
-    after <- stats::density(log2(as.vector(denoised()) + 1))
+    req(counts(), denoised(), length(denoised()) >= 2)
+    before <- stats::density(log2(pmax(as.vector(counts()), 0) + 1))
+    after <- stats::density(log2(pmax(as.vector(denoised()), 0) + 1))
     plot_ly() |>
       add_lines(x = before$x, y = before$y, name = "before") |>
       add_lines(x = after$x, y = after$y, name = "after") |>
@@ -281,6 +286,11 @@ server <- function(input, output, session) {
     filename = function() "noisyR_analysis.R",
     content = function(file) {
       p <- summary_params()
+      if (is.null(p)) {
+        p <- list(similarity.measure = input$similarity_measure,
+                  n.elements.per.window = if (is.na(input$window_length)) NULL else input$window_length,
+                  n.step.fraction = input$step_fraction)
+      }
       writeLines(c(
         "library(noisyr)",
         "expression.matrix <- cast_matrix_to_numeric(as.matrix(read.csv(\"counts.csv\", row.names = 1)))",

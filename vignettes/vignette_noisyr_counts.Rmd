@@ -33,7 +33,8 @@ The **count matrix approach** uses the original, un-normalised count matrix, as 
 
 To install the package, first install all bioconductor dependencies:
 ```{r bioc_install, eval = FALSE}
-packages.bioc <- c("IRanges",
+packages.bioc <- c("S4Vectors",
+                   "IRanges",
                    "GenomicRanges",
                    "Rsamtools")
 new.packages.bioc <- packages.bioc[!(packages.bioc %in% installed.packages()[,"Package"])]

@@ -27,6 +27,8 @@
 #' the most popular aligners, but an adjustment might be needed;
 #' the mapq scores should be as follows: 255 for STAR, 60 for hisat2,
 #' 255 for bowtie in -k mode, 40 for bowtie2 default, 50 for tophat
+#' @param ncores Number of cores for filtering BAM files in parallel (forked
+#' processes on unix-alikes); default 1
 #' @param ... arguments passed on to other methods
 #' @return Returns a matrix of the same dims as the expression matrix, with the noise removed.
 #' This matrix has no entries remaining below the noise threshold.
@@ -64,6 +66,7 @@ remove_noise_from_bams = function(
   make.index = FALSE,
   unique.only = TRUE,
   mapq.unique = 255,
+  ncores = 1,
   ...
 ){
   if(base::is.matrix(expression)){
@@ -105,18 +108,46 @@ remove_noise_from_bams = function(
     }
   }
   # overlapping exons are merged so that each region is only queried once
-  gr <- GenomicRanges::reduce(GenomicRanges::GRanges(seqnames = genes.sub$seqid,
-                                                     ranges = IRanges::IRanges(start=genes.sub$start,
-                                                                               end=genes.sub$end)))
+  if(base::nrow(genes.sub) == 0L){
+    gr <- GenomicRanges::GRanges()
+  }else{
+    gr <- GenomicRanges::reduce(GenomicRanges::GRanges(seqnames = genes.sub$seqid,
+                                                       ranges = IRanges::IRanges(start=genes.sub$start,
+                                                                                 end=genes.sub$end)))
+  }
+  mapq.vals <- base::as.integer(mapq.unique)
+  min.mapq <- if(unique.only) base::min(mapq.vals) else 0L
   params <- Rsamtools::ScanBamParam(which = gr,
-                                    what = Rsamtools::scanBamWhat(),
-                                    mapqFilter = ifelse(unique.only, mapq.unique, 0))
-  for(j in base::seq_len(base::length(bams))){
+                                    what = if(unique.only) "mapq" else base::character(0),
+                                    mapqFilter = min.mapq)
+  # Match the exact `mapq %in% mapq.unique` semantics of calculate_expression_profile()
+  bam.filter <- if(unique.only){
+    S4Vectors::FilterRules(base::list(mapq = function(x) x$mapq %in% mapq.vals))
+  }else{
+    S4Vectors::FilterRules()
+  }
+  filter_one <- function(j){
     base::message("  denoising BAM file ", j, " of ", base::length(bams))
     Rsamtools::filterBam(file = bams[j],
                          destination = destination.files[j],
                          indexDestination = make.index,
-                         param = params)
+                         param = params,
+                         filter = bam.filter)
+  }
+  if(ncores > 1 && .Platform$OS.type == "unix" && base::length(bams) > 1L){
+    avail.cores <- parallel::detectCores()
+    if(!base::is.na(avail.cores) && avail.cores >= 1L){
+      ncores <- base::min(ncores, avail.cores, base::length(bams))
+    }
+    res <- parallel::mclapply(base::seq_len(base::length(bams)), filter_one, mc.cores = ncores)
+    failed <- base::vapply(res, base::inherits, base::logical(1), what = "try-error")
+    if(base::any(failed)){
+      base::stop("BAM denoising failed: ", res[[base::which(failed)[1]]])
+    }
+  }else{
+    for(j in base::seq_len(base::length(bams))){
+      filter_one(j)
+    }
   }
   return(base::invisible(NULL))
 }

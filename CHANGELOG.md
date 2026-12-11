@@ -33,6 +33,51 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
     similarity, and simulated benchmarks against permutation FDR and stability
     selection.
 
+### Performance, Bug Fixes & GRN Adjacency API (`v2` Wave 1)
+- **Compiled C99 sliding-window kernels (`src/sliding_cor.c`, `OPTIMISATION.md` C3 & C4):**
+  - Added exact two-pass sliding-window Pearson (`noisyr_sliding_pearson_c`) and
+    tie-aware sliding-window Spearman (`noisyr_sliding_spearman_c`, exploiting
+    the already-sorted reference column and skipping constant windows) with
+    registered native routines (`useDynLib(noisyr, .registration = TRUE, .fixes = ".C_")`)
+    and pure-R fallback when sourced without compilation.
+  - Numerically verified identical to pure-R `stats::cor()` (`< 1e-13`) across
+    ties, zeros, floats, constant windows, and `NA`s; delivers an additional
+    ~2.9x speedup on Pearson and ~3.3x–3.4x speedup on Spearman on top of the
+    vectorised R baseline (20k genes x 12 samples: 0.093s Pearson / 0.590s
+    Spearman on 4 cores).
+- **First-class GRN Adjacency Noise API (`R/noisyr_adjacency.R`, `noisyr("adjacency", ...)`):**
+  - Promoted the GRN adjacency noise methodology into exported package functions:
+    `split_cells_for_grn()` (with optional stratification), `prepare_adjacency_edges()`
+    (supporting dense matrices, sparse `Matrix` including symmetric `dsCMatrix`,
+    and edge-list `data.frame`s without densifying), `calculate_edge_concordance()`
+    (backed by zero-allocation C kernel `noisyr_concordance_col_c` + `n.cores`),
+    `adjacency_edges_from_curves()` (with `full.adj` full-data ranking and cached
+    consensus ordering), and `noisyr_adjacency()` (adaptive `top.m` widening +
+    high-Jaccard replicate overlap warning against bootstrap/seed leaks).
+- **Bug fixes & transcript pipeline hardening (`OPTIMISATION.md` T7, T11, T14, T15):**
+  - Fixed a duplicate-quantile lookup bug in Boxplot `noise_thresholds_from_curves()`
+    (`match(tail(v[v < thr], 1), v)` could select an earlier bin when two bins
+    shared a quantile value; now uses `max(which(v < thr)) + 1L`).
+  - Fixed `calculate_expression_similarity_transcript()` to drop only the
+    diagonal (`diag(cors) <- NA`) rather than all entries equal to `1` (T7).
+  - Hardened `cast_gtf_to_genes()` with anchored exact-key matching (preventing
+    substring collisions like `havana_gene_id`), trailing-semicolon stripping,
+    GFF3 `key=value` support, and empty-feature handling (T11).
+  - Harmonised `remove_noise_from_bams()` MAPQ filtering to exact
+    `mapq %in% mapq.unique` via `S4Vectors::FilterRules` (T15), avoided
+    deserialising unused BAM fields (`what = "mapq"`), guarded empty `genes.sub`,
+    and added parallel BAM filtering (`ncores`, ~3.15x faster across 4 BAMs on
+    4 cores, T14).
+  - Guarded all-NA CV selection in `noisyr_counts()` and `noisyr_transcript()`,
+    replaced loop `rbind` with `dplyr::bind_rows` and added `subsize > 0` guard
+    in `optimise_window_length()`, and hardened `inst/shiny/noisyR_app/app.R`
+    edge cases (`plotly_click`, zero-mean CV, `<2`-point density plot, pre-Step-2
+    script export, `detectCores()` `NA`).
+- **Tests & documentation:** generated roxygen2 Rd docs for all new/updated
+  exports and expanded `testthat` coverage to 124 passing assertions across
+  counts, transcript, and adjacency pipelines (`R CMD check --as-cran`: 0 errors,
+  0 warnings).
+
 ### Compatibility, Reliability & Bug Fixes (`0a26995`)
 - **Dropped `preprocessCore` dependency:** replaced the single
   `preprocessCore::normalize.quantiles()` call in

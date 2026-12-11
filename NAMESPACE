@@ -1,2 +1,3 @@
+useDynLib(noisyr, .registration = TRUE, .fixes = ".C_")
 exportPattern("^[[:alpha:]]+")
 importFrom(magrittr,"%>%")

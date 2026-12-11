@@ -9,11 +9,12 @@ Authors@R: c(
             person("Elze", "Lauzikaite", email = "el523@cam.ac.uk", role = "ctb")
             )
 Maintainer: Ilias Moutsopoulos <im383@cam.ac.uk>
-Description: Quantifies and removes technical noise from high-throughput 
-        sequencing data. Two approaches are used, one based on the count
-        matrix, and one using the alignment BAM files directly.
-        Contains several options for every step of the process, as well
-        as tools to quality check and assess the stability of output.
+Description: Quantifies and removes technical noise from high-throughput
+        sequencing data and inferred gene regulatory networks. Three approaches
+        are provided: count-matrix expression, alignment BAM transcript
+        profiles, and weighted GRN adjacency networks across independent
+        replicates. Contains options for every step of the process, an
+        interactive Shiny app, and tools to assess output stability.
 Depends: R (>= 3.5.0)
 Imports: 
     utils, 
@@ -23,12 +24,14 @@ Imports:
     dplyr, 
     magrittr, 
     ggplot2,
+    S4Vectors,
     IRanges, 
     GenomicRanges, 
     Rsamtools,
     philentropy, 
     parallel
 Suggests: 
+    Matrix,
     testthat,
     roxygen2,
     knitr,

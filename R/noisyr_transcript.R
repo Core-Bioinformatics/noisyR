@@ -89,6 +89,10 @@ noisyr_transcript = function(
       ...
     )
     row.min.coef.var <- base::which.min(stats.table$noise.threshold.coefficient.of.variation)
+    if(base::length(row.min.coef.var) == 0L){
+      base::message("All threshold coefficient-of-variation values are NA; selecting the first method/threshold.")
+      row.min.coef.var <- 1L
+    }
     similarity.threshold <- stats.table$similarity.threshold[row.min.coef.var]
     method.chosen <- paste(stats.table$approach[row.min.coef.var],
                            stats.table$method[row.min.coef.var],

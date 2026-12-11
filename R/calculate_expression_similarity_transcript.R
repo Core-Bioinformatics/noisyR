@@ -199,7 +199,7 @@ calculate_expression_similarity_transcript <- function(
                                          mapq.unique=mapq.unique, slack=slack)
   similarity <- base::t(base::vapply(profiles$profiles, function(profile){
     cors <- base::suppressWarnings(stats::cor(profile, method=base.method))
-    cors[cors==1] = NA
+    base::diag(cors) <- NA
     avCors <- base::colMeans(cors, na.rm=TRUE)
     avCors[base::is.nan(avCors)] = NA
     avCors

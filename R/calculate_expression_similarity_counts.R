@@ -85,13 +85,24 @@ calculate_expression_similarity_counts = function(
     }
   }
 
-  nsequence = base::seq(1, (base::nrow(expression.matrix)-n.elements.per.window+1), n.step)
+  nsequence = base::as.integer(base::seq(1, (base::nrow(expression.matrix)-n.elements.per.window+1), n.step))
   window.offsets <- base::seq_len(n.elements.per.window) - 1
   n.samples <- base::ncol(expression.matrix)
   if(n.samples < 2){
     base::stop("expression.matrix must have at least 2 samples (columns)")
   }
   expression.matrix.unnamed <- base::unname(expression.matrix)
+  if(!base::is.double(expression.matrix.unnamed)){
+    base::storage.mode(expression.matrix.unnamed) <- "double"
+  }
+
+  win.len.int <- base::as.integer(n.elements.per.window)
+  use.c.pearson <- (similarity.measure == "correlation_pearson") &&
+    (win.len.int >= 2L) &&
+    base::exists(".C_noisyr_sliding_pearson_c", inherits = TRUE)
+  use.c.spearman <- (similarity.measure == "correlation_spearman") &&
+    (win.len.int >= 2L) &&
+    base::exists(".C_noisyr_sliding_spearman_c", inherits = TRUE)
 
   ## for one sample, returns the average expression level of each sliding window
   ## and the average similarity of the window to the other samples
@@ -99,6 +110,16 @@ calculate_expression_similarity_counts = function(
     base::message("  Working with sample ",j)
     expression.matrix.sorted = expression.matrix.unnamed[
       base::order(expression.matrix.unnamed[,j]), , drop=FALSE]
+    if(use.c.pearson){
+      return(.Call(.C_noisyr_sliding_pearson_c,
+                   expression.matrix.sorted, base::as.integer(j),
+                   nsequence, win.len.int))
+    }
+    if(use.c.spearman){
+      return(.Call(.C_noisyr_sliding_spearman_c,
+                   expression.matrix.sorted, base::as.integer(j),
+                   nsequence, win.len.int))
+    }
     levels <- base::numeric(base::length(nsequence))
     similarity <- base::numeric(base::length(nsequence))
     for(idx in base::seq_along(nsequence)){

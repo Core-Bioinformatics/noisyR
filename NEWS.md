@@ -1,5 +1,33 @@
 # noisyr 2.0.0.9000
 
+## New features & performance (Wave 1)
+
+* Added compiled C99 sliding-window similarity kernels (`src/sliding_cor.c`) for
+  exact two-pass Pearson and tie-aware Spearman correlations in
+  `calculate_expression_similarity_counts()`, delivering an additional ~2.9x–3.4x
+  speedup over the vectorised R implementation with exact (`< 1e-13`) numerical parity.
+* Promoted GRN adjacency network noise thresholding into the package API via
+  `noisyr("adjacency", ...)`, `noisyr_adjacency()`, `split_cells_for_grn()`,
+  `prepare_adjacency_edges()`, `calculate_edge_concordance()` (C-accelerated),
+  and `adjacency_edges_from_curves()`, supporting dense matrices, sparse `Matrix`
+  objects, and edge-list `data.frame`s without densifying, plus `full.adj`
+  thresholding and high-overlap replicate warnings.
+* Added parallel BAM filtering (`ncores`) and minimal BAM field deserialisation
+  (`what = "mapq"`) in `remove_noise_from_bams()`, harmonising exact
+  `mapq %in% mapq.unique` filtering via `S4Vectors::FilterRules`.
+
+## Bug fixes
+
+* Fixed Boxplot `noise_thresholds_from_curves()` selecting an earlier bin when
+  multiple bins share the same quantile value below `similarity.threshold`.
+* Fixed `calculate_expression_similarity_transcript()` dropping genuine
+  off-diagonal correlations of `1` (`diag(cors) <- NA` instead of `cors[cors == 1] = NA`).
+* Fixed `cast_gtf_to_genes()` attribute parsing to avoid substring key collisions,
+  strip trailing semicolons, support GFF3 `key=value`, and handle empty features.
+* Guarded all-NA CV selection in `noisyr_counts()` / `noisyr_transcript()`,
+  fixed `optimise_window_length()` `rbind` growth and `subsize == 0`, and
+  hardened Shiny app edge cases in `inst/shiny/noisyR_app/app.R`.
+
 ## Compatibility and bug fixes (R 4.5 / modern libraries)
 
 * Replaced the `preprocessCore::normalize.quantiles()` call in

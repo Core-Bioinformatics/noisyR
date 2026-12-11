@@ -14,6 +14,7 @@ remove_noise_from_bams(
   make.index = FALSE,
   unique.only = TRUE,
   mapq.unique = 255,
+  ncores = 1,
   ...
 )
 }
@@ -50,6 +51,9 @@ to uniquely mapped reads; by default, values of 255 are used as these correspond
 the most popular aligners, but an adjustment might be needed;
 the mapq scores should be as follows: 255 for STAR, 60 for hisat2,
 255 for bowtie in -k mode, 40 for bowtie2 default, 50 for tophat}
+
+\item{ncores}{Number of cores for filtering BAM files in parallel (forked
+processes on unix-alikes); default 1}
 
 \item{...}{arguments passed on to other methods}
 }

@@ -4,23 +4,27 @@
 \alias{noisyr}
 \title{Run the noisyR pipeline}
 \usage{
-noisyr(approach.for.similarity.calculation = c("counts", "transcript"), ...)
+noisyr(
+  approach.for.similarity.calculation = c("counts", "transcript", "adjacency"),
+  ...
+)
 }
 \arguments{
-\item{approach.for.similarity.calculation}{which approach to use for the similarity calculation;
-defaults to counts}
+\item{approach.for.similarity.calculation}{which approach to use:
+\code{"counts"} (default), \code{"transcript"}, or \code{"adjacency"}}
 
-\item{...}{arguments to be passed on to noisyr_counts or noisyr_transcript; see their documentation
-for more details and required arguments}
+\item{...}{arguments passed on to \code{noisyr_counts},
+\code{noisyr_transcript}, or \code{noisyr_adjacency}}
 }
 \value{
-For the counts approach, the denoised expression matrix. For the transcript approach,
-the numeric vector of noise thresholds per sample. For more details, see their respective documentation.
+For \code{"counts"}, the denoised expression matrix; for
+\code{"transcript"}, invisible \code{NULL} (denoised BAM files are written);
+for \code{"adjacency"}, a \code{noisyr_adjacency_result} list.
 }
 \description{
-Calls one of noisyr_counts or noisyr_transcript, with the specified parameters.
-See the individual function documentation for more details and required arguments:
-\code{\link{noisyr_counts}}, \code{\link{noisyr_transcript}}
+Calls one of \code{\link{noisyr_counts}},
+\code{\link{noisyr_transcript}}, or \code{\link{noisyr_adjacency}}.
+See the individual function documentation for more details and required arguments.
 }
 \examples{
 noisyr(approach.for.similarity.calculation = "counts",

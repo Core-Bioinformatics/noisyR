@@ -162,3 +162,46 @@ test_that("plot_expression_similarity renders without errors under ggplot2", {
     expect_no_error(suppressWarnings(print(p)))
   }
 })
+
+test_that("C sliding-window kernels match pure-R reference on ties, floats, zeros, and NAs", {
+  set.seed(99)
+  # Non-integer floating-point matrix with heavy ties, zero blocks, and an NA
+  m <- matrix(round(stats::rlnorm(500 * 4, 1, 1.5), 3), nrow = 500, ncol = 4)
+  m[1:80, ] <- 0
+  m[81:120, 2] <- 5.25
+  m[250, 3] <- NA_real_
+
+  for (method in c("pearson", "spearman")) {
+    es <- suppressMessages(calculate_expression_similarity_counts(
+      m, similarity.measure = paste0("correlation_", method),
+      n.elements.per.window = 50, n.step = 10
+    ))
+    ref <- reference_similarity(m, 50, 10, function(x) stats::cor(x, method = method)[1, 2])
+    expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-13)
+  }
+
+  # Constant-window edge case (all zeros)
+  mz <- matrix(0, nrow = 40, ncol = 3)
+  es_z <- suppressMessages(calculate_expression_similarity_counts(
+    mz, similarity.measure = "correlation_spearman", n.elements.per.window = 10, n.step = 5
+  ))
+  expect_true(all(is.na(es_z$expression.levels.similarity)))
+})
+
+test_that("Boxplot noise_thresholds_from_curves picks last bin even with duplicate quantile values", {
+  # Construct a synthetic curves object where bin 1 and bin 4 both have y == 0.1
+  # while bins 2, 3, 5, 6 are above 0.25. Old match(tail(v[v<t],1), v) returned
+  # bin 1 + 1 = 2 instead of bin 4 + 1 = 5.
+  curves <- list(
+    approach = "Boxplot",
+    method = "IQR",
+    all.na = FALSE,
+    n.samples = 1L,
+    by.sample = list(list(
+      breaks = c(0, 1, 2, 3, 4, 5, 6),
+      y = c(0.1, 0.5, 0.6, 0.1, 0.7, 0.8)
+    ))
+  )
+  thr <- noise_thresholds_from_curves(curves, similarity.threshold = 0.25)
+  expect_equal(thr, 2^4)
+})
