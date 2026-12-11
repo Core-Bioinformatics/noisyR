@@ -2,30 +2,30 @@
 % Please edit documentation in R/cast_gtf_to_genes.R
 \name{cast_gtf_to_genes}
 \alias{cast_gtf_to_genes}
-\title{Function to extract exon names and positions from a gtf file}
+\title{Function to extract exon names and positions from a GTF or GFF3 file}
 \usage{
 cast_gtf_to_genes(filename, feature = "exon", att_of_interest = "gene_id", ...)
 }
 \arguments{
-\item{filename}{path to the gtf file}
+\item{filename}{path to the GTF/GFF3 file (plain or \code{.gz})}
 
-\item{feature}{the feature type name to filter the feature (3rd) column of the gtf/gff file;
-default is exon}
+\item{feature}{the feature type name to filter the feature (3rd) column of the GTF/GFF3 file;
+default is \code{"exon"}}
 
-\item{att_of_interest}{the attribute to extract from the last column of the gtf/gff file;
-default in gene_id}
+\item{att_of_interest}{the attribute key to extract from the 9th column of the GTF/GFF3 file;
+default is \code{"gene_id"}}
 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-A tibble of the ids, gene names, chromosomes, start and end positions
-of each exon found in the gtf file.
+A tibble with columns \code{gene_id}, \code{seqid}, \code{start}, and \code{end}.
 }
 \description{
-This function is used to extract all exons and their positions
-in the genome from an input gtf file.
+This function is used to extract all exons (or another specified feature)
+and their genomic positions from an input GTF or GFF3 file. Handles gzipped files,
+comment headers, apostrophes in gene attributes, and GFF3 \code{##FASTA} trailers.
 }
 \examples{
-fl <- system.file("extdata", "example.gtf.gz", package="Rsamtools", mustWork=TRUE)
+fl <- system.file("extdata", "example.gtf.gz", package = "Rsamtools", mustWork = TRUE)
 cast_gtf_to_genes(fl)
 }

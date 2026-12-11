@@ -4,7 +4,7 @@ simulate_counts <- function(n.genes = 2000, n.samples = 5, seed = 1){
   sapply(seq_len(n.samples), function(j) stats::rnbinom(n.genes, mu = mu, size = 2))
 }
 
-# the pairwise loop of noisyr <= 1.1.0, kept as the reference implementation
+# the pairwise loop of noisyr, averaging all (ncol - 1) comparison samples
 reference_similarity <- function(expression.matrix, n.elements.per.window, n.step, fun){
   nsequence <- seq(1, nrow(expression.matrix) - n.elements.per.window + 1, n.step)
   out <- matrix(0, length(nsequence), ncol(expression.matrix))
@@ -16,7 +16,7 @@ reference_similarity <- function(expression.matrix, n.elements.per.window, n.ste
       for(k in seq_len(ncol(expression.matrix))) if(j != k){
         sim[k] <- suppressWarnings(fun(cbind(sorted[rows, j], sorted[rows, k])))
       }
-      out[idx, j] <- mean(sim[sim != 0])
+      out[idx, j] <- mean(sim[-j])
     }
   }
   out
@@ -250,4 +250,152 @@ test_that("incremental C Spearman kernel matches reference across small, large, 
     expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-13,
                  info = paste("step:", st))
   }
+})
+
+
+test_that("C kernels handle non-power-of-two constants, Inf, zero correlations, and identical profiles", {
+  # Constant non-power-of-two window (0.1) must return NA, never 1.0 or spurious noise
+  mc <- matrix(0.1, nrow = 12, ncol = 3)
+  es_c <- suppressMessages(calculate_expression_similarity_counts(
+    mc, similarity.measure = "correlation_pearson", n.elements.per.window = 12L, n.step = 1L
+  ))
+  expect_true(all(is.na(es_c$expression.levels.similarity)))
+
+  # Inf inside window must produce NA across Pearson, Spearman, and Chebyshev
+  mi <- matrix(c(1, 2, 3, 4, 1, 2, 3, Inf, 2, 3, 4, 5), nrow = 4, ncol = 3)
+  for (meas in c("correlation_pearson", "correlation_spearman", "distance_chebyshev")) {
+    es_i <- suppressMessages(calculate_expression_similarity_counts(
+      mi, similarity.measure = meas, n.elements.per.window = 4L, n.step = 1L
+    ))
+    expect_true(all(is.na(es_i$expression.levels.similarity)), info = meas)
+  }
+
+  # Genuine zero correlation must be averaged (mean(c(1, 0)) == 0.5, NOT 1.0)
+  x1 <- c(-1, 0, 1, 0)
+  x2 <- x1
+  x3 <- c(0, 1, 0, -1) # exactly orthogonal to x1 -> cor == 0
+  mz <- cbind(x1, x2, x3)
+  es_z <- suppressMessages(calculate_expression_similarity_counts(
+    mz, similarity.measure = "correlation_pearson", n.elements.per.window = 4L, n.step = 1L
+  ))
+  expect_equal(es_z$expression.levels.similarity[1, 1], 0.5, tolerance = 1e-13)
+
+  # Identical positive profiles have 0 Euclidean distance -> Inf inverse similarity (NOT NaN)
+  mid <- cbind(c(1, 2, 3, 4), c(1, 2, 3, 4))
+  es_id <- suppressMessages(calculate_expression_similarity_counts(
+    mid, similarity.measure = "distance_euclidean", n.elements.per.window = 4L, n.step = 1L
+  ))
+  expect_true(all(is.infinite(es_id$expression.levels.similarity)))
+})
+
+test_that("RPM normalisation scales columns (not rows) and NA samples do not zero valid samples", {
+  # Verify column-wise RPM scaling matches manual column scaling identically
+  set.seed(5)
+  base_col <- c(rep(0, 200), round(stats::rlnorm(200, 4, 0.4)))
+  m1 <- cbind(base_col, base_col * 10, base_col * 100)
+  cs <- colSums(m1)
+  m1_rpm_ref <- sweep(m1, 2L, cs, "/") * stats::median(cs)
+  t1 <- suppressMessages(calculate_noise_threshold(m1, method.chosen = "Density_based-RPM_normalisation"))
+  t1_ref <- suppressMessages(calculate_noise_threshold(m1_rpm_ref, method.chosen = "Density_based-No_normalisation"))
+  expect_identical(t1, t1_ref)
+  expect_true(t1 > 0)
+
+  # One all-NA similarity column must NOT zero out a valid sample column
+  es <- list(
+    expression.matrix = matrix(1:20, nrow = 10, ncol = 2),
+    expression.levels = cbind(seq(1, 1000, length.out = 10), seq(1, 1000, length.out = 10)),
+    expression.levels.similarity = cbind(seq(0.05, 0.95, length.out = 10), rep(NA_real_, 10))
+  )
+  thr_bp <- suppressMessages(calculate_noise_threshold(es, similarity.threshold = 0.5, method.chosen = "Boxplot-IQR"))
+  expect_gt(thr_bp[1], 10)
+  expect_equal(thr_bp[2], 0)
+
+  # A single NA window in Line_plot must NOT reset threshold to x[1]
+  es2 <- es
+  es2$expression.levels.similarity[, 2] <- seq(0.05, 0.95, length.out = 10)
+  es2$expression.levels.similarity[1, 1] <- NA_real_
+  thr_lp <- suppressMessages(calculate_noise_threshold(es2, similarity.threshold = 0.5, method.chosen = "Line_plot-No_smoothing"))
+  expect_gt(thr_lp[1], 100)
+})
+
+test_that("optimise_window_length handles constant matrices safely and preserves RNG state", {
+  mc <- matrix(5, nrow = 40, ncol = 3)
+  expect_null(suppressMessages(optimise_window_length(
+    mc, window.length.min = 5, window.length.max = 10, window.length.by = 5, iteration.number = 5, seed = 1
+  )))
+  # Explicit n.step is preserved even when n.elements.per.window is NULL
+  m <- simulate_counts(n.genes = 100, n.samples = 3, seed = 2)
+  es_s <- suppressMessages(calculate_expression_similarity_counts(m, n.step = 7L))
+  expect_equal(nrow(es_s$expression.levels), length(seq(1L, 100L - 10L + 1L, 7L)))
+})
+
+test_that("sparse remove_noise_from_matrix, pseudobulk_aggregate, and noisyr_counts details work end-to-end", {
+  skip_if_not_installed("Matrix")
+  set.seed(8)
+  m <- matrix(stats::rpois(120 * 60, lambda = 1.5), nrow = 120, ncol = 60,
+              dimnames = list(paste0("G", 1:120), paste0("C", 1:60)))
+  m[1:30, ] <- 0
+  sp <- Matrix::Matrix(m, sparse = TRUE)
+
+  # filter.only preserves sparse dgCMatrix storage and raw counts
+  filt <- suppressMessages(remove_noise_from_matrix(sp, noise.thresholds = 3, filter.only = TRUE))
+  expect_true(inherits(filt, "sparseMatrix"))
+  expect_true(nrow(filt) < nrow(sp))
+  expect_equal(as.matrix(filt), m[rownames(filt), , drop = FALSE])
+
+  # Pseudobulk aggregation (ungrouped and grouped) matches dense rowSums
+  donors <- rep(paste0("D", 1:4), each = 15)
+  ctypes <- rep(c("T", "B", "Mono"), times = 20)
+  pb_sp <- pseudobulk_aggregate(sp, sample.id = donors, min.cells = 5L)
+  pb_de <- pseudobulk_aggregate(m, sample.id = donors, min.cells = 5L)
+  expect_equal(pb_sp, pb_de)
+  expect_equal(dim(pb_sp), c(120L, 4L))
+
+  pb_grp <- suppressMessages(pseudobulk_aggregate(sp, sample.id = donors, group.by = ctypes, min.cells = 3L))
+  expect_setequal(names(pb_grp), c("T", "B", "Mono"))
+
+  # Structured noisyr_counts_result with return.details = TRUE + S3 methods
+  res_det <- suppressMessages(noisyr_counts(pb_sp, n.elements.per.window = 20L,
+                                            filter.only = TRUE, return.details = TRUE))
+  expect_s3_class(res_det, "noisyr_counts_result")
+  expect_equal(length(res_det$feature_mask), nrow(pb_sp))
+  expect_equal(sum(res_det$feature_mask), nrow(res_det$denoised))
+  expect_output(print(res_det), "noisyr_counts_result")
+  expect_output(summary(res_det), "noisyr_counts_result")
+})
+
+
+test_that("noisyr_counts works natively on SingleCellExperiment and SeuratObject containers", {
+  skip_if_not_installed("Matrix")
+  skip_if_not_installed("SingleCellExperiment")
+  skip_if_not_installed("SummarizedExperiment")
+
+  set.seed(19)
+  m <- matrix(stats::rpois(100 * 80, lambda = 2), nrow = 100, ncol = 80,
+              dimnames = list(paste0("G", 1:100), paste0("C", 1:80)))
+  m[1:25, ] <- 0
+  sp <- Matrix::Matrix(m, sparse = TRUE)
+  cd <- S4Vectors::DataFrame(
+    donor = rep(paste0("D", 1:4), each = 20),
+    cell_type = rep(c("T", "B"), times = 40)
+  )
+  sce <- SingleCellExperiment::SingleCellExperiment(assays = list(counts = sp), colData = cd)
+  sce_out <- suppressMessages(noisyr_counts(
+    sce, sample.id = "donor", group.by = "cell_type",
+    n.elements.per.window = 20L, min.cells = 5L
+  ))
+  expect_true(inherits(sce_out, "SingleCellExperiment"))
+  expect_true("noisyr_pass" %in% colnames(SummarizedExperiment::rowData(sce_out)))
+  expect_true(is.logical(SummarizedExperiment::rowData(sce_out)$noisyr_pass))
+  expect_true(!is.null(S4Vectors::metadata(sce_out)$noisyr))
+  # Original raw counts assay must remain completely untouched
+  expect_identical(SummarizedExperiment::assay(sce_out, "counts"), sp)
+
+  skip_if_not_installed("SeuratObject")
+  seu <- suppressWarnings(SeuratObject::CreateSeuratObject(
+    counts = sp,
+    meta.data = data.frame(donor = as.character(cd$donor), row.names = colnames(sp))
+  ))
+  pb_seu <- pseudobulk_aggregate(seu, sample.id = "donor", min.cells = 5L)
+  expect_equal(dim(pb_seu), c(100L, 4L))
 })

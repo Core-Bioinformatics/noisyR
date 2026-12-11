@@ -1,62 +1,53 @@
 #' Function to remove the noisy reads from the BAM files
-#' @description This function is used to remove the noisy reads from the BAM files.
-#' It uses as input the BAM file names, a gene table (usually containing individual exons,
-#' made using \code{\link{cast_gtf_to_genes}}), an expression matrix for each of these genes and
-#' a vector of abundance thresholds.
+#' @description Filters BAM files in a single duplicate-free pass, retaining only
+#' alignments whose SAMv1 CIGAR-aligned blocks (\code{M/=/X/D}) overlap at least one
+#' retained exon/gene above the noise threshold (and match \code{mapq.unique} when
+#' \code{unique.only = TRUE}). When no features survive filtering, a valid header-only
+#' BAM containing zero records is written.
 #' @param bams a character vector of the BAM file names
-#' @param genes a tibble of the exons extracted from the gtf file;
-#' (usually the the output of \code{\link{cast_gtf_to_genes}})
+#' @param genes a tibble of the exons extracted from the GTF/GFF file
+#' (usually the output of \code{\link{cast_gtf_to_genes}})
 #' @param expression the expression matrix or expression summary list,
 #' as calculated by \code{\link{calculate_expression_similarity_transcript}}
 #' @param noise.thresholds a vector of expression thresholds by sample;
 #' must be the same length as the number of BAM files,
 #' or a singular value to be used as a fixed noise threshold
-#' @param destination.files names for the output denoised BAM files; by default the same as
-#' the original files, appended with ".noisefiltered.bam", but created in the working directory
-#' @param filter.by Either "gene" (default) or "exon"; if filter.by="gene", a gene is removed from all BAM files
-#' if and only if all of its exons are below the corresponding noise thresholds;
-#' if filter.by="exon", then each exon is individually removed (from all samples)
-#' if it is below the corresponding noise thresholds.
-#' @param make.index whether a BAM index should be generated; if this is FALSE (the default)
-#' and no index exists, the function will exit with an error; the index needs to have
-#' the same name as each BAM file, but ending with .bam.bai
-#' @param unique.only whether only uniquely mapped reads should contribute to the expression
-#' of a gene/exon; default is TRUE
-#' @param mapq.unique The values of the mapping quality field in the BAM file that corresponds
-#' to uniquely mapped reads; by default, values of 255 are used as these correspond to
-#' the most popular aligners, but an adjustment might be needed;
-#' the mapq scores should be as follows: 255 for STAR, 60 for hisat2,
-#' 255 for bowtie in -k mode, 40 for bowtie2 default, 50 for tophat
-#' @param ncores Number of cores for filtering BAM files in parallel (forked
-#' processes on unix-alikes); default 1
+#' @param destination.files names for the output denoised BAM files; by default
+#' \code{paste0(basename(bams), ".noisefiltered.bam")} in the working directory
+#' @param filter.by Either \code{"gene"} (default) or \code{"exon"}
+#' @param make.index whether a BAM index should be generated if missing and for output BAMs
+#' @param unique.only whether only uniquely mapped reads should be retained; default \code{TRUE}
+#' @param mapq.unique mapping quality values corresponding to uniquely mapped reads;
+#' default 255 (255 for STAR, 60 for HISAT2, 42 for Bowtie2, 50 for TopHat)
+#' @param ncores number of cores for filtering BAM files in parallel on unix-alikes; default 1
+#' @param use.cigar logical; if \code{TRUE} (default), test exon overlap using SAMv1 CIGAR blocks
 #' @param ... arguments passed on to other methods
-#' @return Returns a matrix of the same dims as the expression matrix, with the noise removed.
-#' This matrix has no entries remaining below the noise threshold.
-#' @seealso \code{\link{remove_noise_from_matrix}}
+#' @return Invisible \code{NULL} (filtered BAM files are written to \code{destination.files}).
+#' @seealso \code{\link{remove_noise_from_matrix}}, \code{\link{filter_genes_transcript}}
 #' @export
 #' @examples
-#' bams <- rep(system.file("extdata", "ex1.bam", package="Rsamtools", mustWork=TRUE), 2)
+#' bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
 #' genes <- data.frame("id" = 1:2,
 #'                     "gene_id" = c("gene1", "gene2"),
 #'                     "seqid" = c("seq1", "seq2"),
 #'                     "start" = 1,
 #'                     "end" = 1600)
 #' noise.thresholds <- c(0, 1)
-#' expression.summary = calculate_expression_similarity_transcript(
+#' expression.summary <- calculate_expression_similarity_transcript(
 #'   bams = bams,
 #'   genes = genes,
 #'   mapq.unique = 99
 #' )
+#' out.bams <- file.path(tempdir(), paste0(seq_along(bams), "_", basename(bams), ".noisefiltered.bam"))
 #' remove_noise_from_bams(
 #'     bams = bams,
 #'     genes = genes,
 #'     expression = expression.summary,
 #'     noise.thresholds = noise.thresholds,
-#'     destination.files = paste0(tempdir(), "/", basename(bams), ".noisefiltered.bam"),
+#'     destination.files = out.bams,
 #'     mapq.unique = 99
 #' )
-#'
-remove_noise_from_bams = function(
+remove_noise_from_bams <- function(
   bams,
   genes,
   expression,
@@ -67,21 +58,29 @@ remove_noise_from_bams = function(
   unique.only = TRUE,
   mapq.unique = 255,
   ncores = 1,
+  use.cigar = TRUE,
   ...
-){
-  if(base::is.matrix(expression)){
+) {
+  if (base::is.matrix(expression)) {
     expression.matrix <- expression
-  }else if(base::is.list(expression) &
-           identical(names(expression)[1], "expression.matrix")){
+  } else if (base::is.list(expression) &&
+             base::identical(base::names(expression)[1L], "expression.matrix")) {
     expression.matrix <- expression$expression.matrix
-  }else{
-    stop("Please provide an expression.matrix or an expression.summary list")
+  } else {
+    base::stop("Please provide an expression.matrix or an expression.summary list")
   }
 
-  if(base::length(noise.thresholds) == 1){
+  if (base::length(destination.files) != base::length(bams)) {
+    base::stop("destination.files must have the same length as bams")
+  }
+  if (base::anyDuplicated(base::normalizePath(destination.files, mustWork = FALSE))) {
+    base::stop("destination.files contains duplicate paths; supply unique output filenames for each BAM")
+  }
+
+  if (base::length(noise.thresholds) == 1L) {
     base::message("noise.thresholds only has 1 value, using a fixed threshold...")
     noise.thresholds <- base::rep(noise.thresholds, base::ncol(expression.matrix))
-  }else if(base::length(noise.thresholds) != base::ncol(expression.matrix)){
+  } else if (base::length(noise.thresholds) != base::ncol(expression.matrix)) {
     base::stop("noise.thresholds needs to be length 1 or ncol(expression.matrix)")
   }
 
@@ -94,58 +93,102 @@ remove_noise_from_bams = function(
     filter.by = filter.by
   )
 
-  bam.indexes <- base::paste(bams, ".bai", sep="")
-  for(j in base::seq_len(base::length(bam.indexes))){
+  bam.indexes <- base::paste0(bams, ".bai")
+  for (j in base::seq_len(base::length(bam.indexes))) {
     bam.index <- bam.indexes[j]
-    if(!base::file.exists(bam.index)){
-      if(make.index){
+    if (!base::file.exists(bam.index)) {
+      if (make.index) {
         base::message("Creating BAM index for ", bams[j])
-        bams[j] <- Rsamtools::sortBam(bams[j], destination=base::paste0(bams[j], ".sorted"))
+        bams[j] <- Rsamtools::sortBam(bams[j], destination = base::paste0(bams[j], ".sorted"))
         bam.index <- Rsamtools::indexBam(bams[j])
-      }else{
-        stop("BAM index not found. It can be generated by setting make.index = TRUE")
+      } else {
+        base::stop("BAM index not found. It can be generated by setting make.index = TRUE")
       }
     }
   }
-  # overlapping exons are merged so that each region is only queried once
-  if(base::nrow(genes.sub) == 0L){
-    gr <- GenomicRanges::GRanges()
-  }else{
-    gr <- GenomicRanges::reduce(GenomicRanges::GRanges(seqnames = genes.sub$seqid,
-                                                       ranges = IRanges::IRanges(start=genes.sub$start,
-                                                                                 end=genes.sub$end)))
+
+  # Reduce retained exons into sorted disjoint intervals per chromosome.
+  # Scan each BAM in a single pass WITHOUT `which`, eliminating BOTH:
+  #   1) Rsamtools' empty-which unrestricted retention bug (when 0 features survive), and
+  #   2) duplicate emission of junction/multi-exon reads overlapping multiple ranges.
+  reg.by.seq <- base::list()
+  if (base::nrow(genes.sub) > 0L) {
+    gr <- GenomicRanges::reduce(GenomicRanges::GRanges(
+      seqnames = genes.sub$seqid,
+      ranges = IRanges::IRanges(start = base::as.integer(genes.sub$start),
+                                end = base::as.integer(genes.sub$end))
+    ))
+    gr.seqs <- base::as.character(GenomicRanges::seqnames(gr))
+    gr.st <- IRanges::start(gr)
+    gr.en <- IRanges::end(gr)
+    for (sq in base::unique(gr.seqs)) {
+      m <- gr.seqs == sq
+      o <- base::order(gr.st[m])
+      reg.by.seq[[sq]] <- base::list(
+        starts = base::as.integer(gr.st[m][o]),
+        ends = base::as.integer(gr.en[m][o])
+      )
+    }
   }
+
   mapq.vals <- base::as.integer(mapq.unique)
-  min.mapq <- if(unique.only) base::min(mapq.vals) else 0L
-  params <- Rsamtools::ScanBamParam(which = gr,
-                                    what = if(unique.only) "mapq" else base::character(0),
-                                    mapqFilter = min.mapq)
-  # Match the exact `mapq %in% mapq.unique` semantics of calculate_expression_profile()
-  bam.filter <- if(unique.only){
-    S4Vectors::FilterRules(base::list(mapq = function(x) x$mapq %in% mapq.vals))
-  }else{
-    S4Vectors::FilterRules()
-  }
-  filter_one <- function(j){
+  min.mapq <- if (unique.only) base::min(mapq.vals) else 0L
+  what.fields <- base::c("rname", "pos", "qwidth",
+                         if (base::isTRUE(use.cigar)) "cigar",
+                         if (unique.only) "mapq")
+  params <- Rsamtools::ScanBamParam(
+    what = what.fields,
+    mapqFilter = min.mapq
+  )
+
+  bam.filter <- S4Vectors::FilterRules(base::list(
+    noisyr_keep = function(x) {
+      n.rec <- base::nrow(x)
+      if (n.rec == 0L || base::length(reg.by.seq) == 0L) {
+        return(base::rep(FALSE, n.rec))
+      }
+      ok <- if (unique.only) !base::is.na(x$mapq) & (x$mapq %in% mapq.vals) else base::rep(TRUE, n.rec)
+      if (!base::any(ok)) return(base::rep(FALSE, n.rec))
+      keep <- base::logical(n.rec)
+      rnames <- base::as.character(x$rname)
+      cig.all <- if (base::isTRUE(use.cigar) && "cigar" %in% base::names(x)) base::as.character(x$cigar) else NULL
+      for (sq in base::names(reg.by.seq)) {
+        idx <- base::which(ok & !base::is.na(rnames) & (rnames == sq))
+        if (base::length(idx) == 0L) next
+        reg <- reg.by.seq[[sq]]
+        cig.sub <- if (!base::is.null(cig.all)) cig.all[idx] else NULL
+        ov <- .cigar_overlaps_sorted(x$pos[idx], cig.sub, x$qwidth[idx], reg$starts, reg$ends)
+        keep[idx[ov]] <- TRUE
+      }
+      keep
+    }
+  ))
+
+  filter_one <- function(j) {
     base::message("  denoising BAM file ", j, " of ", base::length(bams))
-    Rsamtools::filterBam(file = bams[j],
-                         destination = destination.files[j],
-                         indexDestination = make.index,
-                         param = params,
-                         filter = bam.filter)
+    Rsamtools::filterBam(
+      file = bams[j],
+      destination = destination.files[j],
+      indexDestination = make.index,
+      param = params,
+      filter = bam.filter
+    )
   }
-  if(ncores > 1 && .Platform$OS.type == "unix" && base::length(bams) > 1L){
+
+  if (ncores > 1L && .Platform$OS.type == "unix" && base::length(bams) > 1L) {
     avail.cores <- parallel::detectCores()
-    if(!base::is.na(avail.cores) && avail.cores >= 1L){
-      ncores <- base::min(ncores, avail.cores, base::length(bams))
+    if (!base::is.na(avail.cores) && avail.cores >= 1L) {
+      ncores <- base::min(base::as.integer(ncores), avail.cores, base::length(bams))
     }
     res <- parallel::mclapply(base::seq_len(base::length(bams)), filter_one, mc.cores = ncores)
-    failed <- base::vapply(res, base::inherits, base::logical(1), what = "try-error")
-    if(base::any(failed)){
-      base::stop("BAM denoising failed: ", res[[base::which(failed)[1]]])
+    failed <- base::vapply(res, function(el) base::is.null(el) || base::inherits(el, "try-error"), base::logical(1))
+    if (base::any(failed)) {
+      bad <- res[[base::which(failed)[1L]]]
+      msg <- if (base::is.null(bad)) "parallel worker terminated unexpectedly (returned NULL)" else base::as.character(bad)
+      base::stop("BAM denoising failed: ", msg)
     }
-  }else{
-    for(j in base::seq_len(base::length(bams))){
+  } else {
+    for (j in base::seq_len(base::length(bams))) {
       filter_one(j)
     }
   }

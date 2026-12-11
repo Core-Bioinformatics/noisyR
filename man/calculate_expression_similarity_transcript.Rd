@@ -2,7 +2,7 @@
 % Please edit documentation in R/calculate_expression_similarity_transcript.R
 \name{calculate_expression_similarity_transcript}
 \alias{calculate_expression_similarity_transcript}
-\title{Calcualte the distance matrices using the BAM files}
+\title{Calculate the expression similarity matrices using BAM alignment files}
 \usage{
 calculate_expression_similarity_transcript(
   bams = NULL,
@@ -19,81 +19,63 @@ calculate_expression_similarity_transcript(
   save.image.every.1000 = FALSE,
   ncores = 1,
   genes.per.batch = 500,
+  use.cigar = TRUE,
+  seed = NULL,
   ...
 )
 }
 \arguments{
 \item{bams, path.bams}{either a path to the directory where the BAM files are
 or a vector of paths to each individual file; if a path is specified,
-it extracts all files that end in .bam; looks in the working directory by default}
+it extracts all files that end in \code{.bam}; looks in the working directory by default}
 
-\item{genes}{a tibble of the exons extracted from the gtf file;
-this is meant for speed if the output of \code{\link{cast_gtf_to_genes}} is already generated,
-or if the user wants to only calculate similarity for a subset of exons}
+\item{genes}{a tibble of the exons extracted from the GTF/GFF file
+(output of \code{\link{cast_gtf_to_genes}})}
 
-\item{path.gtf}{the path to the gtf/gff annotation file (only used if genes is not
-provided); if unspecified, looks for one in the working directory}
+\item{path.gtf}{path to the GTF/GFF annotation file (only used if \code{genes} is \code{NULL})}
 
-\item{expression.matrix}{expression matrix; not necessary but is used to filter the
-gtf to fewer entries and for subsampling if subsample.genes=TRUE;
-if not provided, raw read counts per exon are extracted from the BAM files}
+\item{expression.matrix}{optional expression matrix used to filter \code{genes} and
+for subsampling when \code{subsample.genes = TRUE}; if \code{NULL}, raw read counts per exon
+are extracted from the BAM files}
 
 \item{subsample.genes}{logical, whether to subsample low abundance genes to decrease
-computational time; the first minimum of the distribution of abundances is calculated,
-and genes lower than it are subsampled to match the number of genes higher than it;
-the expression matrix needs to be provided for this calculation;
-a plot is generated to show that minimum}
+computational time (requires \code{expression.matrix})}
 
-\item{make.index}{whether a BAM index should be generated; if this is FALSE (the default)
-and no index exists, the function will exit with an error; the index needs to have
-the same name as each BAM file, but ending with .bam.bai}
+\item{make.index}{whether a BAM index should be generated if missing}
 
-\item{unique.only}{whether only uniquely mapped reads should contribute to the expression
-of a gene/exon; default is TRUE}
+\item{unique.only}{whether only uniquely mapped reads should contribute; default \code{TRUE}}
 
-\item{mapq.unique}{The values of the mapping quality field in the BAM file that corresponds
-to uniquely mapped reads; by default, values of 255 are used as these correspond to
-the most popular aligners, but an adjustment might be needed;
-the mapq scores should be as follows: 255 for STAR, 60 for hisat2,
-255 for bowtie in -k mode, 40 for bowtie2 default, 50 for tophat}
+\item{mapq.unique}{mapping quality values corresponding to uniquely mapped reads;
+default 255 (255 for STAR, 60 for HISAT2, 42 for Bowtie2, 50 for TopHat)}
 
-\item{slack}{slack needs to be >=readLength, adjust for efficiency; the default is 200,
-as it is higher than most modern sequencing experiments}
+\item{slack}{upstream query slack in bp; default 200}
 
-\item{similarity.measure}{one of the similarity metrics to be used, defaults to pearson correlation;
-currently, only correlation is supported}
+\item{similarity.measure}{correlation metric to use; default \code{"correlation_pearson"}}
 
-\item{save.image.every.1000}{whether to save a workspace image after every 1000 exons
-are processed; default is FALSE}
+\item{save.image.every.1000}{logical; whether to save a workspace image upon completion; default \code{FALSE}}
 
-\item{ncores}{Number of cores for parallel computation; defaults to sequential computation,
-but parallelisation is highly encouraged; it is set to detectCores() if higher}
+\item{ncores}{number of cores for parallel computation; default 1}
 
-\item{genes.per.batch}{number of exons whose reads are fetched from each BAM file in
-a single query; larger batches mean fewer queries but more memory; default 500}
+\item{genes.per.batch}{number of exons processed per BAM batch query; default 500}
+
+\item{use.cigar}{logical; if \code{TRUE} (default), use SAMv1 CIGAR strings for exact
+spliced coverage and exon-overlap read counts}
+
+\item{seed}{optional integer seed when \code{subsample.genes = TRUE}}
 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-A list with three elements: the first element is the expression matrix,
-        as supplied or calculated; the other two are the expression levels matrix and
-        expression levels similarity matrix;
-        they have the same # of columns as the expression matrix,
-        and as many rows as exons processed.
+A list with \code{expression.matrix}, \code{expression.levels}, and
+\code{expression.levels.similarity}.
 }
 \description{
-This function generates an average correlation/distance coefficient
-for every exon present in the BAM files. This is done by calculating
-the point-to-point correlation/distance of the distribution of reads
-across the transcript of each exon and comparing it across samples.
-The reason why exons are used instead of full length genes is that long
-intronic regions artificially increase the correlation since there is
-consistently no expression there, across samples. The user has the
-option to use genes instead, by running \code{\link{cast_gtf_to_genes}} separately,
-with non default parameters.
+Generates an average correlation coefficient for every exon across BAM files
+by comparing SAMv1 CIGAR-aware base coverage profiles across samples. Overlapping exons
+are merged via \code{GenomicRanges::reduce()} so each locus is scanned once per BAM.
 }
 \examples{
-bams <- rep(system.file("extdata", "ex1.bam", package="Rsamtools", mustWork=TRUE), 2)
+bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
 genes <- data.frame("id" = 1:2,
                     "gene_id" = c("gene1", "gene2"),
                     "seqid" = c("seq1", "seq2"),

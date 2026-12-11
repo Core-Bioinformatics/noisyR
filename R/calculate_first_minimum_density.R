@@ -8,11 +8,11 @@
 #' can also be a vector
 #' @param log.transform whether to log-transform the data before the density estimation;
 #' default is TRUE
-#' @param adjust adjust factor for the smoothing, passed to density(); default is 2
+#' @param adjust adjust factor for the smoothing, passed to \code{stats::density()}; default is 2
 #' @param makeplots a logical value of whether a plot with a vertical line on the minimum found
-#' should be printed for each column of the matrix.
+#' should be printed for each column of the matrix
 #' @return The function outputs a single value corresponding to the median of the minima calculated
-#' for each column of the matrix. floor() is taken as a conservative estimate
+#' for each column of the matrix. \code{floor()} is taken as a conservative estimate.
 #' @export
 #' @examples
 #' calculate_first_minimum_density(
@@ -20,68 +20,76 @@
 #'   log.transform=FALSE, makeplots=TRUE
 #' )
 #'
-calculate_first_minimum_density = function(mat, log.transform=TRUE, adjust=2, makeplots=FALSE){
-  if(base::is.vector(mat)){mat <- base::as.matrix(mat, ncol=1)}
-  firstmin.vector <- base::vector(length=base::ncol(mat))
-  for(j in base::seq_len(base::ncol(mat))){
+calculate_first_minimum_density <- function(mat, log.transform = TRUE, adjust = 2, makeplots = FALSE) {
+  if (base::is.vector(mat)) {
+    mat <- base::matrix(mat, ncol = 1L)
+  } else if (base::inherits(mat, "Matrix")) {
+    mat <- base::as.matrix(mat)
+  }
+  n.cols <- base::ncol(mat)
+  firstmin.vector <- base::numeric(n.cols)
+  for (j in base::seq_len(n.cols)) {
     something.is.wrong <- FALSE
-    vec <- mat[,j]
-    if(log.transform){vec = base::log2(vec+1)}
-    dens <- stats::density(vec, adjust=adjust)
-    i <- 2
-    while(dens$y[i]==base::max(dens$y[1:i])){
-      i = i + 1
-      if(i > base::length(dens$y)){
+    vec <- base::as.numeric(mat[, j])
+    vec <- vec[base::is.finite(vec)]
+    if (log.transform) {
+      vec <- base::log2(base::pmax(vec, 0) + 1)
+    }
+    if (base::length(vec) < 2L || base::min(vec) == base::max(vec)) {
+      next
+    }
+    dens <- stats::density(vec, adjust = adjust, na.rm = TRUE)
+    i <- 2L
+    while (dens$y[i] == base::max(dens$y[1L:i])) {
+      i <- i + 1L
+      if (i > base::length(dens$y)) {
         something.is.wrong <- TRUE
         break
       }
     }
-    i = i - 1
+    i <- i - 1L
     firstmax <- dens$x[i]
     idmax <- base::match(firstmax, dens$x)
     i <- idmax
-    while(dens$y[i]==base::min(dens$y[idmax:i])){
-      i = i + 1
-      if(i > base::length(dens$y)){
+    while (dens$y[i] == base::min(dens$y[idmax:i])) {
+      i <- i + 1L
+      if (i > base::length(dens$y)) {
         something.is.wrong <- TRUE
         break
       }
     }
-    i = i - 1
-    if(!something.is.wrong){
-      xmain <- dens$x[i:length(dens$x)]
-      ymain <- dens$y[i:length(dens$x)]
+    i <- i - 1L
+    if (!something.is.wrong) {
+      xmain <- dens$x[i:base::length(dens$x)]
+      ymain <- dens$y[i:base::length(dens$x)]
       secondmax <- xmain[base::which.max(ymain)]
       below.secondmax <- xmain < secondmax
-      if(!base::any(below.secondmax)){
+      if (!base::any(below.secondmax)) {
         something.is.wrong <- TRUE
-      }else{
+      } else {
         firstmin <- xmain[below.secondmax][base::which.min(ymain[below.secondmax])]
       }
-      if(!something.is.wrong){
-        if(makeplots){
-          x=NULL; y=NULL
-          print(ggplot2::ggplot(data=base::data.frame("x"=dens$x, "y"=dens$y)) +
-                  ggplot2::theme_minimal() +
-                  ggplot2::geom_line(mapping=ggplot2::aes(x=x, y=y)) +
-                  ggplot2::geom_vline(xintercept=firstmin, color="blue"))
+      if (!something.is.wrong) {
+        if (makeplots) {
+          x <- NULL; y <- NULL
+          base::print(ggplot2::ggplot(data = base::data.frame("x" = dens$x, "y" = dens$y)) +
+                        ggplot2::theme_minimal() +
+                        ggplot2::geom_line(mapping = ggplot2::aes(x = x, y = y)) +
+                        ggplot2::geom_vline(xintercept = firstmin, color = "blue"))
         }
-        if(log.transform){
-          firstmax = 2^firstmax
-          secondmax = 2^secondmax
-          firstmin = 2^firstmin
+        if (log.transform) {
+          firstmin <- 2^firstmin
         }
         firstmin.vector[j] <- firstmin
       }
     }
   }
-  if(base::sum(firstmin.vector == 0) > base::length(firstmin.vector) / 2){
+  if (base::sum(firstmin.vector <= 0) > base::length(firstmin.vector) / 2) {
     base::message("Distribution does not appear to have two peaks, returning zero")
     firstmin.vector.median <- 0
-  }else{
+  } else {
     firstmin.vector <- firstmin.vector[firstmin.vector > 0]
     firstmin.vector.median <- base::floor(stats::median(firstmin.vector))
   }
-
   return(firstmin.vector.median)
 }

@@ -11,92 +11,87 @@ noisyr_adjacency_streaming(
   n.total = NULL,
   full.adj = NULL,
   sketch.size = 10000L,
-  two.pass = TRUE,
+  two.pass = FALSE,
   adaptive = TRUE,
   window.frac = 0.02,
   n.step.fraction = 0.05,
-  similarity.measure = "concordance",
+  similarity.measure = "topset",
   method.chosen = "Boxplot-IQR",
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
-  null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE,
+  null.adjust = TRUE,
+  weight.mode = c("magnitude", "signed", "positive"),
+  z.min = 3,
+  tool = "auto",
   seed = NULL
 )
 }
 \arguments{
 \item{sources}{list of \code{>= 2} stream functions or edge-list file paths}
 
-\item{top.m}{positive integer number of top edges retained per replicate;
-automatically widened (4x) if the threshold approaches the boundary and
-\code{adaptive = TRUE}}
+\item{top.m}{positive integer number of top active edges retained per replicate;
+automatically widened (4x) when \code{adaptive = TRUE}}
 
 \item{symmetric}{logical; undirected (\code{TRUE}) or directed (\code{FALSE})}
 
 \item{n.total}{optional total candidate edge universe size \eqn{n}}
 
-\item{full.adj}{optional full-data adjacency network to threshold at the
-derived edge count \eqn{K}}
+\item{full.adj}{optional full-data adjacency network to threshold at \eqn{K}}
 
 \item{sketch.size}{background reservoir quantile-sketch size; default 10000}
 
-\item{two.pass}{logical; pass through to
-\code{\link{prepare_adjacency_edges_streaming}}; default \code{TRUE}}
+\item{two.pass}{logical; default \code{FALSE} (exact for \code{"topset"}; set
+\code{TRUE} if using legacy sliding-window \code{"concordance"})}
 
 \item{adaptive}{logical; automatically widen \code{top.m} if the threshold
-approaches the pre-filter boundary; default \code{TRUE}}
+approaches the boundary; default \code{TRUE}}
 
-\item{window.frac}{sliding-window fraction of kept edges; default 0.02}
+\item{window.frac}{sliding-window fraction (legacy methods only); default 0.02}
 
-\item{n.step.fraction}{step size as fraction of window; default 0.05}
+\item{n.step.fraction}{step size fraction (legacy methods only); default 0.05}
 
-\item{similarity.measure}{\code{"concordance"} (default) or any metric in
-\code{\link{get_methods_correlation_distance}}}
+\item{similarity.measure}{\code{"topset"} (default), \code{"concordance"}, or
+any metric in \code{\link{get_methods_correlation_distance}}}
 
-\item{method.chosen}{thresholding method; default \code{"Boxplot-IQR"}}
+\item{method.chosen}{thresholding method (legacy methods only); default \code{"Boxplot-IQR"}}
 
-\item{similarity.threshold}{minimum reproducibility threshold; default 0.3}
+\item{similarity.threshold}{minimum excess reproducibility threshold (numeric or
+\code{"auto"}); default 0.3}
 
-\item{binsize}{log2 bin width; default 0.1}
+\item{binsize}{log2 bin width (legacy Boxplot methods); default 0.1}
 
-\item{delta}{concordance tolerance in log2 tail score; default 1}
-
-\item{null.adjust}{logical; chance-adjust concordance against the analytical
-independent-ranking null rate; default \code{TRUE}}
+\item{delta}{log2 rank tolerance (\eqn{c = 2^{\delta}}); default 1}
 
 \item{n.cores}{number of cores on unix-alikes; default 1}
 
 \item{warn.overlap}{logical; warn when top-edge Jaccard > 0.98; default \code{TRUE}}
 
+\item{null.adjust}{logical; subtract exact analytical independence null; default \code{TRUE}}
+
+\item{weight.mode}{\code{"magnitude"} (default), \code{"signed"}, or \code{"positive"}}
+
+\item{z.min}{minimum analytical Z-score under \code{"topset"}; default 3.0}
+
+\item{tool}{optional external tool schema for file paths; default \code{"auto"}}
+
 \item{seed}{optional integer seed for reservoir sketch sampling}
 }
 \value{
-A \code{noisyr_adjacency_result} list identical in structure to
-\code{\link{noisyr_adjacency}}.
+A \code{noisyr_adjacency_result} list.
 }
 \description{
-Runs the full \code{\link{noisyr_adjacency}} concordance and
-thresholding pipeline on streamed replicate sources via
-\code{\link{prepare_adjacency_edges_streaming}}, keeping peak memory at
-\eqn{O(\text{top.m} \cdot R)} instead of \eqn{O(G^2 \cdot R)}.
-}
-\examples{
-set.seed(42)
-true_idx <- sample(seq_len(25 * 25), 35)
-reps <- lapply(1:3, function(r) {
-  m <- matrix(stats::rlnorm(625, 0, 0.5), 25, 25,
-              dimnames = list(paste0("G", 1:25), paste0("G", 1:25)))
-  m[true_idx] <- m[true_idx] + 10 * stats::rlnorm(35, 0, 0.2)
-  diag(m) <- 0
-  m
-})
-streams <- lapply(reps, stream_dense_blocks, symmetric = FALSE, block.cols = 10)
-res <- noisyr_adjacency_streaming(streams, top.m = 150, symmetric = FALSE, seed = 1)
-res$n.edges
+Runs the full \code{\link{noisyr_adjacency}} pipeline on streamed
+replicate sources via \code{\link{prepare_adjacency_edges_streaming}}. Under the
+default \code{similarity.measure = "topset"} with \code{two.pass = FALSE},
+single-pass streaming is mathematically identical to full-matrix computation
+for every \eqn{K \le \text{top.m} / 2^{\delta}} while bounding peak memory to
+the union of per-replicate top-\code{top.m} sets.
 }
 \seealso{
 \code{\link{prepare_adjacency_edges_streaming}},
-\code{\link{noisyr_adjacency}}, \code{\link{stream_dense_blocks}}
+\code{\link{noisyr_adjacency}}, \code{\link{stream_dense_blocks}},
+\code{\link{read_grn_edges}}
 }

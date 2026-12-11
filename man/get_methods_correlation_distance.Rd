@@ -8,16 +8,17 @@ get_methods_correlation_distance(names = TRUE)
 }
 \arguments{
 \item{names}{whether to output names (default) or characterisation
-as similarity or dissimilarity (used internally to invert dissimilarity measures)}
+as similarity (\code{"s"}) or dissimilarity (\code{"d"}) (used internally to invert
+dissimilarity measures)}
 }
 \value{
-A character vector of options for the method arguement of the similarity calculation;
-if names=FALSE, a vector of types (similarity/dissimilarity measure) of the same length
+A character vector of options for the \code{similarity.measure} argument;
+if \code{names = FALSE}, a vector of types (\code{"s"} / \code{"d"}) of the same length.
 }
 \description{
 This function outputs the methods available for the calculation of
-the correlation or distance. The standard correlation methods use stats::cor and
-a wide variety of distance methods are available using the philentropy package.
+the correlation or distance. The standard correlation methods use \code{stats::cor} and
+a wide variety of distance methods are available using the \code{philentropy} package.
 To be used as input in \code{\link{calculate_expression_similarity_counts}} or
 \code{\link{calculate_expression_similarity_transcript}}.
 }

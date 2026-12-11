@@ -1,22 +1,44 @@
-#' Launch the interactive noisyR app
-#' @description Opens a Shiny app covering both the count matrix approach
-#' (loading counts, computing window similarities, interactively comparing
-#' noise threshold methods/sliders, and exporting denoised matrices) and the
-#' GRN adjacency network approach (uploading replicate edge lists or running
-#' the built-in directed GRN demo, exploring concordance curves with an instant
-#' threshold slider, checking replicate overlap, and downloading denoised edge
-#' lists and reproducible R scripts).
-#' @param ... arguments passed on to \code{shiny::runApp}, e.g. \code{port} or \code{launch.browser}
-#' @return Called for its side effect of running the app.
+#' Launch the interactive noisyR Shiny app
+#' @description Opens an interactive dashboard for both the count-matrix
+#' denoising workflow (similarity curves, instant threshold selection, method
+#' comparison heatmap, raw-count or adjusted export) and the GRN adjacency
+#' denoising workflow (multi-replicate upload or demo, top-set overlap /
+#' concordance curves, signed weight modes, calibrated \code{K = 0} abstention,
+#' overlap warnings, and reproducible R script export).
+#' Requires the optional packages \pkg{shiny}, \pkg{bslib}, and \pkg{plotly}.
+#' @param max.upload.mb maximum upload size in megabytes for \code{fileInput};
+#' default 100
+#' @param max.cores server-side cap on the worker cores exposed in the UI;
+#' defaults to \code{min(4L, parallel::detectCores())}
+#' @param ... arguments passed on to \code{\link[shiny]{runApp}} (such as
+#' \code{port}, \code{host}, or \code{launch.browser})
+#' @return The return value of \code{\link[shiny]{runApp}}.
 #' @export
 #' @examples
-#' if(interactive()) run_noisyr_app()
-run_noisyr_app <- function(...){
-  needed <- c("shiny", "bslib", "plotly")
-  missing <- needed[!base::vapply(needed, base::requireNamespace, base::logical(1), quietly=TRUE)]
-  if(base::length(missing) > 0){
-    base::stop("The app needs the following packages: ", base::paste(missing, collapse=", "),
-               "; install them with install.packages()")
+#' if (interactive()) {
+#'   run_noisyr_app()
+#' }
+run_noisyr_app <- function(max.upload.mb = 100, max.cores = NULL, ...) {
+  needed <- base::c("shiny", "bslib", "plotly")
+  missing <- needed[!base::vapply(needed, base::requireNamespace, base::logical(1), quietly = TRUE)]
+  if (base::length(missing) > 0L) {
+    base::stop("Install ", base::paste(missing, collapse = ", "), " to run the noisyR app")
   }
-  shiny::runApp(base::system.file("shiny", "noisyR_app", package="noisyr", mustWork=TRUE), ...)
+  app.dir <- base::system.file("shiny", "noisyR_app", package = "noisyr")
+  if (app.dir == "") base::stop("Could not find the Shiny app directory in the noisyr installation")
+
+  if (base::is.null(max.cores)) {
+    avail <- parallel::detectCores()
+    max.cores <- if (!base::is.na(avail) && avail >= 1L) base::min(4L, base::as.integer(avail)) else 1L
+  } else {
+    max.cores <- base::max(1L, base::as.integer(max.cores))
+  }
+  max.upload.mb <- base::max(5, base::as.numeric(max.upload.mb))
+
+  old.opt <- base::getOption("shiny.maxRequestSize")
+  base::options(shiny.maxRequestSize = max.upload.mb * 1024^2)
+  base::on.exit(base::options(shiny.maxRequestSize = old.opt), add = TRUE)
+
+  shiny::shinyOptions(noisyr_max_cores = max.cores, noisyr_max_upload_mb = max.upload.mb)
+  shiny::runApp(app.dir, ...)
 }

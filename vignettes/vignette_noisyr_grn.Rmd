@@ -1,0 +1,140 @@
+---
+title: "GRN Adjacency Denoising with noisyR v2"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{GRN Adjacency Denoising with noisyR v2}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+library(noisyr)
+```
+
+## Overview
+
+`noisyR` v2 extends the signal-to-noise transition principle from expression
+counts to weighted gene regulatory network (GRN) adjacency matrices and edge
+lists. Rather than choosing an arbitrary edge-weight cutoff or top-$K$,
+`noisyr_adjacency()` measures how reproducibly edges enter the top ranks across
+**independent replicates** (disjoint cell subsets or whole biological donors /
+spatial blocks) using exact tie-aware geometric-grid **top-set overlap** against
+the analytical hypergeometric null.
+
+Key properties:
+
+- **Tool-agnostic**: works on dense matrices, sparse `Matrix` objects,
+  edge-list `data.frame`s, and streamed CSV/TSV/gz/Parquet outputs from
+  GRNBoost2, pySCENIC, SCENIC+, CellOracle, LINGER, GENIE3, or Ridge/CLR.
+- **Sign-aware**: `weight.mode = "signed"` ranks by `|weight|` while requiring
+  activation (`+`) / repression (`-`) sign agreement across folds with an exact
+  sign-adjusted hypergeometric null.
+- **Calibrated abstention**: when a network contains no reproducible signal
+  (all-zero or pure noise), `noisyr_adjacency()` cleanly returns `n.edges = 0`
+  with `status = "no_crossing"` or `"insufficient_evidence"`.
+- **Leakage-safe experimental design**: `split_cells_for_grn(..., groups = ...)`
+  holds whole donors/sections intact (GroupKFold), and
+  `infer_grn_replicates(..., preprocess.fn = ...)` fits normalisation/scaling
+  strictly inside each fold.
+
+## 1. Disjoint & Donor-Grouped Fold Inference
+
+```{r fold_inference}
+set.seed(42)
+n_cells <- 180L
+n_genes <- 25L
+donors <- rep(paste0("Donor", 1:6), each = 30L)
+genes <- paste0("G", seq_len(n_genes))
+
+# Simulate latent regulatory module: G1-G4 activate/repress G5-G12
+expr <- matrix(stats::rnorm(n_cells * n_genes), n_cells, n_genes,
+               dimnames = list(paste0("C", seq_len(n_cells)), genes))
+for (tf in 1:4) {
+  targets <- (5 + (tf - 1) * 2):(6 + (tf - 1) * 2)
+  sgn <- if (tf %% 2 == 1) 1 else -1
+  expr[, targets] <- expr[, targets] + sgn * 1.4 * expr[, tf]
+}
+
+# Fit scaling strictly inside each donor-grouped fold (no cross-donor leakage)
+reps <- infer_grn_replicates(
+  expr,
+  infer.fn = function(x) {
+    m <- stats::cor(x)
+    diag(m) <- 0
+    m
+  },
+  n.rep = 3L,
+  by = "rows",
+  groups = donors,
+  preprocess.fn = scale,
+  seed = 101
+)
+print(reps)
+```
+
+## 2. Signed GRN Denoising and Per-Edge Reproducibility
+
+```{r signed_grn}
+res <- noisyr_adjacency(
+  reps,
+  symmetric = TRUE,
+  weight.mode = "signed",
+  similarity.threshold = 0.30
+)
+print(res)
+head(res$selected.edges)
+```
+
+`plot(res)` visualises both local-shell and cumulative excess overlap above the
+analytical null across $K$, together with the threshold and selected $K^*$:
+
+```{r plot_grn, fig.width = 6, fig.height = 4}
+plot(res)
+```
+
+## 3. Calibrated Abstention Under Pure Noise (`K = 0`)
+
+Under pure independent noise (no shared regulatory structure), excess top-set
+overlap remains near `0` and fails the analytical $Z$-score gate, returning
+`n.edges = 0`:
+
+```{r null_abstention}
+set.seed(7)
+null_reps <- lapply(1:3, function(r) {
+  m <- matrix(stats::rnorm(25 * 25), 25, 25, dimnames = list(genes, genes))
+  diag(m) <- 0
+  m
+})
+res_null <- noisyr_adjacency(null_reps, symmetric = FALSE, similarity.threshold = 0.30)
+print(res_null)
+```
+
+## 4. Calibrated Regulator-Level QC
+
+`calculate_regulator_reproducibility()` evaluates per-regulator target-profile
+consistency after double-centering target baselines and calibrating against the
+empirical cross-regulator null (`q_value`):
+
+```{r regulator_qc}
+reg_qc <- calculate_regulator_reproducibility(reps)
+head(reg_qc[order(-reg_qc$mean_similarity), ])
+```
+
+## 5. Bounded-Memory Streaming for Large Networks
+
+For large networks (e.g. 20,000 genes / 40M+ edges per fold from GRNBoost2 or
+pySCENIC), pass chunk iterators (`stream_dense_blocks()`) or edge-list file
+paths (`read_grn_edges(..., stream = TRUE)`) directly to
+`noisyr_adjacency_streaming()`. Under the default `similarity.measure = "topset"`
+and `two.pass = FALSE`, single-pass streaming matches full-matrix evaluation
+exactly for every $K \le \text{top.m} / 2^{\delta}$:
+
+```{r streaming_demo}
+streams <- lapply(reps$adj.list, stream_dense_blocks, symmetric = TRUE, block.cols = 10L)
+res_stream <- noisyr_adjacency_streaming(
+  streams, top.m = 100L, symmetric = TRUE, weight.mode = "signed",
+  full.adj = reps$full.adj, similarity.threshold = 0.30
+)
+c(in_memory_K = res$n.edges, streaming_K = res_stream$n.edges)
+```

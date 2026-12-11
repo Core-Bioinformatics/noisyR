@@ -16,8 +16,9 @@ calculate_noise_threshold(
 \arguments{
 \item{expression}{either an expression summary (as calculated by
 \code{\link{calculate_expression_similarity_counts}} or \code{\link{calculate_expression_similarity_transcript}}),
-which should be a list with 3 slots: expression.matrix, expression.levels, expression.levels.similarity;
-alternatively, just an expression matrix; only density based methods are available for the latter case}
+which should be a list with 3 slots: \code{expression.matrix}, \code{expression.levels},
+\code{expression.levels.similarity}; alternatively, just an expression matrix (only density based
+methods are available for the latter case)}
 
 \item{similarity.threshold}{similarity (correlation or inverse distance) threshold to be used
 to find corresponding noise threshold; the default, 0.25 is usually suitable for the
@@ -28,9 +29,9 @@ must be one of \code{\link{get_methods_calculate_noise_threshold}}; defaults to 
 
 \item{binsize}{size of each bin in the boxplot methods; defaults to 0.1 (on a log-scale)}
 
-\item{minimum.observations.per.bin}{minumum number of observations allowed in each bin of the boxplot;
+\item{minimum.observations.per.bin}{minimum number of observations allowed in each bin of the boxplot;
 if a bin has fewer observations, it is merged with the one to its left; default is calculated as:
-ceiling(number of observations / number of bins / 10)}
+\code{ceiling(number of observations / number of bins / 10)}}
 
 \item{...}{arguments passed on to other methods}
 }
@@ -45,8 +46,8 @@ A variety of methods are available to obtain a noise threshold using an input si
 }
 \examples{
 expression.summary <- calculate_expression_similarity_counts(
-    expression.matrix = matrix(1:100, ncol=5),
-    method = "correlation_pearson",
+    expression.matrix = matrix(1:100, ncol = 5),
+    similarity.measure = "correlation_pearson",
     n.elements.per.window = 3)
 calculate_noise_threshold(expression.summary)
 }

@@ -2,7 +2,7 @@
 % Please edit documentation in R/noisyr_adjacency_ext.R
 \name{prepare_adjacency_edges_streaming}
 \alias{prepare_adjacency_edges_streaming}
-\title{Streaming quantile-sketch preparation of replicate GRN edge scores}
+\title{Streaming tie-aware preparation of replicate GRN edge scores}
 \usage{
 prepare_adjacency_edges_streaming(
   sources,
@@ -10,71 +10,57 @@ prepare_adjacency_edges_streaming(
   symmetric = FALSE,
   n.total = NULL,
   sketch.size = 10000L,
-  two.pass = TRUE,
+  two.pass = FALSE,
   chunk.rows = 200000L,
+  weight.mode = c("magnitude", "signed", "positive"),
+  tool = "auto",
   seed = NULL
 )
 }
 \arguments{
-\item{sources}{list of \code{>= 2} replicate sources, where each element is
-either a chunk-iterator function \code{function(callback)} calling
-\code{callback(from, to, weight)} or a character file path to an edge-list
-CSV/TSV file}
+\item{sources}{list of \code{>= 2} replicate sources (chunk-iterator functions
+or CSV/TSV/gz/Parquet file paths)}
 
-\item{top.m}{positive integer number of top edges retained exactly per
+\item{top.m}{positive integer number of top active edges retained per
 replicate; default \code{50000L}}
 
-\item{symmetric}{logical; \code{TRUE} for undirected edges, \code{FALSE} for
-directed edges; default \code{FALSE}}
+\item{symmetric}{logical; \code{TRUE} for undirected, \code{FALSE} for directed}
 
-\item{n.total}{optional total candidate edge universe size \eqn{n}; if
-\code{NULL}, defaults to the maximum number of streamed edges observed in any
-replicate}
+\item{n.total}{optional total candidate edge universe size \eqn{n}}
 
-\item{sketch.size}{number of background quantile-sketch samples retained per
-replicate; default \code{10000L}}
+\item{sketch.size}{background reservoir quantile-sketch size; default \code{10000L}}
 
-\item{two.pass}{logical; if \code{TRUE} (default), performs a second bounded
-pass over each stream to score edges that appeared only in another
-replicate's top-\code{top.m} using the replicate's quantile sketch. Set
-\code{FALSE} for single-pass streams (exact for concordance at ranks
-\eqn{\le \text{top.m} / 2} with \eqn{\delta = 1})}
+\item{two.pass}{logical; if \code{TRUE}, performs a second bounded pass to
+score edges present only in another replicate's top-\code{top.m} (unnecessary
+for \code{similarity.measure = "topset"}, where single-pass \code{FALSE} is
+mathematically exact for all \eqn{K \le \text{top.m} / 2^{\delta}}); default \code{FALSE}}
 
-\item{chunk.rows}{chunk size (lines) when reading edge-list file paths;
-default \code{200000L}}
+\item{chunk.rows}{lines per chunk for file sources; default \code{200000L}}
 
-\item{seed}{optional integer seed for reproducible reservoir sketch sampling}
+\item{weight.mode}{weight ranking and sign handling: \code{"magnitude"}
+(default), \code{"signed"}, or \code{"positive"}}
+
+\item{tool}{optional external tool schema passed to \code{\link{read_grn_edges}}
+for file paths; default \code{"auto"}}
+
+\item{seed}{optional integer seed for reservoir sampling (restores RNG state)}
 }
 \value{
 A \code{noisyr_adjacency_edges} object compatible with
-\code{\link{calculate_edge_concordance}},
+\code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
 \code{\link{adjacency_edges_from_curves}}, and
 \code{\link{noisyr_adjacency_streaming}}.
 }
 \description{
-Bounded-memory (\eqn{O(M \cdot R)}) alternative to
-\code{\link{prepare_adjacency_edges}} designed for very large networks
-(e.g. 20k x 20k genes, 200M+ candidate edges). Each replicate is streamed in
-chunks (from a block-iterator function such as
-\code{\link{stream_dense_blocks}} or from an edge-list CSV/TSV file path).
-For each replicate, an exact running top-\code{top.m} set and a
-\code{sketch.size}-point uniform reservoir quantile sketch of the background
-tail are maintained.
-}
-\examples{
-set.seed(1)
-reps <- lapply(1:3, function(r) {
-  m <- matrix(stats::rlnorm(400, 0, 0.4), 20, 20,
-              dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
-  diag(m) <- 0
-  m
-})
-streams <- lapply(reps, stream_dense_blocks, symmetric = FALSE, block.cols = 10)
-edges <- prepare_adjacency_edges_streaming(streams, top.m = 80, symmetric = FALSE, seed = 1)
-dim(edges$X)
+Bounded-memory alternative to \code{\link{prepare_adjacency_edges}}
+designed for very large networks (e.g. 20k x 20k genes, 40M–400M edges).
+Tracks exact boundary-tie multiplicity across the entire stream so tied
+background weights are never artificially promoted to strong ranks, filters
+inactive/zero weights and self-loops consistently, supports gzipped CSV/TSV
+and Parquet edge-list paths, and preserves exact single-pass parity under
+\code{similarity.measure = "topset"}.
 }
 \seealso{
-\code{\link{stream_dense_blocks}},
-\code{\link{noisyr_adjacency_streaming}},
-\code{\link{prepare_adjacency_edges}}
+\code{\link{stream_dense_blocks}}, \code{\link{read_grn_edges}},
+\code{\link{noisyr_adjacency_streaming}}
 }

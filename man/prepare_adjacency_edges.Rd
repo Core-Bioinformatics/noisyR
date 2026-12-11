@@ -2,46 +2,47 @@
 % Please edit documentation in R/noisyr_adjacency.R
 \name{prepare_adjacency_edges}
 \alias{prepare_adjacency_edges}
-\title{Prepare tail-score edge matrix from replicate GRN adjacency networks}
+\title{Prepare tail-score and exact-rank edge matrix from replicate GRN adjacency networks}
 \usage{
 prepare_adjacency_edges(
   adj.list,
   symmetric = NULL,
   top.m = NULL,
-  n.total = NULL
+  n.total = NULL,
+  weight.mode = c("magnitude", "signed", "positive")
 )
 }
 \arguments{
-\item{adj.list}{list of \code{>= 2} replicate adjacency networks (all dense
-matrices of matching dimensions, all sparse \code{Matrix} objects of matching
-dimensions, or all edge-list \code{data.frame}s)}
+\item{adj.list}{list of \code{>= 2} replicate adjacency networks}
 
-\item{symmetric}{logical; \code{TRUE} for undirected networks (upper triangle
-only), \code{FALSE} for directed networks (all non-self pairs). If
-\code{NULL}, inferred from \code{adj.list[[1]]} (defaults to \code{FALSE} for
-edge lists)}
+\item{symmetric}{logical; \code{TRUE} for undirected networks (square matrices),
+\code{FALSE} for directed networks. If \code{NULL}, inferred from \code{adj.list[[1]]}}
 
 \item{top.m}{optional positive integer pre-filter keeping the union of each
-replicate's top \code{top.m} edges; \code{NULL} keeps all candidate edges}
+replicate's top \code{top.m} active edges; \code{NULL} keeps all candidate/observed edges}
 
-\item{n.total}{optional total number of candidate edges in the full network
-(used for sparse/edge-list inputs where zero-weight edges are omitted); if
-\code{NULL}, inferred from matrix dimensions or unique node sets}
+\item{n.total}{optional total number of candidate edges in the full network}
+
+\item{weight.mode}{how edge weights are ranked and signed:
+\code{"magnitude"} (default, rank by \code{|weight|}, preserves signs),
+\code{"signed"} (rank by \code{|weight|} and require sign agreement during
+reproducibility assessment), or \code{"positive"} (positive weights only;
+\code{<= 0} treated as inactive)}
 }
 \value{
-A list of class \code{noisyr_adjacency_edges} holding the tail-score
-matrix \code{X}, edge identifiers (\code{edge.table} and, for dense matrices,
-\code{idx}/\code{kept}), top weights per replicate (\code{top.weights}),
-cached \code{consensus.score}, and replicate overlap diagnostics.
+A list of class \code{noisyr_adjacency_edges} holding \code{X} (tail scores),
+\code{ranks} (exact tie-aware upper-tail ranks, \code{Inf} for inactive/zero edges),
+\code{signs} (\code{+1L/-1L/0L}), \code{active.counts}, \code{edge.table},
+\code{top.weights}, \code{consensus.score}, \code{consensus.sign}, and diagnostics.
 }
 \description{
 Converts a list of replicate weighted adjacency networks into a
-tool-agnostic edge-by-replicate tail-score matrix \eqn{x = n / n_{\ge} - 1},
-where \eqn{n_{\ge}} is the number of edges in that replicate at least as
-strong, so \eqn{\log_2(x + 1) = -\log_2(\text{tail fraction})}. Supports
-dense numeric matrices, sparse \code{Matrix} objects, and edge-list
-\code{data.frame}s (\code{from}, \code{to}, \code{weight}) without densifying
-sparse or edge-list inputs.
+tool-agnostic edge-by-replicate representation containing exact tie-aware
+upper-tail ranks \eqn{n_{\ge}}, tail scores \eqn{x = n / n_{\ge} - 1}, and
+edge signs. Supports dense numeric matrices, sparse \code{Matrix} objects
+(via exact 53-bit integer composite keys), and edge-list \code{data.frame}s
+without densifying sparse or edge-list inputs. Automatically validates and
+aligns permuted row/column names across replicates.
 }
 \examples{
 set.seed(1)
@@ -55,5 +56,6 @@ edges <- prepare_adjacency_edges(reps, symmetric = TRUE)
 dim(edges$X)
 }
 \seealso{
-\code{\link{calculate_edge_concordance}}, \code{\link{noisyr_adjacency}}
+\code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
+\code{\link{noisyr_adjacency}}
 }

@@ -1,12 +1,13 @@
-## Wave 2 GRN validation suite:
-## Compares noisyr::noisyr_adjacency() and noisyr_adjacency_streaming() against
-## IDR (Li et al. 2011), Empirical-Bayes locfdr, Permutation FDR (5%), Stability
-## Selection, and Oracle across:
-##   1. Linear Gaussian SEM + Ridge (baseline)
-##   2. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout + GENIE3-RF
-##   3. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout + Ridge
-##   4. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout + CLR (undirected)
-## Plus regulator-level reproducibility QC evaluation (active vs decoy TFs).
+## Wave 3 GRN validation & stress-gate suite:
+## Evaluates noisyr::noisyr_adjacency() (top-set overlap default, auto-calibration,
+## single-pass streaming) against IDR (Li et al. 2011), Empirical-Bayes locfdr,
+## Permutation FDR (5%), Stability Selection, and Oracle across:
+##   0. Wave 3 Stress Gates: C1 density tracking (200..20,000), C2 independent per-fold
+##      strengths, and null abstention (all-zero & pure white-noise -> K = 0).
+##   1. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout (G=400 & G=1500)
+##      with real GENIE3-RF (unbiased impurity_corrected), Ridge, and CLR.
+##   2. Matched-distribution Regulator QC (cell-permuted decoy TFs passing through the
+##      exact same preprocessing and inference pipeline).
 ##
 ## Usage: Rscript analysis/grn_noise/run_validation_v2.R [out_dir] [n_cores]
 
@@ -22,7 +23,7 @@ source("analysis/grn_noise/R/comparators_v2.R")
 
 eval_full_cut <- function(full.adj, symmetric, k, truth.lin) {
   idx <- edge_index(full.adj, symmetric)
-  w <- as.numeric(full.adj[idx])
+  w <- abs(as.numeric(full.adj[idx]))
   k.eff <- min(as.integer(k), length(w))
   if (k.eff <= 0L) {
     return(data.frame(n.edges = 0L, TP = 0L, precision = NA_real_, recall = 0, F1 = 0))
@@ -31,88 +32,172 @@ eval_full_cut <- function(full.adj, symmetric, k, truth.lin) {
   eval_selection(sel, truth.lin)
 }
 
-run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 5L, n.cores = 4L) {
+## 0. Stress Gates (Opus C1, C2, Codex null abstention) ------------------------
+cat("=== Stress Gate 1: C1 density tracking (dense G=2000, top.m=NULL, 4 reps) ===\n")
+set.seed(100L)
+G_c1 <- 2000L
+n_cand_c1 <- G_c1 * (G_c1 - 1L)
+cand_c1 <- which(row(matrix(0, G_c1, G_c1)) != col(matrix(0, G_c1, G_c1)))
+c1_rows <- list()
+for (k_true in c(200L, 1000L, 4000L, 20000L)) {
+  true_idx <- sample(cand_c1, k_true)
+  base_sig <- stats::rlnorm(k_true, meanlog = 2.6, sdlog = 0.4)
+  reps_c1 <- lapply(1:4, function(r) {
+    m <- matrix(stats::rlnorm(G_c1 * G_c1, 0, 0.5), G_c1, G_c1)
+    m[true_idx] <- m[true_idx] + base_sig * stats::rlnorm(k_true, 0, 0.25)
+    diag(m) <- 0
+    m
+  })
+  t_c1 <- system.time(
+    res_c1 <- suppressMessages(noisyr::noisyr_adjacency(reps_c1, symmetric = FALSE, similarity.threshold = 0.30))
+  )[3]
+  ev <- eval_selection(res_c1$selected, true_idx)
+  c1_rows[[length(c1_rows) + 1L]] <- cbind(data.frame(gate = "C1_density_tracking", k_true = k_true, time_s = round(t_c1, 2)), ev)
+  cat(sprintf("  K_true=%5d -> K_est=%5d  prec=%.3f  rec=%.3f  F1=%.3f  (%.2fs)\n",
+              k_true, ev$n.edges, ev$precision, ev$recall, ev$F1, t_c1))
+}
+
+cat("\n=== Stress Gate 2: C2 independent per-fold strengths (G=1000, top.m=50000, 4 reps) ===\n")
+G_c2 <- 1000L
+cand_c2 <- which(row(matrix(0, G_c2, G_c2)) != col(matrix(0, G_c2, G_c2)))
+for (k_true in c(200L, 4000L, 20000L)) {
+  set.seed(200L + k_true)
+  true_idx <- sample(cand_c2, k_true)
+  reps_c2 <- lapply(1:4, function(r) {
+    m <- matrix(stats::rlnorm(G_c2 * G_c2, 0, 0.5), G_c2, G_c2)
+    # Completely independent random strength per fold (shuffles internal order!)
+    m[true_idx] <- m[true_idx] + stats::rlnorm(k_true, meanlog = 3.0, sdlog = 0.5)
+    diag(m) <- 0
+    m
+  })
+  res_c2 <- suppressMessages(noisyr::noisyr_adjacency(reps_c2, symmetric = FALSE, top.m = 50000L, similarity.threshold = 0.30))
+  ev <- eval_selection(res_c2$selected, true_idx)
+  c1_rows[[length(c1_rows) + 1L]] <- cbind(data.frame(gate = "C2_indep_strengths", k_true = k_true, time_s = NA_real_), ev)
+  cat(sprintf("  K_true=%5d -> K_est=%5d  prec=%.3f  rec=%.3f  F1=%.3f\n",
+              k_true, ev$n.edges, ev$precision, ev$recall, ev$F1))
+}
+
+cat("\n=== Stress Gate 3: Null abstention (all-zero & pure white-noise -> K = 0) ===\n")
+z_reps <- lapply(1:3, function(r) matrix(0, 50L, 50L))
+res_zero <- suppressMessages(noisyr::noisyr_adjacency(z_reps, symmetric = FALSE))
+set.seed(303L)
+wn_reps <- lapply(1:4, function(r) { m <- matrix(stats::rnorm(200L * 200L), 200L, 200L); diag(m) <- 0; m })
+res_wn <- suppressMessages(noisyr::noisyr_adjacency(wn_reps, symmetric = FALSE, weight.mode = "signed"))
+cat(sprintf("  All-zero:    K=%d  status=%s\n", res_zero$n.edges, res_zero$status))
+cat(sprintf("  White-noise: K=%d  status=%s\n", res_wn$n.edges, res_wn$status))
+stopifnot(res_zero$n.edges == 0L, res_wn$n.edges == 0L)
+
+stress_df <- do.call(rbind, c1_rows)
+utils::write.csv(stress_df, file.path(out.dir, "stress_gates_v3.csv"), row.names = FALSE)
+
+## 1. Nonlinear scRNA-seq Comparator Validation --------------------------------
+run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3L, n.cores = 4L) {
   t0 <- proc.time()[3]
   truth.lin <- truth_index(net, symmetric = symmetric)
-  cat(sprintf("\n=== Scenario: %s (G=%d, TFs=%d, cells=%d, true=%d) ===\n",
-              label, net$G, net$n.tf, nrow(expr), length(truth.lin)))
+  cat(sprintf("\n=== Scenario: %s (G=%d, TFs=%d, cells=%d, reps=%d, true=%d) ===\n",
+              label, net$G, net$n.tf, nrow(expr), n.rep, length(truth.lin)))
 
   reps <- infer_grn_replicates(expr, infer.fn, n.rep = n.rep, by = "rows",
                                seed = 42L, include.full = TRUE, n.cores = n.cores)
   full.adj <- reps$full.adj
   idx <- edge_index(full.adj, symmetric)
-  w.full <- as.numeric(full.adj[idx])
+  w.full <- abs(as.numeric(full.adj[idx]))
 
-  # 1. Oracle (best possible F1 on full-data ranking)
-  pr <- pr_curve(w.full, idx %in% truth.lin)
+  # Ranking AUPR computed strictly for each method's own ranking
+  pr.full <- pr_curve(w.full, idx %in% truth.lin)
   rows <- list()
-  add_row <- function(method, ev, extra = "") {
+  add_row <- function(method, ranking_type, rank_aupr, ev, extra = "") {
     rows[[length(rows) + 1L]] <<- cbind(
-      data.frame(scenario = label, G = net$G, method = method, aupr = round(pr$aupr, 4),
+      data.frame(scenario = label, G = net$G, n_rep = n.rep, method = method,
+                 ranking_source = ranking_type, ranking_aupr = round(rank_aupr, 4),
                  stringsAsFactors = FALSE),
       ev,
       data.frame(note = extra, stringsAsFactors = FALSE)
     )
-    cat(sprintf("  %-30s: K=%5d  prec=%.3f  rec=%.3f  F1=%.3f  %s\n",
-                method, ev$n.edges, ifelse(is.na(ev$precision), 0, ev$precision),
+    cat(sprintf("  %-32s [%-9s AUPR=%.3f]: K=%5d  prec=%.3f  rec=%.3f  F1=%.3f  %s\n",
+                method, ranking_type, rank_aupr, ev$n.edges,
+                ifelse(is.na(ev$precision), 0, ev$precision),
                 ev$recall, ev$F1, extra))
   }
-  add_row("oracle (full-rank)", eval_full_cut(full.adj, symmetric, pr$best.k, truth.lin),
-          sprintf("AUPR=%.3f", pr$aupr))
+  add_row("oracle (full-rank)", "full", pr.full$aupr,
+          eval_full_cut(full.adj, symmetric, pr.full$best.k, truth.lin))
 
-  # 2. noisyR chance-adjusted concordance (v2 default, null.adjust = TRUE) + full-rank K
-  t_nr <- system.time(
-    res_nr <- suppressMessages(suppressWarnings(
+  # 1. noisyR Wave 3 default top-set overlap (thr = 0.30) + full-rank K
+  t_ts <- system.time(
+    res_ts <- suppressMessages(suppressWarnings(
       noisyr::noisyr_adjacency(reps, symmetric = symmetric, top.m = top.m,
-                               null.adjust = TRUE, n.cores = n.cores)
+                               similarity.measure = "topset", similarity.threshold = 0.30,
+                               n.cores = n.cores)
     ))
   )[3]
-  add_row("noisyR-concordance (adj)+full", eval_selection(res_nr$selected, truth.lin),
-          sprintf("t=%.2fs", t_nr))
+  add_row("noisyR-topset (0.30) + full", "full", pr.full$aupr,
+          eval_selection(res_ts$selected, truth.lin),
+          sprintf("status=%s t=%.2fs", res_ts$status, t_ts))
 
-  # 2b. noisyR raw concordance (null.adjust = FALSE) for direct ablation comparison
-  res_raw <- suppressMessages(suppressWarnings(
-    noisyr::noisyr_adjacency(reps, symmetric = symmetric, top.m = top.m,
-                             null.adjust = FALSE, n.cores = n.cores)
+  # 2. noisyR Wave 3 auto-calibrated top-set overlap + full-rank K
+  res_auto <- suppressMessages(suppressWarnings(
+    noisyr::adjacency_edges_from_curves(res_ts$curves, res_ts$edges,
+                                        similarity.threshold = "auto", full.adj = full.adj)
   ))
-  add_row("noisyR-concordance (raw)+full", eval_selection(res_raw$selected, truth.lin))
+  add_row("noisyR-topset (auto) + full", "full", pr.full$aupr,
+          eval_selection(res_auto$selected, truth.lin),
+          sprintf("tau=%.2f", stats::median(res_auto$tau.used, na.rm = TRUE)))
 
-  # 3. noisyR streaming quantile-sketch + full-rank K
+  # 3. noisyR Wave 3 consensus ranking (evaluated on its OWN consensus ranking AUPR)
+  res_cons <- suppressMessages(suppressWarnings(
+    noisyr::adjacency_edges_from_curves(res_ts$curves, res_ts$edges,
+                                        similarity.threshold = "auto", full.adj = NULL)
+  ))
+  cons.w <- numeric(length(idx))
+  cons.w[res_ts$edges$kept] <- res_ts$edges$consensus.score
+  pr.cons <- pr_curve(cons.w, idx %in% truth.lin)
+  add_row("noisyR-topset (auto) consensus", "consensus", pr.cons$aupr,
+          eval_selection(res_cons$selected, truth.lin))
+
+  # 4. noisyR single-pass streaming (exact for topset!)
   streams <- lapply(reps$adj.list, noisyr::stream_dense_blocks, symmetric = symmetric, block.cols = 100L)
   t_st <- system.time(
     res_st <- suppressMessages(suppressWarnings(
       noisyr::noisyr_adjacency_streaming(streams, top.m = top.m, symmetric = symmetric,
-                                         full.adj = full.adj, two.pass = TRUE,
-                                         null.adjust = TRUE, sketch.size = 5000L,
+                                         full.adj = full.adj, two.pass = FALSE,
+                                         similarity.measure = "topset", similarity.threshold = "auto",
                                          n.cores = n.cores, seed = 1L)
     ))
   )[3]
-  add_row("noisyR-streaming + full", eval_selection(res_st$selected, truth.lin),
+  add_row("noisyR-streaming (1-pass auto)", "full", pr.full$aupr,
+          eval_full_cut(full.adj, symmetric, res_st$n.edges, truth.lin),
           sprintf("t=%.2fs", t_st))
 
-  # 4. IDR (Li et al. 2011 Gaussian copula mixture on replicate halves) + full-rank K
-  t_idr <- system.time(idr_fit <- idr_threshold(res_nr$edges$X, alpha = 0.05))[3]
-  add_row("IDR (alpha=0.05) + full", eval_full_cut(full.adj, symmetric, idr_fit$n.edges, truth.lin),
-          sprintf("t=%.2fs pi=%.3f rho=%.2f", t_idr, idr_fit$params["pi"], idr_fit$params["rho"]))
+  # 5. IDR (Li et al. 2011) + full-rank K
+  t_idr <- system.time(idr_fit <- idr_threshold(res_ts$edges$X, alpha = 0.05))[3]
+  add_row("IDR (alpha=0.05) + full", "full", pr.full$aupr,
+          eval_full_cut(full.adj, symmetric, idr_fit$n.edges, truth.lin),
+          sprintf("t=%.2fs", t_idr))
 
-  # 5. Empirical-Bayes local FDR on consensus log2 tail scores + full-rank K
-  t_eb <- system.time(eb_fit <- eb_locfdr_threshold(res_nr$edges$consensus.score, fdr = 0.05))[3]
-  add_row("EB-locfdr (0.05) + full", eval_full_cut(full.adj, symmetric, eb_fit$n.edges, truth.lin),
+  # 6. EB-locfdr + full-rank K
+  t_eb <- system.time(eb_fit <- eb_locfdr_threshold(res_ts$edges$consensus.score, fdr = 0.05))[3]
+  add_row("EB-locfdr (0.05) + full", "full", pr.full$aupr,
+          eval_full_cut(full.adj, symmetric, eb_fit$n.edges, truth.lin),
           sprintf("t=%.2fs", t_eb))
 
-  # 6. Permutation null (FDR 5%)
+  # 7. Permutation null (FDR 5%)
   t_perm <- system.time({
     null.adj <- infer.fn(permute_expression(expr, seed = 99L))
-    perm_res <- permutation_threshold(w.full, as.numeric(null.adj[idx]), fdr = 0.05)
+    perm_res <- permutation_threshold(w.full, abs(as.numeric(null.adj[idx])), fdr = 0.05)
   })[3]
-  add_row("permutation (FDR 5%)", eval_full_cut(full.adj, symmetric, perm_res$n.edges, truth.lin),
+  add_row("permutation (FDR 5%)", "full", pr.full$aupr,
+          eval_full_cut(full.adj, symmetric, perm_res$n.edges, truth.lin),
           sprintf("t=%.2fs", t_perm))
 
-  # 7. Stability selection (E[V] <= G/20)
-  st_edges <- list(X = res_nr$edges$X, kept = res_nr$edges$kept, idx = res_nr$edges$idx,
-                   n = res_nr$edges$n, top.m = res_nr$edges$top.m)
+  # 8. Stability selection (evaluated on its OWN selection frequency ranking)
+  st_edges <- list(X = res_ts$edges$X, kept = res_ts$edges$kept, idx = res_ts$edges$idx,
+                   n = res_ts$edges$n, top.m = res_ts$edges$top.m)
   stab <- stability_selection(st_edges, ev = net$G / 20, pi.thr = 0.8)
-  add_row("stability selection", eval_selection(stab$selected, truth.lin),
+  stab.w <- numeric(length(idx))
+  stab.w[res_ts$edges$kept] <- rowMeans(res_ts$edges$X >= (res_ts$edges$n / max(1, stab$q) - 1))
+  pr.stab <- pr_curve(stab.w, idx %in% truth.lin)
+  add_row("stability selection", "stability", pr.stab$aupr,
+          eval_selection(stab$selected, truth.lin),
           sprintf("q=%d", stab$q))
 
   cat(sprintf("  Scenario total time: %.2fs\n", proc.time()[3] - t0))
@@ -120,76 +205,68 @@ run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 5
 }
 
 all.res <- list()
-
-# Scenario 1: Nonlinear Hill + NB + scRNA-seq dropout (G = 400, 1200 cells)
 net400 <- simulate_network(400L, frac.tf = 0.1, mean.indegree = 2, seed = 10L)
 expr_nl <- simulate_nonlinear_scrna(net400, n.cells = 1200L, seed = 10L)
-cat(sprintf("Nonlinear scRNA-seq zero fraction: %.1f%%\n", 100 * attr(expr_nl, "zero_fraction")))
+cat(sprintf("\nNonlinear scRNA-seq zero fraction: %.1f%%\n", 100 * attr(expr_nl, "zero_fraction")))
 
-# 1a. Real GENIE3-RF (tree-based, nonlinear, unbiased impurity_corrected importance)
 if (requireNamespace("ranger", quietly = TRUE)) {
   all.res[[length(all.res) + 1L]] <- run_scenario(
     "nonlinear_scRNA_GENIE3_RF_G400", expr_nl, net400,
     infer.fn = function(x) infer_genie3_rf(x, n.tf = net400$n.tf, num.trees = 200L,
                                            importance = "impurity_corrected",
                                            scale.x = TRUE, num.threads = 8L, seed = 1L),
-    symmetric = FALSE, top.m = 10L * net400$G, n.rep = 5L, n.cores = min(n.cores, 5L)
+    symmetric = FALSE, top.m = 10L * net400$G, n.rep = 3L, n.cores = min(n.cores, 3L)
   )
 }
 
-# 1b. Ridge on nonlinear scRNA-seq
 all.res[[length(all.res) + 1L]] <- run_scenario(
   "nonlinear_scRNA_ridge_G400", expr_nl, net400,
   infer.fn = function(x) infer_ridge(x, n.tf = net400$n.tf),
-  symmetric = FALSE, top.m = 10L * net400$G, n.rep = 5L, n.cores = n.cores
+  symmetric = FALSE, top.m = 10L * net400$G, n.rep = 3L, n.cores = n.cores
 )
 
-# 1c. CLR (undirected indirect-edge-suppressed) on nonlinear scRNA-seq
 all.res[[length(all.res) + 1L]] <- run_scenario(
   "nonlinear_scRNA_CLR_G400", expr_nl, net400,
   infer.fn = function(x) infer_clr(x, method = "spearman"),
-  symmetric = TRUE, top.m = 10L * net400$G, n.rep = 5L, n.cores = n.cores
+  symmetric = TRUE, top.m = 10L * net400$G, n.rep = 3L, n.cores = n.cores
 )
 
-# Scenario 2: Larger scale nonlinear scRNA-seq + Ridge (G = 1500, 1500 cells)
 net1500 <- simulate_network(1500L, frac.tf = 0.1, mean.indegree = 2, seed = 20L)
 expr_nl1500 <- simulate_nonlinear_scrna(net1500, n.cells = 1500L, seed = 20L)
 all.res[[length(all.res) + 1L]] <- run_scenario(
   "nonlinear_scRNA_ridge_G1500", expr_nl1500, net1500,
   infer.fn = function(x) infer_ridge(x, n.tf = net1500$n.tf),
-  symmetric = FALSE, top.m = 10L * net1500$G, n.rep = 5L, n.cores = n.cores
+  symmetric = FALSE, top.m = 10L * net1500$G, n.rep = 3L, n.cores = n.cores
 )
 
-# Scenario 3: Regulator-level QC benchmark (active TFs vs decoy TFs with zero true targets)
-cat("\n=== Regulator-level QC diagnostic (25 active TFs + 25 decoy TFs, G=400) ===\n")
-net_qc <- net400
-# Append 25 decoy TF columns (independent NB/dropout noise with zero true outgoing edges)
+## 2. Matched-Distribution Regulator QC (cell-permuted decoys, same pipeline) --
+cat("\n=== Matched Regulator QC (40 active TFs + 25 cell-permuted decoy TFs, G=400) ===\n")
 set.seed(77L)
 n_decoy <- 25L
-decoy_mat <- matrix(log2(stats::rnbinom(nrow(expr_nl) * n_decoy, mu = 4, size = 4) + 1),
-                    nrow(expr_nl), n_decoy,
-                    dimnames = list(NULL, paste0("decoy_tf", seq_len(n_decoy))))
-expr_qc <- cbind(expr_nl[, seq_len(net_qc$n.tf)], decoy_mat, expr_nl[, (net_qc$n.tf + 1L):ncol(expr_nl)])
-n_tf_tot <- net_qc$n.tf + n_decoy
+decoy_src <- sample(seq_len(net400$n.tf), n_decoy, replace = FALSE)
+# Permute cells independently per decoy TF so marginals/dropouts match active TFs identically
+decoy_mat <- vapply(decoy_src, function(j) sample(expr_nl[, j]), numeric(nrow(expr_nl)))
+colnames(decoy_mat) <- paste0("decoy_tf", seq_len(n_decoy))
+expr_qc <- cbind(expr_nl[, seq_len(net400$n.tf)], decoy_mat, expr_nl[, (net400$n.tf + 1L):ncol(expr_nl)])
+n_tf_tot <- net400$n.tf + n_decoy
 reps_qc <- infer_grn_replicates(
   expr_qc,
   function(x) infer_ridge(x, n.tf = n_tf_tot),
-  n.rep = 5L, seed = 42L, include.full = FALSE, n.cores = n.cores
+  n.rep = 3L, seed = 42L, include.full = FALSE, n.cores = n.cores
 )
 reg_qc <- noisyr::calculate_regulator_reproducibility(reps_qc, method = "pearson", similarity.threshold = 0.3)
-active_tfs <- paste0("g", unique(net_qc$edges$from))
+active_tfs <- paste0("g", unique(net400$edges$from))
 reg_qc$is_active <- reg_qc$regulator %in% active_tfs
-# AUROC via Mann-Whitney U
 pos_s <- reg_qc$mean_similarity[reg_qc$is_active]
 neg_s <- reg_qc$mean_similarity[!reg_qc$is_active]
 auroc <- mean(outer(pos_s, neg_s, ">") + 0.5 * outer(pos_s, neg_s, "=="))
-cat(sprintf("  Active TFs (%d): median sim=%.3f | Decoy TFs (%d): median sim=%.3f | AUROC=%.4f\n",
+cat(sprintf("  Active TFs (%d): median sim=%.3f | Matched Decoy TFs (%d): median sim=%.3f | AUROC=%.4f\n",
             length(pos_s), stats::median(pos_s), length(neg_s), stats::median(neg_s), auroc))
-cat(sprintf("  At thr=0.30: TPR=%.3f, FPR=%.3f\n",
+cat(sprintf("  Calibrated (thr=0.30 & q<=0.05): TPR=%.3f, FPR=%.3f\n",
             mean(reg_qc$reproducible[reg_qc$is_active]),
             mean(reg_qc$reproducible[!reg_qc$is_active])))
 
 summary_df <- do.call(rbind, all.res)
-utils::write.csv(summary_df, file.path(out.dir, "validation_v2_summary.csv"), row.names = FALSE)
-utils::write.csv(reg_qc, file.path(out.dir, "regulator_qc_v2.csv"), row.names = FALSE)
-cat("\nSaved results to:", file.path(out.dir, "validation_v2_summary.csv"), "\n")
+utils::write.csv(summary_df, file.path(out.dir, "validation_v3_summary.csv"), row.names = FALSE)
+utils::write.csv(reg_qc, file.path(out.dir, "regulator_qc_v3.csv"), row.names = FALSE)
+cat("\nSaved results to:", file.path(out.dir, "validation_v3_summary.csv"), "\n")

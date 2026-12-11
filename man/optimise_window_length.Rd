@@ -14,14 +14,15 @@ optimise_window_length(
   iteration.number = 50,
   minimum.similar.windows = 3,
   save.plot = NULL,
-  n.cores = 1
+  n.cores = 1,
+  seed = NULL
 )
 }
 \arguments{
 \item{expression.matrix}{expression matrix, can be normalized or not}
 
 \item{similarity.measure}{one of the correlation or distance metrics to be used,
-defaults to pearson correlation; list of all methods in
+defaults to Pearson correlation; list of all methods in
 \code{\link{get_methods_correlation_distance}}}
 
 \item{window.length.min, window.length.max, window.length.by}{definition of the parameter search space;
@@ -32,19 +33,21 @@ incremented by 1\%}
 the window length; default is 5\%}
 
 \item{iteration.number}{number of iterations for the subsampling and calculation of JSE;
-subsampling is needed because shorter windows have fewer points; default is 100}
+subsampling is needed because shorter windows have fewer points; default is 50}
 
 \item{minimum.similar.windows}{number of windows that a window needs to be similar to (including itself)
 in order to be accepted as optimal; default is 3, but can be reduced to 2 if no optimum is found}
 
 \item{save.plot}{name of the pdf in which to print the output plot
-showing the distribution of JSE by window; output to the console by default}
+showing the distribution of JSE by window; output to the active device by default}
 
 \item{n.cores}{number of cores passed to \code{\link{calculate_expression_similarity_counts}}}
+
+\item{seed}{optional integer seed for reproducible subsampling (restores caller RNG state)}
 }
 \value{
 A single value of the optimal number of elements per window.
-If no optimal value was found, this function returns NULL.
+If no optimal value was found, this function returns \code{NULL}.
 }
 \description{
 This function optimises the number of elements per window
@@ -55,7 +58,7 @@ the stability.
 }
 \examples{
 optimise_window_length(
-  matrix(1:100+runif(100), ncol=5, byrow=TRUE),
-  window.length.min=3, window.length.max=5, iteration.number=5
+  matrix(1:100 + stats::runif(100), ncol = 5, byrow = TRUE),
+  window.length.min = 3, window.length.max = 5, iteration.number = 5, seed = 1
 )
 }

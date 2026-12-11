@@ -272,8 +272,7 @@ test_that("calculate_regulator_reproducibility distinguishes true regulators fro
     m
   })
   for (meth in c("pearson", "spearman", "cosine")) {
-    thr_m <- if (meth == "cosine") 0.75 else 0.30
-    qc <- calculate_regulator_reproducibility(reps, method = meth, similarity.threshold = thr_m)
+    qc <- calculate_regulator_reproducibility(reps, method = meth, similarity.threshold = 0.30)
     expect_equal(nrow(qc), n.tf)
     expect_true(all(qc$reproducible[1:4]), info = paste("signal", meth))
     expect_false(any(qc$reproducible[5:11]), info = paste("noise", meth))
@@ -302,11 +301,15 @@ test_that("Shiny app GRN Adjacency tab runs demo and updates threshold reactivel
   shiny::testServer(app_obj, {
     session$setInputs(
       n_cores = 1L, grn_symmetric = FALSE, grn_top_m = NA, grn_n_total = NA,
+      grn_measure = "topset", grn_weight_mode = "signed",
+      grn_null_adjust = TRUE, grn_auto_thr = FALSE,
       grn_method = "Boxplot-IQR", grn_delta = 1, grn_sim_thr = 0.30
     )
     session$setInputs(grn_use_demo = 1L)
     expect_false(is.null(grn_data()))
+    expect_true(is.null(grn_fit()))
     session$setInputs(grn_run = 1L)
+    expect_false(is.null(grn_fit()))
     k1 <- grn_selected()$n.edges
     expect_true(is.numeric(k1) && k1 > 0L)
     # Moving the instant slider higher should reduce or keep selected edge count K
@@ -314,4 +317,239 @@ test_that("Shiny app GRN Adjacency tab runs demo and updates threshold reactivel
     k2 <- grn_selected()$n.edges
     expect_true(is.numeric(k2) && k2 <= k1)
   })
+})
+
+
+test_that("Wave 3 release gates: K tracks truth density (C1), tolerates independent fold strengths (C2), and abstains cleanly on zero/white-noise networks", {
+  # C1: K tracks planted edge counts (40 vs 200 vs 600 on G=100 dense top.m=NULL)
+  k_est <- numeric(3)
+  k_true_vec <- c(40L, 200L, 600L)
+  for (ii in seq_along(k_true_vec)) {
+    sim <- simulate_grn_replicates(g = 100L, n.true = k_true_vec[ii], n.rep = 4L, symmetric = FALSE, seed = 400L + ii)
+    res <- suppressMessages(noisyr_adjacency(sim$reps, symmetric = FALSE, similarity.threshold = 0.30))
+    expect_equal(res$status, "ok")
+    k_est[ii] <- res$n.edges
+  }
+  expect_true(k_est[1] < k_est[2] && k_est[2] < k_est[3])
+  expect_true(all(abs(k_est - k_true_vec) / k_true_vec < 0.35))
+
+  # C2: Independent per-fold strengths inside true set (shuffled rank order within truth) do NOT collapse K
+  set.seed(501L)
+  g2 <- 100L
+  cand2 <- which(row(matrix(0, g2, g2)) != col(matrix(0, g2, g2)))
+  true2 <- sample(cand2, 300L)
+  reps_indep <- lapply(1:4, function(r) {
+    m <- matrix(stats::rlnorm(g2 * g2, 0, 0.5), g2, g2)
+    m[true2] <- m[true2] + stats::rlnorm(300L, meanlog = 3.0, sdlog = 0.4)
+    diag(m) <- 0
+    m
+  })
+  res_c2 <- suppressMessages(noisyr_adjacency(reps_indep, symmetric = FALSE, similarity.threshold = 0.30))
+  expect_equal(res_c2$status, "ok")
+  expect_gt(res_c2$n.edges, 200L)
+  expect_lt(res_c2$n.edges, 450L)
+
+  # All-zero matrices -> K = 0, status = insufficient_evidence (topset AND legacy concordance)
+  z_reps <- lapply(1:3, function(r) matrix(0, 20L, 20L))
+  res_z1 <- suppressMessages(noisyr_adjacency(z_reps, symmetric = FALSE, similarity.measure = "topset"))
+  res_z2 <- suppressMessages(noisyr_adjacency(z_reps, symmetric = FALSE, similarity.measure = "concordance"))
+  expect_equal(res_z1$n.edges, 0L)
+  expect_equal(res_z1$status, "insufficient_evidence")
+  expect_equal(nrow(res_z1$selected.edges), 0L)
+  expect_equal(res_z2$n.edges, 0L)
+
+  # Pure white noise -> K = 0, status = no_crossing
+  set.seed(601L)
+  wn_reps <- lapply(1:4, function(r) { m <- matrix(stats::rnorm(50 * 50), 50, 50); diag(m) <- 0; m })
+  res_wn <- suppressMessages(noisyr_adjacency(wn_reps, symmetric = FALSE, similarity.threshold = 0.30))
+  expect_equal(res_wn$n.edges, 0L)
+  expect_equal(res_wn$status, "no_crossing")
+
+  # Auto-calibration also abstains on pure noise and succeeds on signal
+  res_wn_auto <- suppressMessages(noisyr_adjacency(wn_reps, symmetric = FALSE, similarity.threshold = "auto"))
+  expect_equal(res_wn_auto$n.edges, 0L)
+  sim_a <- simulate_grn_replicates(g = 60L, n.true = 80L, n.rep = 4L, symmetric = FALSE, seed = 602L)
+  res_sig_auto <- suppressMessages(noisyr_adjacency(sim_a$reps, symmetric = FALSE, similarity.threshold = "auto"))
+  expect_equal(res_sig_auto$status, "ok")
+  expect_gt(res_sig_auto$n.edges, 40L)
+})
+
+test_that("Wave 3: signed GRNs recover repressive edges and reject sign-flipping spurious edges", {
+  set.seed(701L)
+  g <- 50L
+  genes <- sprintf("G%02d", seq_len(g))
+  cand <- which(row(matrix(0, g, g)) != col(matrix(0, g, g)))
+  true_idx <- sample(cand, 60L)
+  true_sgn <- rep(c(-1, 1), length.out = 60L)
+  reps_s <- lapply(1:4, function(r) {
+    m <- matrix(stats::rnorm(g * g, 0, 0.4), g, g, dimnames = list(genes, genes))
+    m[true_idx] <- m[true_idx] + true_sgn * stats::rlnorm(60L, 2.2, 0.25)
+    diag(m) <- 0
+    m
+  })
+  res_s <- suppressMessages(noisyr_adjacency(reps_s, symmetric = FALSE, weight.mode = "signed",
+                                             full.adj = reps_s[[1]]))
+  expect_equal(res_s$status, "ok")
+  expect_true("sign" %in% names(res_s$selected.edges))
+  expect_true("sign_agreement" %in% names(res_s$selected.edges))
+  expect_true(any(res_s$selected.edges$sign == -1L))
+  expect_true(any(res_s$selected.edges$sign == 1L))
+  expect_gt(mean(res_s$selected.edges$sign_agreement, na.rm = TRUE), 0.90)
+
+  # Opposite-sign replicates must be rejected under weight.mode = "signed"
+  opp_reps <- list(reps_s[[1]], -reps_s[[1]])
+  res_opp <- suppressMessages(suppressWarnings(
+    noisyr_adjacency(opp_reps, symmetric = FALSE, weight.mode = "signed")
+  ))
+  expect_equal(res_opp$n.edges, 0L)
+})
+
+test_that("Wave 3: permuted replicate dimnames are aligned automatically and streaming prevents tie promotion", {
+  sim <- simulate_grn_replicates(g = 30L, n.true = 40L, n.rep = 3L, symmetric = FALSE, seed = 801L)
+  perm <- sample(30L)
+  reps_perm <- list(sim$reps[[1]], sim$reps[[2]][perm, perm], sim$reps[[3]][rev(perm), perm])
+  r_orig <- suppressMessages(noisyr_adjacency(sim$reps, symmetric = FALSE, full.adj = sim$full))
+  r_perm <- suppressMessages(noisyr_adjacency(reps_perm, symmetric = FALSE, full.adj = sim$full[perm, rev(perm)]))
+  expect_equal(r_perm$n.edges, r_orig$n.edges)
+  expect_equal(r_perm$edges$max.top.jaccard, r_orig$edges$max.top.jaccard, tolerance = 1e-12)
+
+  # Streaming boundary-tie multiplicity: 100 distinct edges all tied at weight 1.0 with top.m = 2
+  # must get exact upper-tail rank 100 (X == 0), NEVER promoted to X == 49
+  make_tied_stream <- function(callback) {
+    callback(rep("A", 100), paste0("G", 1:100), rep(1.0, 100))
+  }
+  e_tied <- prepare_adjacency_edges_streaming(list(make_tied_stream, make_tied_stream),
+                                              top.m = 2L, symmetric = FALSE, n.total = 100)
+  expect_true(all(e_tied$ranks == 100))
+  expect_true(all(e_tied$X == 0))
+
+  # Streaming gzipped file + literal gene symbols "NA", "T", "F" + CellOracle schema
+  tmp_dir <- tempfile("noisyr_gz_test_")
+  dir.create(tmp_dir)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+  gz1 <- file.path(tmp_dir, "co1.tsv.gz")
+  con1 <- gzfile(gz1, "wt")
+  writeLines(c("source\ttarget\tcoef_mean", "NA\tT\t2.5", "F\tNA\t-3.1", "G1\tG2\t1.2"), con1)
+  close(con1)
+  tbl <- read_grn_edges(gz1, tool = "celloracle")
+  expect_equal(nrow(tbl), 3L)
+  expect_true("NA" %in% tbl$from && "T" %in% tbl$to && "F" %in% tbl$from)
+  expect_equal(tbl$weight[2], -3.1)
+})
+
+test_that("Wave 3: donor-grouped GroupKFold, NA strata preservation, in-fold preprocessing, and calibrated regulator QC", {
+  # Whole donors stay intact across folds
+  donors <- rep(paste0("D", 1:6), times = c(10, 15, 20, 12, 18, 25))
+  gfolds <- split_cells_for_grn(length(donors), n.rep = 3L, groups = donors, seed = 11L)
+  expect_identical(sort(unlist(gfolds)), seq_along(donors))
+  for (d in unique(donors)) {
+    f_hit <- which(vapply(gfolds, function(idx) any(donors[idx] == d), logical(1)))
+    expect_length(f_hit, 1L)
+  }
+
+  # NA strata are NOT dropped
+  strata_na <- c("A", NA, "A", "B", NA, "B", "A", "B", NA, "A")
+  sfolds_na <- split_cells_for_grn(length(strata_na), n.rep = 2L, strata = strata_na, seed = 12L)
+  expect_identical(sort(unlist(sfolds_na)), seq_along(strata_na))
+
+  # Deterministic parallel vs serial fold inference + in-fold preprocessing
+  set.seed(13L)
+  expr <- matrix(stats::rnorm(120 * 15), 120, 15, dimnames = list(paste0("c", 1:120), paste0("G", 1:15)))
+  stoch_infer <- function(x) { m <- stats::cor(x) + matrix(stats::rnorm(ncol(x)^2, 0, 0.01), ncol(x), ncol(x)); diag(m) <- 0; m }
+  r1 <- infer_grn_replicates(expr, stoch_infer, n.rep = 3L, groups = rep(1:6, each = 20),
+                             preprocess.fn = scale, seed = 99L, n.cores = 1L)
+  if (.Platform$OS.type == "unix") {
+    r2 <- infer_grn_replicates(expr, stoch_infer, n.rep = 3L, groups = rep(1:6, each = 20),
+                               preprocess.fn = scale, seed = 99L, n.cores = 2L)
+    expect_equal(r1$adj.list, r2$adj.list)
+  }
+
+  # Calibrated regulator QC rejects 50/50 target-variance decoys (Opus H5)
+  set.seed(901L)
+  n_tf <- 50L; n_t <- 80L
+  target_scale <- stats::rlnorm(n_t, 0, 1.0)
+  decoy_reps <- lapply(1:4, function(r) {
+    m <- matrix(stats::rexp(n_tf * n_t), n_tf, n_t, dimnames = list(paste0("TF", 1:n_tf), paste0("G", 1:n_t)))
+    sweep(m, 2L, target_scale, "*")
+  })
+  qc_dec <- calculate_regulator_reproducibility(decoy_reps)
+  expect_true(sum(qc_dec$reproducible) <= 2L) # double-centered + empirical null kills spurious 50/50 flags
+
+  # Regulator active in only 2 of 5 replicates is NOT inflated to 1.0 reproducible
+  sparse_active <- lapply(1:5, function(r) {
+    m <- matrix(stats::rnorm(10 * 30), 10, 30, dimnames = list(paste0("TF", 1:10), paste0("G", 1:30)))
+    if (r <= 2L) m[1, ] <- seq_len(30) else m[1, ] <- 0
+    m
+  })
+  qc_abs <- calculate_regulator_reproducibility(sparse_active, similarity.threshold = 0.5)
+  expect_false(qc_abs$reproducible[1])
+  expect_equal(qc_abs$n_active_replicates[1], 2L)
+})
+
+test_that("Wave 3: Shiny app invalidates stale counts fits when data is replaced and S3 methods run cleanly", {
+  # S3 print/summary/plot on noisyr_adjacency_result
+  sim <- simulate_grn_replicates(g = 35L, n.true = 40L, n.rep = 3L, symmetric = FALSE, seed = 950L)
+  res <- suppressMessages(noisyr_adjacency(sim$reps, symmetric = FALSE))
+  expect_output(print(res), "noisyr_adjacency_result")
+  expect_output(summary(res), "noisyr_adjacency_result")
+  p <- plot(res)
+  expect_s3_class(p, "ggplot")
+
+  skip_if_not_installed("shiny")
+  skip_if_not_installed("bslib")
+  skip_if_not_installed("plotly")
+  app_file <- system.file("shiny", "noisyR_app", "app.R", package = "noisyr")
+  if (!nzchar(app_file)) app_file <- file.path("..", "..", "inst", "shiny", "noisyR_app", "app.R")
+  skip_if_not(file.exists(app_file))
+  env <- new.env(parent = globalenv())
+  old_opt <- shiny::getShinyOption("noisyr_functions")
+  shiny::shinyOptions(noisyr_functions = asNamespace("noisyr"))
+  on.exit(shiny::shinyOptions(noisyr_functions = old_opt), add = TRUE)
+  app_obj <- source(app_file, local = env)$value
+
+  shiny::testServer(app_obj, {
+    session$setInputs(
+      similarity_measure = "correlation_pearson", window_length = 200,
+      step_fraction = 0.05, n_cores = 1L, method_chosen = "Boxplot-IQR",
+      similarity_threshold = 0.25, binsize = 0.1,
+      add_threshold = TRUE, average_threshold = TRUE, remove_noisy = TRUE,
+      filter_only = FALSE
+    )
+    session$setInputs(use_demo = 1L)
+    session$setInputs(run_similarity = 1L)
+    expect_false(is.null(counts_fit()))
+    # Replacing data MUST immediately clear counts_fit() so old thresholds cannot leak onto new data
+    session$setInputs(use_demo = 2L)
+    expect_true(is.null(counts_fit()))
+  })
+})
+
+
+test_that("Wave 3: read_grn_edges and noisyr_adjacency_streaming round-trip Apache Arrow Parquet edge lists", {
+  skip_if_not_installed("arrow")
+  sim <- simulate_grn_replicates(g = 40L, n.true = 50L, n.rep = 3L, symmetric = FALSE, seed = 980L)
+  tmp_dir <- tempfile("noisyr_parquet_")
+  dir.create(tmp_dir)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+  pq_paths <- vapply(seq_along(sim$reps), function(r) {
+    m <- sim$reps[[r]]
+    nz <- which(m > 0, arr.ind = TRUE)
+    df <- data.frame(TF = rownames(m)[nz[, 1]], target = colnames(m)[nz[, 2]],
+                     importance = m[nz], stringsAsFactors = FALSE)
+    p <- file.path(tmp_dir, sprintf("grnboost2_rep%d.parquet", r))
+    arrow::write_parquet(df, p)
+    p
+  }, character(1))
+
+  tbl1 <- read_grn_edges(pq_paths[1], tool = "grnboost2")
+  expect_equal(names(tbl1), c("from", "to", "weight"))
+  expect_gt(nrow(tbl1), 100L)
+
+  res_pq <- suppressMessages(noisyr_adjacency_streaming(
+    as.list(pq_paths), top.m = 300L, symmetric = FALSE,
+    two.pass = FALSE, tool = "grnboost2"
+  ))
+  expect_s3_class(res_pq, "noisyr_adjacency_result")
+  expect_equal(res_pq$status, "ok")
+  expect_gt(res_pq$n.edges, 25L)
 })

@@ -2,7 +2,7 @@
 % Please edit documentation in R/calculate_expression_similarity_counts.R
 \name{calculate_expression_similarity_counts}
 \alias{calculate_expression_similarity_counts}
-\title{Calcualate the expression levels and expression levels similarity matrices using the count matrix}
+\title{Calculate the expression levels and expression levels similarity matrices using the count matrix}
 \usage{
 calculate_expression_similarity_counts(
   expression.matrix,
@@ -15,19 +15,21 @@ calculate_expression_similarity_counts(
 )
 }
 \arguments{
-\item{expression.matrix}{the expression matrix, can be normalized or not}
+\item{expression.matrix}{the expression matrix (dense numeric matrix or sparse \code{Matrix}),
+can be normalised or raw}
 
 \item{similarity.measure}{one of the correlation or distance metrics to be used,
-defaults to pearson correlation; list of all methods in
+defaults to Pearson correlation; list of all methods in
 \code{\link{get_methods_correlation_distance}}}
 
 \item{n.elements.per.window}{number of elements to have in a window,
-default 10\% of the number of rows}
+default 10\% of the number of rows (clamped to at least 2)}
 
-\item{n.step}{step size to slide across, default 1\% of n.elements.per.window}
+\item{n.step}{step size to slide across; if \code{NULL}, defaults to
+\code{max(floor(n.elements.per.window * n.step.fraction), 1)}}
 
 \item{n.step.fraction}{an alternative way to specify the step size, as a fraction of
-the window length; default is 5\%}
+the window length; default is 5\% (0.05)}
 
 \item{n.cores}{number of cores used to process samples in parallel (forked
 processes via \code{parallel::mclapply}, so only used on unix-alikes); default 1}
@@ -37,9 +39,7 @@ processes via \code{parallel::mclapply}, so only used on unix-alikes); default 1
 \value{
 A list with three elements: the first element is the expression matrix,
         as supplied; the other two are the expression levels matrix and
-        expression levels similarity matrix;
-        they have the same # of columns as the expression matrix,
-        and n.elements.per.window * n.step rows.
+        expression levels similarity matrix.
 }
 \description{
 This function generates an average similarity (correlation/inverse distance) coefficient

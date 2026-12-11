@@ -1,12 +1,13 @@
 ^.*\.Rproj$
 ^\.Rproj\.user$
-docs
 ^_pkgdown\.yml$
 ^docs$
 ^pkgdown$
-^NEWS\.md$
 ^CHANGELOG\.md$
 ^OPTIMISATION\.md$
 ^\.claude$
+^\.private$
+^AGENTS\.md$
+^ai_outputs$
 ^slides$
 ^analysis$

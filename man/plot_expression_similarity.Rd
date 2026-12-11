@@ -21,8 +21,9 @@ plot_expression_similarity(
 )
 }
 \arguments{
-\item{expression.summary}{list containing expression_levels and expression_levels_similarity
-matrices, as calculated by \code{\link{calculate_expression_similarity_counts}} or
+\item{expression.summary}{list containing \code{expression.levels} and
+\code{expression.levels.similarity} matrices, as calculated by
+\code{\link{calculate_expression_similarity_counts}} or
 \code{\link{calculate_expression_similarity_transcript}}}
 
 \item{sample.names}{names for the plots, defaults to the column names of the expression matrix}
@@ -39,7 +40,7 @@ in expression.levels.similarity; min is set to 0 if there are no negative values
 \item{only.boxplot}{option to skip the line plot (usually a good idea if there are too many points
 and lines are too erratic); sets log.transform to TRUE}
 
-\item{binsize}{size of each bin in the boxplot; defaults to 0.5}
+\item{binsize}{size of each bin in the boxplot; defaults to 1}
 
 \item{last.together}{groups observations so the highest abundance bin has at least this many}
 

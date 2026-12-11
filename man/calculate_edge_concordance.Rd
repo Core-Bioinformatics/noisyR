@@ -2,15 +2,15 @@
 % Please edit documentation in R/noisyr_adjacency.R
 \name{calculate_edge_concordance}
 \alias{calculate_edge_concordance}
-\title{Concordance similarity across replicate networks}
+\title{Concordance similarity across replicate networks (sliding-window method)}
 \usage{
 calculate_edge_concordance(
   X,
   n.elements.per.window,
   n.step.fraction = 0.05,
   delta = 1,
-  null.adjust = TRUE,
-  n.cores = 1L
+  n.cores = 1L,
+  null.adjust = TRUE
 )
 }
 \arguments{
@@ -21,16 +21,12 @@ calculate_edge_concordance(
 
 \item{n.step.fraction}{step size as a fraction of the window size; default 0.05}
 
-\item{delta}{allowed drop in \eqn{\log_2} tail score (one unit = one doubling
-of tail rank); default 1}
-
-\item{null.adjust}{logical; if \code{TRUE} (default), subtracts the exact
-expected hit rate under independent rankings
-\eqn{p_0 = \min(1, 2^{-(L_j - \delta)})} (excess concordance above chance),
-preventing the noise tail from climbing back toward 1 on small or dense
-networks while preserving the \eqn{[0, 1]} scale in the signal tail}
+\item{delta}{allowed drop in \eqn{\log_2} tail score; default 1}
 
 \item{n.cores}{number of cores for parallelising across replicates on unix-alikes}
+
+\item{null.adjust}{logical; subtract the independence baseline
+\eqn{p_0 = \min(1, 2^{-(L_j - \delta)})}; default \code{TRUE}}
 }
 \value{
 A list with slots \code{expression.matrix}, \code{expression.levels},
@@ -39,14 +35,8 @@ and \code{expression.levels.similarity}.
 \description{
 Computes an \eqn{O(n \cdot R)} window-averaged reproducibility
 (concordance) curve for a tail-score matrix \code{X} (edges x replicates).
-For each sliding window in replicate \eqn{j}'s ascending tail-score ordering,
-concordance is the fraction of \code{(edge, other replicate)} pairs whose
-\eqn{\log_2(x + 1)} score is within \code{delta} of (or above) its score in
-replicate \eqn{j}. The returned list has the exact structure of
-\code{\link{calculate_expression_similarity_counts}} and plugs directly into
-\code{\link{calculate_noise_threshold_curves}},
-\code{\link{noise_thresholds_from_curves}}, and
-\code{\link{plot_expression_similarity}}.
+Retained alongside \code{\link{calculate_edge_topset}} for sliding-window
+concordance exploration and compatibility.
 }
 \examples{
 set.seed(1)
@@ -55,5 +45,5 @@ summ <- calculate_edge_concordance(X, n.elements.per.window = 20)
 dim(summ$expression.levels.similarity)
 }
 \seealso{
-\code{\link{noisyr_adjacency}}, \code{\link{calculate_noise_threshold_curves}}
+\code{\link{calculate_edge_topset}}, \code{\link{noisyr_adjacency}}
 }

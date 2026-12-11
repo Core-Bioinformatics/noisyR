@@ -2,7 +2,7 @@
 % Please edit documentation in R/noisyr_adjacency_ext.R
 \name{infer_grn_replicates}
 \alias{infer_grn_replicates}
-\title{Infer replicate GRNs on disjoint cell folds}
+\title{Infer replicate GRNs on disjoint or donor-grouped observation folds}
 \usage{
 infer_grn_replicates(
   expr,
@@ -10,6 +10,8 @@ infer_grn_replicates(
   n.rep = 5L,
   by = c("rows", "cols"),
   strata = NULL,
+  groups = NULL,
+  preprocess.fn = NULL,
   seed = NULL,
   include.full = TRUE,
   n.cores = 1L,
@@ -21,22 +23,29 @@ infer_grn_replicates(
 \code{Matrix} (cells x genes when \code{by = "rows"}, or genes x cells when
 \code{by = "cols"})}
 
-\item{infer.fn}{function accepting a subset of \code{expr} as its first
-argument and returning a weighted adjacency network (dense matrix, sparse
-\code{Matrix}, or edge-list \code{data.frame})}
+\item{infer.fn}{function accepting a subset of \code{expr} (after optional
+\code{preprocess.fn}) as its first argument and returning a weighted adjacency
+network (dense matrix, sparse \code{Matrix}, or edge-list \code{data.frame})}
 
 \item{n.rep}{number of disjoint folds (>= 2); default 5}
 
 \item{by}{whether observations to split are \code{"rows"} or \code{"cols"}}
 
-\item{strata}{optional stratification vector passed to
+\item{strata}{optional stratification vector (e.g. cell types) passed to
 \code{\link{split_cells_for_grn}}}
 
-\item{seed}{optional integer seed for reproducible cell splitting}
+\item{groups}{optional grouping vector (e.g. donor, sample, or spatial tissue
+block) kept strictly intact inside folds via \code{\link{split_cells_for_grn}}}
 
-\item{include.full}{logical; if \code{TRUE} (default), also runs
-\code{infer.fn(expr, ...)} on the full dataset and stores it in
-\code{full.adj}}
+\item{preprocess.fn}{optional function \code{function(sub.expr)} applied
+independently inside each fold (and on full data when \code{include.full = TRUE})
+to prevent cross-fold preprocessing leakage (e.g. normalisation, scaling, HVG selection)}
+
+\item{seed}{optional integer seed controlling both fold splitting and deterministic
+per-fold RNG streams (restores caller RNG state on exit)}
+
+\item{include.full}{logical; if \code{TRUE} (default), also runs \code{infer.fn}
+on the full dataset and stores it in \code{full.adj}}
 
 \item{n.cores}{number of cores for running fold inference in parallel on
 unix-alikes; default 1}
@@ -44,23 +53,23 @@ unix-alikes; default 1}
 \item{...}{additional arguments forwarded to \code{infer.fn}}
 }
 \value{
-A list of class \code{noisyr_grn_replicates} with elements
-\code{adj.list}, \code{full.adj}, \code{folds}, \code{n.rep}, and \code{by}.
+A list of class \code{noisyr_grn_replicates} with \code{adj.list},
+\code{full.adj}, \code{folds}, \code{n.rep}, \code{by}, \code{groups},
+\code{strata}, and \code{seed}.
 }
 \description{
 Partitions an expression matrix into \code{n.rep} disjoint
-observation folds via \code{\link{split_cells_for_grn}}, runs a user-supplied
-GRN inference function \code{infer.fn} on each fold (optionally in parallel on
-unix-alikes), and optionally infers the full-data network for final ranking.
-The returned \code{noisyr_grn_replicates} object can be passed directly to
-\code{\link{noisyr_adjacency}} and
-\code{\link{calculate_regulator_reproducibility}}.
+observation folds via \code{\link{split_cells_for_grn}} (supporting whole-donor
+or spatial-block \code{groups} as well as cell-type \code{strata}), optionally
+runs a leak-free \code{preprocess.fn} strictly inside each fold, executes
+\code{infer.fn} with deterministic per-fold RNG streams (identical across serial
+and parallel execution), and optionally infers the full-data network.
 }
 \examples{
 set.seed(1)
 expr <- matrix(stats::rnorm(100 * 15), nrow = 100, ncol = 15,
                dimnames = list(paste0("c", 1:100), paste0("G", 1:15)))
-infer_cor <- function(x) { m <- abs(stats::cor(x)); diag(m) <- 0; m }
+infer_cor <- function(x) { m <- stats::cor(x); diag(m) <- 0; m }
 reps <- infer_grn_replicates(expr, infer_cor, n.rep = 3, seed = 42)
 length(reps$adj.list)
 }

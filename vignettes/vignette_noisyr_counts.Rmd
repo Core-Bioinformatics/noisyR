@@ -270,59 +270,41 @@ identical(expression.matrix.denoised,
 
 The denoised matrix can be used instead of the raw count matrix for downstream analysis. Here we present a simple example of a differential expression (DE) analysis and compare the two.
 
-We create a function to perform the same DE pipeline on both matrices, using [the edgeR package](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC2796818/).
+We create a function to perform the same DE pipeline on raw versus noisyR-filtered raw counts using [the edgeR package](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC2796818/). For count-based negative-binomial DE models (`edgeR`, `DESeq2`), pass `filter.only = TRUE` (or subset raw counts by `res$feature_mask` from `noisyr_counts(..., return.details = TRUE)`) so the count mean-variance relationship is preserved without adding a constant offset or quantile-normalising counts.
 
 ```{r edgeR, eval = FALSE}
-DE_edgeR = function(expression.matrix, metadata){
-  # load or install edgeR
-  if(!require(edgeR)){
-    if (!requireNamespace("BiocManager", quietly = TRUE))
-      install.packages("BiocManager")
-    BiocManager::install("edgeR")
+DE_edgeR <- function(expression.matrix, metadata) {
+  if (!requireNamespace("edgeR", quietly = TRUE)) {
+    stop("Install Bioconductor package 'edgeR' to run this example.")
   }
-  
-  # create metadata
-  metadata <- data.frame(id = colnames(expression.matrix),
-                         timepoint = c("0h", "0h", "12h", "12h"))
-  
-  # quantile normalise
-  expression.matrix.normalised <-
-    preprocessCore::normalize.quantiles(expression.matrix)
-  rownames(expression.matrix.normalised) <- base::rownames(expression.matrix)
-  colnames(expression.matrix.normalised) <- base::colnames(expression.matrix)
-  
-  # process using edgeR
-  expression.matrix.for.de <- round(expression.matrix.normalised)
-  expression.matrix.for.de <- 
-    expression.matrix.for.de[apply(expression.matrix.for.de, 1, sum) > 0, ]
-  design <- model.matrix(~ 0 + metadata$timepoint)
-  edger <- DGEList(counts = expression.matrix.for.de)
-  edger <- estimateDisp(edger, design)
-  edger.fit <- glmFit(edger, design)
-  edger.lrt <- glmLRT(edger.fit, contrast=c(-1, 1))
-  
-  # extract results
-  res <- topTags(edger.lrt, n = Inf)$table
+  stopifnot(nrow(metadata) == ncol(expression.matrix),
+            "timepoint" %in% names(metadata))
+
+  keep <- rowSums(expression.matrix) > 0
+  counts.for.de <- expression.matrix[keep, , drop = FALSE]
+
+  design <- stats::model.matrix(~ 0 + timepoint, data = metadata)
+  edger <- edgeR::DGEList(counts = counts.for.de)
+  edger <- edgeR::calcNormFactors(edger)
+  edger <- edgeR::estimateDisp(edger, design)
+  edger.fit <- edgeR::glmQLFit(edger, design)
+  edger.qlf <- edgeR::glmQLFTest(edger.fit, contrast = c(-1, 1))
+
+  res <- edgeR::topTags(edger.qlf, n = Inf)$table
   res$DE <- res$FDR < 0.05 & abs(res$logFC) > 1
-  
-  # make volcano plot
-  print(
-    ggplot2::ggplot(res) + 
-      ggplot2::theme_minimal() +
-      ggplot2::geom_point(ggplot2::aes(x=logFC, 
-                                       y=-log10(FDR), 
-                                       colour=DE), 
-                          show.legend=FALSE) +
-      ggplot2::scale_color_manual(values=c("black", "red")) +
-      ggplot2::lims(x=c(-12, 12), y=c(0, 120))
-  )
-  
   return(res)
-  
 }
 
-results.raw <- DE_edgeR(expression.matrix)
-results.denoised <- DE_edgeR(expression.matrix.denoised)
+metadata <- data.frame(
+  id = colnames(expression.matrix),
+  timepoint = factor(c("0h", "0h", "12h", "12h"))
+)
+# Preserve raw counts for edgeR by filtering noisy genes only
+filtered.counts <- remove_noise_from_matrix(
+  expression.matrix, noise.thresholds, filter.only = TRUE
+)
+results.raw <- DE_edgeR(expression.matrix, metadata)
+results.denoised <- DE_edgeR(filtered.counts, metadata)
 ```
 
 ```{r volcanos, echo = FALSE, out.width = "100%"}

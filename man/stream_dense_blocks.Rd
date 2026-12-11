@@ -21,9 +21,7 @@ A function \code{function(callback)} that invokes
 \description{
 Wraps a numeric adjacency matrix into a zero-copy chunk iterator
 compatible with \code{\link{prepare_adjacency_edges_streaming}} and
-\code{\link{noisyr_adjacency_streaming}}. Useful for testing streaming
-parity or bounding peak memory when iterating over large matrices block by
-block.
+\code{\link{noisyr_adjacency_streaming}}.
 }
 \examples{
 set.seed(1)

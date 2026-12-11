@@ -12,59 +12,57 @@ noisyr_transcript(
   ncores = 1,
   similarity.threshold = 0.25,
   method.chosen = "Boxplot-IQR",
+  write.bams = TRUE,
   ...
 )
 }
 \arguments{
 \item{bams, path.bams}{either a path to the directory where the BAM files are
 or a vector of paths to each individual file; if a path is specified,
-it extracts all files that end in .bam; looks in the working directory by default}
+it extracts all files that end in \code{.bam}; looks in the working directory by default}
 
-\item{genes}{a tibble of the exons extracted from the gtf file;
-this is meant for speed if the output of \code{\link{cast_gtf_to_genes}} is already generated,
-or if the user wants to only calculate similarity for a subset of exons}
+\item{genes}{a tibble of the exons extracted from the GTF/GFF file}
 
-\item{path.gtf}{the path to the gtf/gff annotation file (only used if genes is not
-provided); if unspecified, looks for one in the working directory}
+\item{path.gtf}{path to the GTF/GFF annotation file (only used if \code{genes} is \code{NULL})}
 
-\item{ncores}{Number of cores for parallel computation; defaults to sequential computation,
-but parallelisation is highly encouraged; it is set to detectCores() if higher}
+\item{ncores}{number of cores for parallel computation (forwarded to both similarity
+calculation and BAM filtering); defaults to 1}
 
 \item{similarity.threshold, method.chosen}{parameters passed on to
-\code{\link{calculate_noise_threshold}}; they can be single values or vectors;
-if they are vectors optimal values are computed by calling
-\code{\link{calculate_noise_threshold_method_statistics}} and
-minimising the coefficient of variation across samples; all possible values for
-method.chosen can be viewed by \code{\link{get_methods_calculate_noise_threshold}};
-only boxplot based methods are accepted for the transcript approach due to the number of observations
-and high variance}
+\code{\link{calculate_noise_threshold}}; only Boxplot-based methods are accepted
+for the transcript approach}
 
-\item{...}{arguments to be passed on to individual pipeline steps; see their documentation
-for more details and required arguments}
+\item{write.bams}{logical; if \code{TRUE} (default), write filtered BAM files via
+\code{\link{remove_noise_from_bams}}; if \code{FALSE}, skip BAM rewriting and return
+the filtered feature table and thresholds cleanly}
+
+\item{...}{arguments passed on to individual pipeline steps}
 }
 \value{
-The denoised BAM files are created, as specified by the destination.files argument
-of remove_noise_from_bams()
+Invisible \code{NULL} when \code{write.bams = TRUE} (filtered BAMs are written),
+or a list containing \code{genes.filtered}, \code{noise.thresholds}, and
+\code{expression.summary} when \code{write.bams = FALSE}.
 }
 \description{
 Calls the functions to run each of the three steps of the pipeline
 (similarity calculation, noise quantification, noise removal), with the specified parameters.
 See the individual function documentation for more details and required arguments.
 Required steps: \code{\link{calculate_expression_similarity_transcript}},
-\code{\link{calculate_noise_threshold}}. \code{\link{remove_noise_from_bams}}.
-Optional steps: \code{\link{calculate_noise_threshold_method_statistics}}
+\code{\link{calculate_noise_threshold}}, \code{\link{remove_noise_from_bams}}.
+Optional steps: \code{\link{calculate_noise_threshold_method_statistics}}.
 }
 \examples{
-bams <- rep(system.file("extdata", "ex1.bam", package="Rsamtools", mustWork=TRUE), 2)
+bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
 genes <- data.frame("id" = 1:2,
                     "gene_id" = c("gene1", "gene2"),
                     "seqid" = c("seq1", "seq2"),
                     "start" = 1,
                     "end" = 1600)
+out.bams <- file.path(tempdir(), paste0(seq_along(bams), "_", basename(bams), ".noisefiltered.bam"))
 noisyr_transcript(
   bams = bams,
   genes = genes,
-  destination.files = paste0(tempdir(), "/", basename(bams), ".noisefiltered.bam")
+  destination.files = out.bams
 )
 }
 \seealso{

@@ -13,42 +13,39 @@ filter_genes_transcript(
 )
 }
 \arguments{
-\item{genes}{a tibble of the exons extracted from the gtf file;
-(usually the the output of \code{\link{cast_gtf_to_genes}})}
+\item{genes}{a tibble/data.frame of exons extracted from the GTF/GFF file
+(usually the output of \code{\link{cast_gtf_to_genes}})}
 
-\item{expression.matrix}{the expression matrix, usually
-calculated by \code{\link{calculate_expression_similarity_transcript}}}
+\item{expression.matrix}{the expression matrix (exon-level or gene-level with gene IDs in rownames)}
 
-\item{noise.thresholds}{a vector of expression thresholds by sample}
+\item{noise.thresholds}{a vector of expression thresholds by sample (or scalar fixed threshold)}
 
-\item{filter.by}{Either "gene" (default) or "exon"; if filter.by="gene", a gene
-(as determined by its ENSEMBL id) is removed
-if and only if all of its exons are below the corresponding noise thresholds;
-if filter.by="exon", then each exon is individually removed
-if it is below the corresponding noise thresholds.}
+\item{filter.by}{Either \code{"gene"} (default) or \code{"exon"}; if \code{filter.by = "gene"},
+a gene is retained if at least one of its exons (or its gene-level count) is above the noise
+threshold in at least one sample; if \code{filter.by = "exon"}, each exon is filtered individually
+(requires an exon-level expression matrix aligned 1-to-1 with \code{genes})}
 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-Returns a filtered tibble of exons, with the noise removed.
+Returns a filtered tibble/data.frame of exons above the noise thresholds.
 }
 \description{
 This function is used to filter the gene table (usually created with
-\code{\link{cast_gtf_to_genes}}), only keeping genes above the noise thresholds.
-It uses as input the gene table (usually containing individual exons),
-an expression matrix for each of these and a vector of abundance thresholds.
-This function is used internally by \code{\link{remove_noise_from_bams}} to determine
-which genes to retain.
+\code{\link{cast_gtf_to_genes}}), only keeping genes or exons above the noise thresholds.
+Supports both exon-level expression matrices (1-to-1 with \code{genes} rows) and
+gene-level expression matrices (matched explicitly by \code{rownames(expression.matrix)}
+against \code{genes$gene_id}).
 }
 \examples{
-bams <- rep(system.file("extdata", "ex1.bam", package="Rsamtools", mustWork=TRUE), 2)
+bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
 genes <- data.frame("id" = 1:2,
                     "gene_id" = c("gene1", "gene2"),
                     "seqid" = c("seq1", "seq2"),
                     "start" = 1,
                     "end" = 1600)
 noise.thresholds <- c(0, 1)
-expression.summary = calculate_expression_similarity_transcript(
+expression.summary <- calculate_expression_similarity_transcript(
   bams = bams,
   genes = genes,
   mapq.unique = 99
@@ -56,7 +53,6 @@ expression.summary = calculate_expression_similarity_transcript(
 filter_genes_transcript(
     genes = genes,
     expression.matrix = expression.summary$expression.matrix,
-    noise.thresholds = noise.thresholds,
+    noise.thresholds = noise.thresholds
 )
-
 }

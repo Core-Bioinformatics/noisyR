@@ -10,44 +10,54 @@ remove_noise_from_matrix(
   add.threshold = TRUE,
   average.threshold = TRUE,
   remove.noisy.features = TRUE,
+  filter.only = FALSE,
+  round.threshold = TRUE,
   export.csv = NULL,
   ...
 )
 }
 \arguments{
-\item{expression.matrix}{the expression matrix}
+\item{expression.matrix}{the expression matrix (dense numeric matrix or sparse \code{Matrix})}
 
 \item{noise.thresholds}{a vector of expression thresholds by sample;
 must be the same length as the number of columns of the expression matrix,
 or a singular value to be used as a fixed noise threshold}
 
 \item{add.threshold}{whether to add the noise threshold to all values in the expression matrix
-(default), or set entries below the threshold to the threshold}
+(default \code{TRUE}), or set entries below the threshold to the threshold; ignored when
+\code{filter.only = TRUE}}
 
-\item{average.threshold}{if TRUE (default), uses tthe average of the vector of thresholds across all samples;
-if FALSE, uses the thresholds as supplied}
+\item{average.threshold}{if \code{TRUE} (default), uses the average of the vector of thresholds
+across all samples when adjusting entries; if \code{FALSE}, uses per-sample thresholds}
 
 \item{remove.noisy.features}{logical, whether rows of the expression matrix that are
-fully under the noise threshold should be removed (default TRUE)}
+fully under the noise threshold should be removed (default \code{TRUE})}
+
+\item{filter.only}{logical; if \code{TRUE}, only drops noisy rows (when
+\code{remove.noisy.features = TRUE}) and preserves original raw counts untouched
+(recommended before count-based differential expression tools such as edgeR or DESeq2,
+and preserves sparse \code{Matrix} storage); default \code{FALSE}}
+
+\item{round.threshold}{logical; whether to round thresholds before shifting/flooring
+counts (default \code{TRUE}; set \code{FALSE} for fractional normalised expression)}
 
 \item{export.csv}{option to write the matrix into a csv after the noise removal;
-should be NULL or the name of the output file}
+should be \code{NULL} or the name of the output file}
 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-Returns the expression matrix with the noise removed. Under default parameters,
-the denoised matrix will have fewer rows than the input matrix and will have
-no entries remaining below the noise threshold.
+Returns the expression matrix with the noise removed. When \code{filter.only = TRUE}
+on a sparse \code{Matrix}, sparsity is preserved.
 }
 \description{
 This function is used to remove the noisy reads from the expression matrix.
-It uses as input a vector of abundance thresholds;
-all entries below the noise threshold are replaced with the noise threshold.
+It uses as input a vector of abundance thresholds; supports both dense numeric matrices
+and sparse \code{Matrix} objects without allocating an \code{nrow x ncol} threshold matrix.
 }
 \examples{
-expression.matrix <- matrix(1:100, ncol=5)
-noise.thresholds <- c(5,30,45,62,83)
+expression.matrix <- matrix(1:100, ncol = 5)
+noise.thresholds <- c(5, 30, 45, 62, 83)
 remove_noise_from_matrix(
     expression.matrix = expression.matrix,
     noise.thresholds = noise.thresholds

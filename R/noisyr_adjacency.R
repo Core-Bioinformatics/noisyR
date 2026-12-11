@@ -1,28 +1,44 @@
-#' Partition cells into disjoint folds for GRN replicate inference
+#' Partition observations into disjoint folds for GRN replicate inference
 #' @description Splits observation indices (cells or samples) into \code{n.rep}
 #' disjoint subsets for independent gene regulatory network (GRN) inference.
 #' Disjoint splits ensure finite-sample technical noise is independent across
 #' replicates; bootstrap resamples or repeated random seeds on the same cells
 #' violate noisyR's independence assumption.
-#' @param n total number of observations (or a matrix/data.frame whose rows or
-#' columns are partitioned according to \code{by})
+#'
+#' For multi-donor, multi-batch, or spatial datasets, supply \code{groups}
+#' (e.g. donor ID, sample ID, or tissue section) so whole biological units stay
+#' intact within a single fold (GroupKFold) instead of leaking across folds.
+#' Use \code{strata} only for biological subpopulations (e.g. cell types) that
+#' should be balanced across folds within independent units.
+#' @param n total number of observations (or a matrix/data.frame/\code{Matrix}
+#' whose rows or columns are partitioned according to \code{by})
 #' @param n.rep number of disjoint folds (must be >= 2); default 5
-#' @param by when \code{n} is a matrix or data.frame, whether observations are
-#' \code{"rows"} (cells x genes) or \code{"cols"} (genes x cells)
+#' @param by when \code{n} is 2D, whether observations are \code{"rows"}
+#' (cells x genes) or \code{"cols"} (genes x cells)
 #' @param strata optional factor/vector of length equal to the number of
-#' observations (e.g. cell types or batches) for stratified splitting
-#' @param seed optional integer seed for reproducibility
-#' @return A list of length \code{n.rep} containing disjoint integer index vectors.
-#' @seealso \code{\link{noisyr_adjacency}}
+#' observations (e.g. cell types) for stratified splitting; \code{NA} values are
+#' preserved in their own stratum rather than dropped
+#' @param groups optional grouping vector (e.g. donor, biological replicate,
+#' batch, or spatial tissue block) kept strictly intact within each fold
+#' (GroupKFold); cannot contain \code{NA}
+#' @param seed optional integer seed for reproducible splitting (caller RNG state
+#' is restored on exit)
+#' @return A list of length \code{n.rep} containing disjoint integer index vectors
+#' covering \code{1:n} exactly once.
+#' @seealso \code{\link{infer_grn_replicates}}, \code{\link{noisyr_adjacency}}
 #' @export
 #' @examples
 #' folds <- split_cells_for_grn(100, n.rep = 5, seed = 42)
 #' lengths(folds)
+#' donors <- rep(paste0("D", 1:6), each = 20)
+#' donor_folds <- split_cells_for_grn(length(donors), n.rep = 3, groups = donors, seed = 42)
+#' lengths(donor_folds)
 split_cells_for_grn <- function(
   n,
   n.rep = 5L,
   by = c("rows", "cols"),
   strata = NULL,
+  groups = NULL,
   seed = NULL
 ) {
   by <- base::match.arg(by)
@@ -31,7 +47,7 @@ split_cells_for_grn <- function(
   } else if (base::is.numeric(n) && base::length(n) == 1L) {
     n.obs <- base::as.integer(n)
   } else {
-    base::stop("n must be a positive integer or a 2D matrix/data.frame")
+    base::stop("n must be a positive integer or a 2D matrix/data.frame/Matrix")
   }
   n.rep <- base::as.integer(n.rep)
   if (base::is.na(n.rep) || n.rep < 2L) {
@@ -41,9 +57,44 @@ split_cells_for_grn <- function(
     base::stop("Number of observations (", n.obs, ") must be >= n.rep (", n.rep, ")")
   }
   if (!base::is.null(seed)) {
+    has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    if (has.seed) old.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    base::on.exit({
+      if (has.seed) base::assign(".Random.seed", old.seed, envir = .GlobalEnv)
+      else if (base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+        base::rm(".Random.seed", envir = .GlobalEnv)
+      }
+    }, add = TRUE)
     base::set.seed(seed)
   }
-  if (base::is.null(strata)) {
+
+  if (!base::is.null(groups)) {
+    if (base::length(groups) != n.obs) {
+      base::stop("groups length (", base::length(groups), ") must match number of observations (", n.obs, ")")
+    }
+    if (base::anyNA(groups)) {
+      base::stop("groups cannot contain NA; assign every observation to a valid group")
+    }
+    grp.char <- base::as.character(groups)
+    grp.idx <- base::split(base::seq_len(n.obs), grp.char)
+    n.grp <- base::length(grp.idx)
+    if (n.grp < n.rep) {
+      base::stop("Number of unique groups (", n.grp, ") must be >= n.rep (", n.rep, ")")
+    }
+    # Greedy largest-first assignment with randomised tie-breaking keeps every group intact
+    grp.sizes <- base::lengths(grp.idx)
+    tie.jitter <- stats::runif(n.grp)
+    ord.grp <- base::order(-grp.sizes, tie.jitter)
+    fold.loads <- base::integer(n.rep)
+    fold.id <- base::integer(n.obs)
+    for (g.i in ord.grp) {
+      best.fold <- base::which.min(fold.loads)
+      idx <- grp.idx[[g.i]]
+      fold.id[idx] <- best.fold
+      fold.loads[best.fold] <- fold.loads[best.fold] + base::length(idx)
+    }
+    folds <- base::split(base::seq_len(n.obs), base::factor(fold.id, levels = base::seq_len(n.rep)))
+  } else if (base::is.null(strata)) {
     perm <- base::sample.int(n.obs)
     fold.id <- base::rep_len(base::seq_len(n.rep), n.obs)
     folds <- base::split(perm, fold.id)
@@ -51,10 +102,13 @@ split_cells_for_grn <- function(
     if (base::length(strata) != n.obs) {
       base::stop("strata length (", base::length(strata), ") must match number of observations (", n.obs, ")")
     }
+    # Preserve NA strata explicitly so no observations are silently dropped
+    st.chr <- base::as.character(strata)
+    st.chr[base::is.na(st.chr)] <- ".__NOISYR_NA_STRATUM__"
     fold.id <- base::integer(n.obs)
-    groups <- base::split(base::seq_len(n.obs), strata, drop = TRUE)
+    groups.s <- base::split(base::seq_len(n.obs), st.chr, drop = TRUE)
     offset <- 0L
-    for (idx in groups) {
+    for (idx in groups.s) {
       perm <- if (base::length(idx) > 1L) base::sample(idx) else idx
       ids <- ((base::seq_along(perm) - 1L + offset) %% n.rep) + 1L
       fold.id[perm] <- ids
@@ -62,7 +116,13 @@ split_cells_for_grn <- function(
     }
     folds <- base::split(base::seq_len(n.obs), base::factor(fold.id, levels = base::seq_len(n.rep)))
   }
-  base::unname(base::lapply(folds, base::sort.int))
+
+  folds <- base::unname(base::lapply(folds, base::sort.int))
+  assigned <- base::sort.int(base::unlist(folds, use.names = FALSE))
+  if (!base::identical(assigned, base::seq_len(n.obs))) {
+    base::stop("Internal fold-partition invariant violated: not all observations assigned exactly once")
+  }
+  folds
 }
 
 # Detect symmetry for dense or sparse adjacency matrices without copying full matrices
@@ -76,39 +136,87 @@ split_cells_for_grn <- function(
   }
   n <- base::nrow(adj)
   if (n == 0L) return(TRUE)
-  # Check a small block first for fast rejection, then full equality
   k <- base::min(50L, n)
-  if (!base::isTRUE(base::all.equal(adj[seq_len(k), seq_len(k), drop = FALSE],
-                                    base::t(adj[seq_len(k), seq_len(k), drop = FALSE]),
+  if (!base::isTRUE(base::all.equal(adj[base::seq_len(k), base::seq_len(k), drop = FALSE],
+                                    base::t(adj[base::seq_len(k), base::seq_len(k), drop = FALSE]),
                                     check.attributes = FALSE))) {
     return(FALSE)
   }
   base::isTRUE(base::all.equal(adj, base::t(adj), check.attributes = FALSE))
 }
 
-# Linear indices of candidate edges in a dense matrix:
-# symmetric -> upper triangle; directed -> all off-diagonal / non-self entries
-.dense_edge_index <- function(adj, symmetric) {
-  if (symmetric) {
-    return(base::which(base::upper.tri(adj)))
+# Align matrix replicate r (or full.adj) to reference row/col dimnames if permuted
+.align_matrix_to_ref <- function(mat, ref.rn, ref.cn, label = "matrix") {
+  rn <- base::rownames(mat)
+  cn <- base::colnames(mat)
+  if (!base::is.null(ref.rn)) {
+    if (base::is.null(rn)) {
+      base::stop(label, " is missing rownames while reference matrix has rownames")
+    }
+    if (!base::identical(rn, ref.rn)) {
+      if (base::length(rn) != base::length(ref.rn) || !base::setequal(rn, ref.rn) || base::anyDuplicated(rn)) {
+        base::stop(label, " rownames do not match reference matrix (must contain identical unique gene IDs)")
+      }
+      mat <- mat[base::match(ref.rn, rn), , drop = FALSE]
+    }
   }
+  if (!base::is.null(ref.cn)) {
+    if (base::is.null(cn)) {
+      base::stop(label, " is missing colnames while reference matrix has colnames")
+    }
+    if (!base::identical(cn, ref.cn)) {
+      if (base::length(cn) != base::length(ref.cn) || !base::setequal(cn, ref.cn) || base::anyDuplicated(cn)) {
+        base::stop(label, " colnames do not match reference matrix (must contain identical unique gene IDs)")
+      }
+      mat <- mat[, base::match(ref.cn, cn), drop = FALSE]
+    }
+  }
+  mat
+}
+
+# Map raw weights to non-negative ranking magnitude and integer sign (+1, -1, 0)
+.score_and_sign <- function(w, weight.mode = c("magnitude", "signed", "positive")) {
+  weight.mode <- base::match.arg(weight.mode)
+  w <- base::as.numeric(w)
+  bad <- !base::is.finite(w)
+  if (weight.mode == "positive") {
+    mag <- base::ifelse(bad | (w <= 0), 0, w)
+    sgn <- base::ifelse(mag > 0, 1L, 0L)
+  } else {
+    mag <- base::ifelse(bad, 0, base::abs(w))
+    sgn <- base::ifelse(bad | (w == 0), 0L, base::ifelse(w > 0, 1L, -1L))
+  }
+  base::list(mag = mag, sign = sgn)
+}
+
+# Linear indices of candidate edges in a dense matrix (double-safe for self-loop calc)
+.dense_edge_index <- function(adj, symmetric) {
   nr <- base::nrow(adj)
   nc <- base::ncol(adj)
+  if (symmetric) {
+    if (nr != nc) base::stop("symmetric = TRUE requires square adjacency matrices")
+    return(base::which(base::upper.tri(adj)))
+  }
   rn <- base::rownames(adj)
   cn <- base::colnames(adj)
+  n.elem <- base::length(adj)
   if (!base::is.null(rn) && !base::is.null(cn)) {
     common <- base::intersect(rn, cn)
     if (base::length(common) > 0L) {
-      self.r <- base::match(common, rn)
-      self.c <- base::match(common, cn)
-      self.lin <- (self.c - 1L) * nr + self.r
-      return(base::setdiff(base::seq_len(base::length(adj)), self.lin))
+      self.r <- base::as.double(base::match(common, rn))
+      self.c <- base::as.double(base::match(common, cn))
+      self.lin <- (self.c - 1) * base::as.double(nr) + self.r
+      keep <- base::rep(TRUE, n.elem)
+      keep[self.lin] <- FALSE
+      return(base::which(keep))
     }
-    return(base::seq_len(base::length(adj)))
+    return(base::seq_len(n.elem))
   }
-  d <- base::seq_len(base::min(nr, nc))
-  self.lin <- (d - 1L) * nr + d
-  base::setdiff(base::seq_len(base::length(adj)), self.lin)
+  d <- base::as.double(base::seq_len(base::min(nr, nc)))
+  self.lin <- (d - 1) * base::as.double(nr) + d
+  keep <- base::rep(TRUE, n.elem)
+  keep[self.lin] <- FALSE
+  base::which(keep)
 }
 
 # Normalise an edge-list data.frame (from, to, weight) or sparseMatrix to canonical triplet columns
@@ -116,6 +224,9 @@ split_cells_for_grn <- function(
   if (base::inherits(obj, "sparseMatrix")) {
     if (!base::requireNamespace("Matrix", quietly = TRUE)) {
       base::stop("Package 'Matrix' is required to process sparse adjacency matrices")
+    }
+    if (symmetric && base::nrow(obj) != base::ncol(obj)) {
+      base::stop("symmetric = TRUE requires square sparse adjacency matrices")
     }
     sm <- Matrix::summary(obj)
     ii <- base::as.integer(sm$i)
@@ -133,8 +244,9 @@ split_cells_for_grn <- function(
     } else {
       if (base::inherits(obj, "symmetricMatrix")) {
         off <- ii != jj
-        ii <- base::c(ii, jj[off])
-        jj <- base::c(jj, ii[base::seq_along(off)][off])
+        orig.ii <- ii
+        ii <- base::c(orig.ii, jj[off])
+        jj <- base::c(jj, orig.ii[off])
         ww <- base::c(ww, ww[off])
       }
       if (!base::is.null(rn) && !base::is.null(cn)) {
@@ -157,11 +269,12 @@ split_cells_for_grn <- function(
     nms <- base::tolower(base::names(obj))
     i_from <- base::match(TRUE, nms %in% c("from", "source", "tf", "regulator", "gene1"), nomatch = 1L)
     i_to <- base::match(TRUE, nms %in% c("to", "target", "gene2"), nomatch = 2L)
-    i_w <- base::match(TRUE, nms %in% c("weight", "importance", "score", "value", "w"), nomatch = 3L)
+    i_w <- base::match(TRUE, nms %in% c("weight", "importance", "score", "value", "w", "coef_mean", "coef_abs"), nomatch = 3L)
     from <- base::as.character(obj[[i_from]])
     to <- base::as.character(obj[[i_to]])
     ww <- base::as.numeric(obj[[i_w]])
-    keep <- !base::is.na(ww) & (from != to)
+    keep <- !base::is.na(from) & !base::is.na(to) & base::nzchar(from) & base::nzchar(to) &
+      base::is.finite(ww) & (from != to)
     from <- from[keep]; to <- to[keep]; ww <- ww[keep]
     if (symmetric) {
       swap <- from > to
@@ -174,31 +287,46 @@ split_cells_for_grn <- function(
   base::stop("Unsupported adjacency input class: ", base::paste(base::class(obj), collapse = "/"))
 }
 
-#' Prepare tail-score edge matrix from replicate GRN adjacency networks
+# Deduplicate key/weight vectors keeping the entry with largest ranking magnitude
+.dedup_edges_by_magnitude <- function(keys, weights, weight.mode) {
+  ss <- .score_and_sign(weights, weight.mode)
+  if (!base::anyDuplicated(keys)) {
+    return(base::list(keys = keys, weights = weights, mag = ss$mag, sign = ss$sign))
+  }
+  o <- base::order(ss$mag, decreasing = TRUE)
+  keys <- keys[o]
+  weights <- weights[o]
+  mag <- ss$mag[o]
+  sgn <- ss$sign[o]
+  keep.u <- !base::duplicated(keys)
+  base::list(keys = keys[keep.u], weights = weights[keep.u], mag = mag[keep.u], sign = sgn[keep.u])
+}
+
+#' Prepare tail-score and exact-rank edge matrix from replicate GRN adjacency networks
 #' @description Converts a list of replicate weighted adjacency networks into a
-#' tool-agnostic edge-by-replicate tail-score matrix \eqn{x = n / n_{\ge} - 1},
-#' where \eqn{n_{\ge}} is the number of edges in that replicate at least as
-#' strong, so \eqn{\log_2(x + 1) = -\log_2(\text{tail fraction})}. Supports
-#' dense numeric matrices, sparse \code{Matrix} objects, and edge-list
-#' \code{data.frame}s (\code{from}, \code{to}, \code{weight}) without densifying
-#' sparse or edge-list inputs.
-#' @param adj.list list of \code{>= 2} replicate adjacency networks (all dense
-#' matrices of matching dimensions, all sparse \code{Matrix} objects of matching
-#' dimensions, or all edge-list \code{data.frame}s)
-#' @param symmetric logical; \code{TRUE} for undirected networks (upper triangle
-#' only), \code{FALSE} for directed networks (all non-self pairs). If
-#' \code{NULL}, inferred from \code{adj.list[[1]]} (defaults to \code{FALSE} for
-#' edge lists)
+#' tool-agnostic edge-by-replicate representation containing exact tie-aware
+#' upper-tail ranks \eqn{n_{\ge}}, tail scores \eqn{x = n / n_{\ge} - 1}, and
+#' edge signs. Supports dense numeric matrices, sparse \code{Matrix} objects
+#' (via exact 53-bit integer composite keys), and edge-list \code{data.frame}s
+#' without densifying sparse or edge-list inputs. Automatically validates and
+#' aligns permuted row/column names across replicates.
+#' @param adj.list list of \code{>= 2} replicate adjacency networks
+#' @param symmetric logical; \code{TRUE} for undirected networks (square matrices),
+#' \code{FALSE} for directed networks. If \code{NULL}, inferred from \code{adj.list[[1]]}
 #' @param top.m optional positive integer pre-filter keeping the union of each
-#' replicate's top \code{top.m} edges; \code{NULL} keeps all candidate edges
+#' replicate's top \code{top.m} active edges; \code{NULL} keeps all candidate/observed edges
 #' @param n.total optional total number of candidate edges in the full network
-#' (used for sparse/edge-list inputs where zero-weight edges are omitted); if
-#' \code{NULL}, inferred from matrix dimensions or unique node sets
-#' @return A list of class \code{noisyr_adjacency_edges} holding the tail-score
-#' matrix \code{X}, edge identifiers (\code{edge.table} and, for dense matrices,
-#' \code{idx}/\code{kept}), top weights per replicate (\code{top.weights}),
-#' cached \code{consensus.score}, and replicate overlap diagnostics.
-#' @seealso \code{\link{calculate_edge_concordance}}, \code{\link{noisyr_adjacency}}
+#' @param weight.mode how edge weights are ranked and signed:
+#' \code{"magnitude"} (default, rank by \code{|weight|}, preserves signs),
+#' \code{"signed"} (rank by \code{|weight|} and require sign agreement during
+#' reproducibility assessment), or \code{"positive"} (positive weights only;
+#' \code{<= 0} treated as inactive)
+#' @return A list of class \code{noisyr_adjacency_edges} holding \code{X} (tail scores),
+#' \code{ranks} (exact tie-aware upper-tail ranks, \code{Inf} for inactive/zero edges),
+#' \code{signs} (\code{+1L/-1L/0L}), \code{active.counts}, \code{edge.table},
+#' \code{top.weights}, \code{consensus.score}, \code{consensus.sign}, and diagnostics.
+#' @seealso \code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
+#' \code{\link{noisyr_adjacency}}
 #' @export
 #' @examples
 #' set.seed(1)
@@ -214,8 +342,10 @@ prepare_adjacency_edges <- function(
   adj.list,
   symmetric = NULL,
   top.m = NULL,
-  n.total = NULL
+  n.total = NULL,
+  weight.mode = c("magnitude", "signed", "positive")
 ) {
+  weight.mode <- base::match.arg(weight.mode)
   if (!base::is.list(adj.list) || base::length(adj.list) < 2L) {
     base::stop("adj.list must be a list of at least 2 replicate adjacency networks")
   }
@@ -236,73 +366,95 @@ prepare_adjacency_edges <- function(
 
   if (is_dense) {
     dims <- base::dim(first)
+    if (symmetric && dims[1L] != dims[2L]) {
+      base::stop("symmetric = TRUE requires square adjacency matrices")
+    }
+    ref.rn <- base::rownames(first)
+    ref.cn <- base::colnames(first)
     for (r in base::seq_len(n.rep)) {
       if (!base::is.matrix(adj.list[[r]]) || !base::identical(base::dim(adj.list[[r]]), dims)) {
         base::stop("All matrices in adj.list must have identical dimensions")
       }
+      if (r > 1L && (!base::is.null(ref.rn) || !base::is.null(ref.cn))) {
+        adj.list[[r]] <- .align_matrix_to_ref(adj.list[[r]], ref.rn, ref.cn, label = base::paste0("Replicate ", r))
+      }
     }
     idx <- .dense_edge_index(first, symmetric)
-    n <- base::length(idx)
-    if (n < 2L) base::stop("Adjacency matrix has fewer than 2 candidate edges")
-    top.m <- if (base::is.null(top.m)) n else base::min(base::as.integer(top.m), n)
-    if (top.m < 2L) base::stop("top.m must be >= 2")
+    n <- base::as.double(base::length(idx))
+    if (n < 2) base::stop("Adjacency matrix has fewer than 2 candidate edges")
+    top.m <- if (base::is.null(top.m)) base::as.integer(base::min(n, .Machine$integer.max)) else base::min(base::as.integer(top.m), base::as.integer(base::min(n, .Machine$integer.max)))
+    if (base::is.na(top.m) || top.m < 2L) base::stop("top.m must be >= 2")
 
-    # Pass 1: union of each replicate's top.m edges via O(n) partial sort
-    keep <- base::logical(n)
-    top.masks <- base::vector("list", n.rep)
+    # Pass 1: union of each replicate's top.m active edges
+    keep <- base::logical(base::length(idx))
+    active.counts <- base::numeric(n.rep)
     for (r in base::seq_len(n.rep)) {
-      w <- base::as.numeric(adj.list[[r]][idx])
-      if (base::anyNA(w)) w[base::is.na(w)] <- -Inf
-      cut <- base::sort.int(w, partial = n - top.m + 1L)[n - top.m + 1L]
-      m.r <- w >= cut
-      keep <- keep | m.r
-      top.masks[[r]] <- m.r
+      ss <- .score_and_sign(adj.list[[r]][idx], weight.mode)
+      mag <- ss$mag
+      act <- mag > 0
+      n.act <- base::sum(act)
+      active.counts[r] <- n.act
+      if (n.act == 0L) next
+      if (n.act <= top.m) {
+        keep <- keep | act
+      } else {
+        pos.w <- mag[act]
+        cut <- base::sort.int(pos.w, partial = n.act - top.m + 1L)[n.act - top.m + 1L]
+        keep <- keep | (mag >= cut)
+      }
     }
     kept <- base::which(keep)
+    # If all matrices are completely zero/inactive, preserve an empty active-edge structure cleanly
+    n.kept <- base::length(kept)
+    X <- base::matrix(0, n.kept, n.rep)
+    ranks <- base::matrix(Inf, n.kept, n.rep)
+    signs <- base::matrix(0L, n.kept, n.rep)
+    top.weights <- base::matrix(0, top.m, n.rep)
 
-    # Pass 2: exact tail scores of kept edges (one radix sort per replicate)
-    X <- base::matrix(0, base::length(kept), n.rep)
-    top.weights <- base::matrix(NA_real_, top.m, n.rep)
     for (r in base::seq_len(n.rep)) {
-      w <- base::as.numeric(adj.list[[r]][idx])
-      if (base::anyNA(w)) w[base::is.na(w)] <- -Inf
-      s <- base::sort.int(w, method = "radix")
-      n.ge <- n - base::findInterval(w[kept], s, left.open = TRUE)
-      X[, r] <- n / n.ge - 1
-      top.weights[, r] <- s[n:(n - top.m + 1L)]
-    }
+      ss <- .score_and_sign(adj.list[[r]][idx], weight.mode)
+      mag <- ss$mag
+      act <- mag > 0
+      n.act <- base::sum(act)
+      if (n.act == 0L || n.kept == 0L) next
+      s.act <- base::sort.int(mag[act], method = "radix")
+      k.fill <- base::min(top.m, n.act)
+      top.weights[base::seq_len(k.fill), r] <- s.act[n.act:(n.act - k.fill + 1L)]
 
-    # Check replicate overlap in top min(top.m, 20% of n) edges to warn against bootstrap/seed leaks
-    max.jaccard <- 0
-    k.chk <- base::max(2L, base::min(top.m, base::as.integer(base::floor(0.20 * n))))
-    thr.chk <- n / k.chk - 1
-    for (a in base::seq_len(n.rep - 1L)) {
-      ma <- X[, a] >= thr.chk
-      for (b in (a + 1L):n.rep) {
-        mb <- X[, b] >= thr.chk
-        uni <- base::sum(ma | mb)
-        if (uni > 0L) max.jaccard <- base::max(max.jaccard, base::sum(ma & mb) / uni)
+      mag.k <- mag[kept]
+      sgn.k <- ss$sign[kept]
+      pos.k <- mag.k > 0
+      if (base::any(pos.k)) {
+        n.ge <- n.act - base::findInterval(mag.k[pos.k], s.act, left.open = TRUE)
+        n.ge <- base::pmax(1, n.ge)
+        ranks[pos.k, r] <- n.ge
+        X[pos.k, r] <- n / n.ge - 1
+        signs[pos.k, r] <- sgn.k[pos.k]
       }
     }
 
-    rn <- base::rownames(first)
-    cn <- base::colnames(first)
+    max.jaccard <- .compute_top_jaccard(ranks, n, top.m, n.rep)
+
     nr <- dims[1L]
     lin.kept <- idx[kept]
     row.i <- ((lin.kept - 1L) %% nr) + 1L
     col.j <- ((lin.kept - 1L) %/% nr) + 1L
     edge.table <- tibble::tibble(
-      from = if (!base::is.null(rn)) rn[row.i] else base::as.character(row.i),
-      to = if (!base::is.null(cn)) cn[col.j] else base::as.character(col.j)
+      from = if (!base::is.null(ref.rn)) ref.rn[row.i] else base::as.character(row.i),
+      to = if (!base::is.null(ref.cn)) ref.cn[col.j] else base::as.character(col.j)
     )
 
-    consensus.score <- base::rowMeans(base::log2(X + 1))
+    consensus.score <- if (n.kept > 0L) base::rowMeans(base::log2(X + 1)) else base::numeric(0)
+    consensus.sign <- if (n.kept > 0L) base::as.integer(base::sign(base::rowSums(signs))) else base::integer(0)
     res <- base::list(
-      X = X, kept = kept, idx = idx, n = n, n.rep = n.rep, top.m = top.m,
-      top.weights = top.weights, symmetric = symmetric, dims = dims,
+      X = X, ranks = ranks, signs = signs, active.counts = active.counts,
+      kept = kept, idx = idx, n = n, n.rep = n.rep, top.m = top.m,
+      top.weights = top.weights, symmetric = symmetric, weight.mode = weight.mode,
+      dims = dims, rownames = ref.rn, colnames = ref.cn,
       input.type = "dense", edge.table = edge.table,
       consensus.score = consensus.score,
-      consensus.order = base::order(consensus.score, decreasing = TRUE),
+      consensus.sign = consensus.sign,
+      consensus.order = if (n.kept > 0L) base::order(consensus.score, decreasing = TRUE) else base::integer(0),
       max.top.jaccard = max.jaccard
     )
     base::class(res) <- "noisyr_adjacency_edges"
@@ -310,53 +462,67 @@ prepare_adjacency_edges <- function(
   }
 
   # Sparse Matrix or edge-list data.frame path (zero densification)
-  triplets <- base::lapply(adj.list, .extract_edge_triplets, symmetric = symmetric)
-  dims <- triplets[[1L]]$dims
   if (is_sparse) {
+    dims <- base::dim(first)
+    if (symmetric && dims[1L] != dims[2L]) {
+      base::stop("symmetric = TRUE requires square sparse adjacency matrices")
+    }
+    if (base::as.double(dims[1L]) * base::as.double(dims[2L]) > 9007199254740992) {
+      base::stop("Sparse matrix dimension product exceeds 2^53 exact composite-key bound")
+    }
+    ref.rn <- base::rownames(first)
+    ref.cn <- base::colnames(first)
     for (r in base::seq_len(n.rep)) {
-      if (!base::identical(triplets[[r]]$dims, dims)) {
+      if (!base::inherits(adj.list[[r]], "sparseMatrix") || !base::identical(base::dim(adj.list[[r]]), dims)) {
         base::stop("All sparse matrices in adj.list must have identical dimensions")
       }
+      if (r > 1L && (!base::is.null(ref.rn) || !base::is.null(ref.cn))) {
+        adj.list[[r]] <- .align_matrix_to_ref(adj.list[[r]], ref.rn, ref.cn, label = base::paste0("Replicate ", r))
+      }
     }
+  } else {
+    dims <- NULL
+    ref.rn <- NULL
+    ref.cn <- NULL
   }
+
+  triplets <- base::lapply(adj.list, .extract_edge_triplets, symmetric = symmetric)
 
   if (base::is.null(n.total)) {
     if (!base::is.null(dims)) {
       nr <- dims[1L]; nc <- dims[2L]
       if (symmetric) {
-        n <- base::as.numeric(nr) * (nr - 1) / 2
+        n <- base::as.double(nr) * (nr - 1) / 2
       } else {
-        rn <- triplets[[1L]]$rownames
-        cn <- triplets[[1L]]$colnames
-        n.self <- if (!base::is.null(rn) && !base::is.null(cn)) {
-          base::length(base::intersect(rn, cn))
+        n.self <- if (!base::is.null(ref.rn) && !base::is.null(ref.cn)) {
+          base::length(base::intersect(ref.rn, ref.cn))
         } else {
           base::min(nr, nc)
         }
-        n <- base::as.numeric(nr) * nc - n.self
+        n <- base::as.double(nr) * nc - n.self
       }
     } else {
       all.from <- base::unique(base::unlist(base::lapply(triplets, `[[`, "from"), use.names = FALSE))
       all.to <- base::unique(base::unlist(base::lapply(triplets, `[[`, "to"), use.names = FALSE))
       if (symmetric) {
         g <- base::length(base::union(all.from, all.to))
-        n <- base::as.numeric(g) * (g - 1) / 2
+        n <- base::as.double(g) * (g - 1) / 2
       } else {
         n.self <- base::length(base::intersect(all.from, all.to))
-        n <- base::as.numeric(base::length(all.from)) * base::length(all.to) - n.self
+        n <- base::as.double(base::length(all.from)) * base::length(all.to) - n.self
       }
     }
   } else {
-    n <- base::as.numeric(n.total)
+    n <- base::as.double(n.total)
   }
 
-  # Canonicalise per-replicate keys and deduplicate (taking max weight per edge).
-  # For sparse matrices, use exact 53-bit integer composite keys ii + (jj - 1) * nr
-  # (zero CHARSXP string allocations until decoding the final kept edge table).
   rep.keys <- base::vector("list", n.rep)
-  rep.w <- base::vector("list", n.rep)
+  rep.mag <- base::vector("list", n.rep)
+  rep.sgn <- base::vector("list", n.rep)
+  active.counts <- base::numeric(n.rep)
   max.nnz <- 0L
   nr.d <- if (is_sparse) base::as.double(dims[1L]) else 0
+
   for (r in base::seq_len(n.rep)) {
     tr <- triplets[[r]]
     kk <- if (is_sparse) {
@@ -364,93 +530,75 @@ prepare_adjacency_edges <- function(
     } else {
       base::paste(tr$from, tr$to, sep = "\r")
     }
-    ww <- tr$weight
-    if (base::anyDuplicated(kk)) {
-      o <- base::order(ww, decreasing = TRUE)
-      kk <- kk[o]; ww <- ww[o]
-      keep.u <- !base::duplicated(kk)
-      kk <- kk[keep.u]; ww <- ww[keep.u]
-    }
-    rep.keys[[r]] <- kk
-    rep.w[[r]] <- ww
-    if (base::length(kk) > max.nnz) max.nnz <- base::length(kk)
+    dd <- .dedup_edges_by_magnitude(kk, tr$weight, weight.mode)
+    # Keep only active (mag > 0) edges
+    act <- dd$mag > 0
+    rep.keys[[r]] <- dd$keys[act]
+    rep.mag[[r]] <- dd$mag[act]
+    rep.sgn[[r]] <- dd$sign[act]
+    active.counts[r] <- base::length(rep.keys[[r]])
+    if (active.counts[r] > max.nnz) max.nnz <- base::as.integer(active.counts[r])
   }
-  n <- base::max(n, base::as.numeric(max.nnz))
+  n <- base::max(n, base::as.double(max.nnz))
   if (n < 2) base::stop("Network has fewer than 2 candidate edges")
 
-  # Default top.m to all observed edges when omitted
-  top.m.eff <- if (base::is.null(top.m)) max.nnz else base::min(base::as.integer(top.m), base::as.integer(base::min(n, .Machine$integer.max)))
-  top.m.eff <- base::max(top.m.eff, 2L)
+  top.m.eff <- if (base::is.null(top.m)) base::max(2L, max.nnz) else base::min(base::as.integer(top.m), base::as.integer(base::min(n, .Machine$integer.max)))
+  if (base::is.na(top.m.eff) || top.m.eff < 2L) base::stop("top.m must be >= 2")
 
-  # Select union of top.m.eff edges across replicates
   top.key.sets <- base::vector("list", n.rep)
-  sorted.w <- base::vector("list", n.rep)
+  sorted.mag <- base::vector("list", n.rep)
   empty.key <- if (is_sparse) base::numeric(0) else base::character(0)
   for (r in base::seq_len(n.rep)) {
-    ww <- rep.w[[r]]
-    m.r <- base::length(ww)
-    s <- base::sort.int(ww, method = "radix")
-    sorted.w[[r]] <- s
+    mm <- rep.mag[[r]]
+    m.r <- base::length(mm)
+    s <- if (m.r > 0L) base::sort.int(mm, method = "radix") else base::numeric(0)
+    sorted.mag[[r]] <- s
     if (m.r == 0L) {
       top.key.sets[[r]] <- empty.key
     } else if (m.r <= top.m.eff) {
       top.key.sets[[r]] <- rep.keys[[r]]
     } else {
       cut <- s[m.r - top.m.eff + 1L]
-      top.key.sets[[r]] <- rep.keys[[r]][ww >= cut]
+      top.key.sets[[r]] <- rep.keys[[r]][mm >= cut]
     }
   }
   union.keys <- base::unique(base::unlist(top.key.sets, use.names = FALSE))
-  if (base::length(union.keys) < 2L) {
-    base::stop("Fewer than 2 non-zero edges across replicates")
-  }
-
-  # Compute exact tail scores for union.keys; absent edges have weight 0 (tail rank n)
   n.kept <- base::length(union.keys)
+
   X <- base::matrix(0, n.kept, n.rep)
+  ranks <- base::matrix(Inf, n.kept, n.rep)
+  signs <- base::matrix(0L, n.kept, n.rep)
   top.weights <- base::matrix(0, top.m.eff, n.rep)
+
   for (r in base::seq_len(n.rep)) {
-    s <- sorted.w[[r]]
+    s <- sorted.mag[[r]]
     m.r <- base::length(s)
-    if (m.r > 0L) {
-      k.fill <- base::min(top.m.eff, m.r)
-      top.weights[base::seq_len(k.fill), r] <- s[m.r:(m.r - k.fill + 1L)]
-    }
+    if (m.r == 0L || n.kept == 0L) next
+    k.fill <- base::min(top.m.eff, m.r)
+    top.weights[base::seq_len(k.fill), r] <- s[m.r:(m.r - k.fill + 1L)]
     pos <- base::match(union.keys, rep.keys[[r]])
     present <- !base::is.na(pos)
     if (base::any(present)) {
-      w.present <- rep.w[[r]][pos[present]]
-      # Number of non-zero edges >= w.present (omitted edges have weight 0)
-      n.ge.nz <- m.r - base::findInterval(w.present, s, left.open = TRUE)
-      n.zero <- n - m.r
-      n.ge <- base::ifelse(w.present > 0, n.ge.nz, n.ge.nz + n.zero)
+      m.present <- rep.mag[[r]][pos[present]]
+      n.ge <- m.r - base::findInterval(m.present, s, left.open = TRUE)
       n.ge <- base::pmax(1, n.ge)
+      ranks[present, r] <- n.ge
       X[present, r] <- n / n.ge - 1
+      signs[present, r] <- rep.sgn[[r]][pos[present]]
     }
   }
 
-  # Replicate overlap check (consistent with dense path: top min(top.m, 20% of n))
-  max.jaccard <- 0
-  k.chk <- base::max(2L, base::min(top.m.eff, base::as.integer(base::floor(0.20 * n))))
-  thr.chk <- n / k.chk - 1
-  for (a in base::seq_len(n.rep - 1L)) {
-    ma <- X[, a] >= thr.chk
-    for (b in (a + 1L):n.rep) {
-      mb <- X[, b] >= thr.chk
-      uni <- base::sum(ma | mb)
-      if (uni > 0L) max.jaccard <- base::max(max.jaccard, base::sum(ma & mb) / uni)
-    }
-  }
+  max.jaccard <- .compute_top_jaccard(ranks, n, top.m.eff, n.rep)
 
-  if (is_sparse) {
+  if (n.kept == 0L) {
+    edge.table <- tibble::tibble(from = base::character(0), to = base::character(0))
+  } else if (is_sparse) {
     k0 <- union.keys - 1
     row.i <- base::as.integer((k0 %% nr.d) + 1)
     col.j <- base::as.integer((k0 %/% nr.d) + 1)
-    rn <- triplets[[1L]]$rownames
-    cn <- triplets[[1L]]$colnames
     edge.table <- tibble::tibble(
-      from = if (!base::is.null(rn)) rn[row.i] else base::as.character(row.i),
-      to = if (!base::is.null(cn)) cn[col.j] else base::as.character(col.j)
+      from = if (!base::is.null(ref.rn)) ref.rn[row.i] else base::as.character(row.i),
+      to = if (!base::is.null(ref.cn)) ref.cn[col.j] else base::as.character(col.j)
     )
   } else {
     parts <- base::strsplit(union.keys, "\r", fixed = TRUE)
@@ -459,47 +607,205 @@ prepare_adjacency_edges <- function(
       to = base::vapply(parts, `[[`, base::character(1), 2L)
     )
   }
-  consensus.score <- base::rowMeans(base::log2(X + 1))
+  consensus.score <- if (n.kept > 0L) base::rowMeans(base::log2(X + 1)) else base::numeric(0)
+  consensus.sign <- if (n.kept > 0L) base::as.integer(base::sign(base::rowSums(signs))) else base::integer(0)
 
   res <- base::list(
-    X = X, kept = base::seq_len(n.kept), idx = NULL, n = n, n.rep = n.rep,
-    top.m = top.m.eff, top.weights = top.weights, symmetric = symmetric, dims = dims,
+    X = X, ranks = ranks, signs = signs, active.counts = active.counts,
+    kept = base::seq_len(n.kept), idx = NULL, n = n, n.rep = n.rep,
+    top.m = top.m.eff, top.weights = top.weights, symmetric = symmetric,
+    weight.mode = weight.mode, dims = dims, rownames = ref.rn, colnames = ref.cn,
     input.type = if (is_sparse) "sparse" else "edgelist",
     edge.table = edge.table, edge.keys = union.keys,
     consensus.score = consensus.score,
-    consensus.order = base::order(consensus.score, decreasing = TRUE),
+    consensus.sign = consensus.sign,
+    consensus.order = if (n.kept > 0L) base::order(consensus.score, decreasing = TRUE) else base::integer(0),
     max.top.jaccard = max.jaccard
   )
   base::class(res) <- "noisyr_adjacency_edges"
   res
 }
 
-#' Concordance similarity across replicate networks
+# Double-safe top-edge overlap Jaccard diagnostic (no integer overflow on large n)
+.compute_top_jaccard <- function(ranks, n, top.m, n.rep) {
+  if (base::nrow(ranks) == 0L || n.rep < 2L) return(0)
+  k.chk <- base::max(2, base::min(base::as.double(top.m), base::floor(0.20 * base::as.double(n))))
+  max.jaccard <- 0
+  for (a in base::seq_len(n.rep - 1L)) {
+    ma <- base::is.finite(ranks[, a]) & (ranks[, a] <= k.chk)
+    for (b in (a + 1L):n.rep) {
+      mb <- base::is.finite(ranks[, b]) & (ranks[, b] <= k.chk)
+      uni <- base::sum(ma | mb)
+      if (uni > 0L) max.jaccard <- base::max(max.jaccard, base::sum(ma & mb) / uni)
+    }
+  }
+  max.jaccard
+}
+
+# Build geometric K grid bounded cleanly within exact retained top.m / c_factor
+.build_topset_grid <- function(n, max.active, top.m, c.factor, grid.ratio = 1.20) {
+  if (max.active < 2) return(base::numeric(0))
+  # Ensure T_g = floor(c.factor * K_g) stays within top.m when pre-filtered,
+  # and stays strictly below n so null p0 < 1
+  k.cap.topm <- if (top.m < n) base::floor(top.m / c.factor) else base::floor(n / (1.05 * c.factor))
+  k.max <- base::min(base::as.double(max.active), base::as.double(k.cap.topm), base::floor(0.95 * n))
+  if (k.max < 2) k.max <- base::min(base::as.double(max.active), base::floor(0.5 * n))
+  if (k.max < 2) return(base::numeric(0))
+  k.min <- base::min(k.max, base::max(5, base::min(15, base::floor(k.max / 4))))
+  min.step <- if (k.max >= 200) 5 else 2
+  ks <- k.min
+  cur <- k.min
+  while (cur < k.max) {
+    nxt <- base::max(cur + min.step, base::round(cur * grid.ratio))
+    if (nxt >= k.max) {
+      if (k.max > cur) ks <- base::c(ks, k.max)
+      break
+    }
+    ks <- base::c(ks, nxt)
+    cur <- nxt
+  }
+  base::unique(base::as.double(ks))
+}
+
+#' Geometric-grid top-set overlap reproducibility across replicate GRNs
+#' @description Evaluates both local-shell and cumulative top-set overlap across
+#' independent replicate GRNs on a geometric cutoff grid \eqn{K_1 < \dots < K_G}:
+#' \deqn{\text{shell\_overlap}_{j \to k}(K_g) = \frac{|(S_j(K_g) \setminus S_j(K_{g-1})) \cap S_k(\lfloor c K_g \rfloor)|}{|S_j(K_g) \setminus S_j(K_{g-1})|}}
+#' with exact tie-aware hypergeometric null expectation \eqn{p_0} (unsigned or
+#' empirical sign-adjusted when \code{sign.aware = TRUE}) and exact conditional
+#' null standard error \eqn{\text{SE}_0}. Because evaluation operates directly
+#' in set-cardinality \eqn{K} space rather than arithmetic-mean sliding windows,
+#' \eqn{K^*} tracks the true network size across orders of magnitude, tolerates
+#' intra-signal rank noise, and cleanly abstains (\eqn{K = 0}) when no signal
+#' rises above the null.
+#' @param edges a \code{noisyr_adjacency_edges} object from
+#' \code{\link{prepare_adjacency_edges}} or
+#' \code{\link{prepare_adjacency_edges_streaming}}
+#' @param delta log2 tolerance factor (\eqn{c = 2^{\delta}}); default 1 (\eqn{c = 2})
+#' @param null.adjust logical; subtract exact tie-aware hypergeometric null
+#' expectation \eqn{p_0}; default \code{TRUE}
+#' @param sign.aware logical or \code{NULL}; if \code{NULL}, defaults to
+#' \code{identical(edges$weight.mode, "signed")}
+#' @param grid.k optional numeric vector of strictly increasing positive cutoff
+#' sizes \eqn{K}; auto-constructed geometrically if \code{NULL}
+#' @param grid.ratio geometric spacing multiplier for automatic grid; default 1.20
+#' @return An object of class \code{noisyr_topset_curves} containing \code{grid.k},
+#' \code{shell_overlap}, \code{shell_excess}, \code{shell_p0}, \code{shell_z},
+#' \code{shell_n}, \code{cum_overlap}, \code{cum_excess}, \code{cum_p0},
+#' \code{cum_z}, \code{cum_n}, and summary matrices for plotting.
+#' @seealso \code{\link{noisyr_adjacency}}, \code{\link{adjacency_edges_from_curves}}
+#' @export
+#' @examples
+#' set.seed(1)
+#' reps <- lapply(1:3, function(r) {
+#'   m <- matrix(stats::rlnorm(400, 0, 0.4), 20, 20)
+#'   m[1:25] <- m[1:25] + 10
+#'   diag(m) <- 0
+#'   m
+#' })
+#' edges <- prepare_adjacency_edges(reps, symmetric = FALSE)
+#' ts <- calculate_edge_topset(edges)
+#' dim(ts$shell_excess)
+calculate_edge_topset <- function(
+  edges,
+  delta = 1,
+  null.adjust = TRUE,
+  sign.aware = NULL,
+  grid.k = NULL,
+  grid.ratio = 1.20
+) {
+  if (!base::inherits(edges, "noisyr_adjacency_edges")) {
+    base::stop("edges must be a noisyr_adjacency_edges object")
+  }
+  c.factor <- 2^base::as.double(delta)
+  if (!base::is.finite(c.factor) || c.factor < 1) {
+    base::stop("delta must be finite and >= 0")
+  }
+  if (base::is.null(sign.aware)) {
+    sign.aware <- base::identical(edges$weight.mode, "signed")
+  }
+  null.adj <- base::isTRUE(null.adjust)
+  n.rep <- edges$n.rep
+  n <- base::as.double(edges$n)
+  max.active <- if (!base::is.null(edges$active.counts)) base::max(edges$active.counts) else base::nrow(edges$X)
+
+  if (base::is.null(grid.k)) {
+    grid.k <- .build_topset_grid(n, max.active, edges$top.m, c.factor, grid.ratio = grid.ratio)
+  } else {
+    grid.k <- base::sort(base::unique(base::as.double(grid.k[base::is.finite(grid.k) & grid.k >= 1 & grid.k <= n])))
+  }
+
+  if (base::length(grid.k) == 0L || base::nrow(edges$X) == 0L || max.active < 2) {
+    empty.m <- base::matrix(NA_real_, 0L, n.rep)
+    res <- base::list(
+      grid.k = base::numeric(0), c.factor = c.factor, delta = delta,
+      sign.aware = base::isTRUE(sign.aware), null.adjust = null.adj,
+      n = n, n.rep = n.rep, all.empty = TRUE,
+      shell_overlap = empty.m, shell_excess = empty.m, shell_p0 = empty.m,
+      shell_z = empty.m, shell_n = empty.m,
+      cum_overlap = empty.m, cum_excess = empty.m, cum_p0 = empty.m,
+      cum_z = empty.m, cum_n = empty.m,
+      expression.matrix = edges$X,
+      expression.levels = empty.m,
+      expression.levels.similarity = empty.m
+    )
+    base::class(res) <- "noisyr_topset_curves"
+    return(res)
+  }
+
+  ranks <- edges$ranks
+  if (base::is.null(ranks)) {
+    ranks <- base::ifelse(edges$X > 0, n / (edges$X + 1), Inf)
+  }
+  if (!base::is.double(ranks)) base::storage.mode(ranks) <- "double"
+  signs <- edges$signs
+  if (base::is.null(signs)) {
+    signs <- base::matrix(base::ifelse(base::is.finite(ranks), 1L, 0L), base::nrow(ranks), n.rep)
+  }
+  if (!base::is.integer(signs)) base::storage.mode(signs) <- "integer"
+
+  out <- .Call(
+    .C_noisyr_topset_overlap_c,
+    ranks, signs, grid.k, base::as.double(c.factor), n,
+    base::isTRUE(sign.aware), null.adj
+  )
+
+  # Populate compatible ascending tail-score matrices for plotting / Shiny
+  rev.idx <- base::rev(base::seq_along(grid.k))
+  tail.lvls <- base::matrix(base::rep(n / grid.k[rev.idx] - 1, n.rep), ncol = n.rep)
+  res <- base::c(
+    base::list(
+      grid.k = grid.k, c.factor = c.factor, delta = delta,
+      sign.aware = base::isTRUE(sign.aware), null.adjust = null.adj,
+      n = n, n.rep = n.rep, all.empty = FALSE
+    ),
+    out,
+    base::list(
+      expression.matrix = edges$X,
+      expression.levels = tail.lvls,
+      expression.levels.similarity = out$shell_excess[rev.idx, , drop = FALSE]
+    )
+  )
+  base::class(res) <- "noisyr_topset_curves"
+  res
+}
+
+#' Concordance similarity across replicate networks (sliding-window method)
 #' @description Computes an \eqn{O(n \cdot R)} window-averaged reproducibility
 #' (concordance) curve for a tail-score matrix \code{X} (edges x replicates).
-#' For each sliding window in replicate \eqn{j}'s ascending tail-score ordering,
-#' concordance is the fraction of \code{(edge, other replicate)} pairs whose
-#' \eqn{\log_2(x + 1)} score is within \code{delta} of (or above) its score in
-#' replicate \eqn{j}. The returned list has the exact structure of
-#' \code{\link{calculate_expression_similarity_counts}} and plugs directly into
-#' \code{\link{calculate_noise_threshold_curves}},
-#' \code{\link{noise_thresholds_from_curves}}, and
-#' \code{\link{plot_expression_similarity}}.
+#' Retained alongside \code{\link{calculate_edge_topset}} for sliding-window
+#' concordance exploration and compatibility.
 #' @param X numeric matrix of tail scores (edges x replicates), as produced by
 #' \code{\link{prepare_adjacency_edges}}
 #' @param n.elements.per.window integer window size (number of edges)
 #' @param n.step.fraction step size as a fraction of the window size; default 0.05
-#' @param delta allowed drop in \eqn{\log_2} tail score (one unit = one doubling
-#' of tail rank); default 1
-#' @param null.adjust logical; if \code{TRUE} (default), subtracts the exact
-#' expected hit rate under independent rankings
-#' \eqn{p_0 = \min(1, 2^{-(L_j - \delta)})} (excess concordance above chance),
-#' preventing the noise tail from climbing back toward 1 on small or dense
-#' networks while preserving the \eqn{[0, 1]} scale in the signal tail
+#' @param delta allowed drop in \eqn{\log_2} tail score; default 1
 #' @param n.cores number of cores for parallelising across replicates on unix-alikes
+#' @param null.adjust logical; subtract the independence baseline
+#' \eqn{p_0 = \min(1, 2^{-(L_j - \delta)})}; default \code{TRUE}
 #' @return A list with slots \code{expression.matrix}, \code{expression.levels},
 #' and \code{expression.levels.similarity}.
-#' @seealso \code{\link{noisyr_adjacency}}, \code{\link{calculate_noise_threshold_curves}}
+#' @seealso \code{\link{calculate_edge_topset}}, \code{\link{noisyr_adjacency}}
 #' @export
 #' @examples
 #' set.seed(1)
@@ -511,44 +817,60 @@ calculate_edge_concordance <- function(
   n.elements.per.window,
   n.step.fraction = 0.05,
   delta = 1,
-  null.adjust = TRUE,
-  n.cores = 1L
+  n.cores = 1L,
+  null.adjust = TRUE
 ) {
   if (!base::is.matrix(X) || base::ncol(X) < 2L) {
     base::stop("X must be a numeric matrix with at least 2 replicate columns")
   }
   if (!base::is.double(X)) base::storage.mode(X) <- "double"
-  L <- base::log2(X + 1)
-  n <- base::nrow(L)
+  n <- base::nrow(X)
+  n.rep <- base::ncol(X)
+  if (n == 0L) {
+    return(base::list(
+      expression.matrix = X,
+      expression.levels = base::matrix(NA_real_, 0L, n.rep),
+      expression.levels.similarity = base::matrix(NA_real_, 0L, n.rep)
+    ))
+  }
+  L <- base::log2(base::pmax(X, 0) + 1)
+  L[!base::is.finite(X)] <- NA_real_
   w <- base::as.integer(n.elements.per.window)
-  if (w < 1L || w > n) {
+  if (base::is.na(w) || w < 1L || w > n) {
     base::stop("n.elements.per.window must be between 1 and nrow(X)")
   }
   step <- base::max(1L, base::as.integer(base::floor(w * n.step.fraction)))
   starts <- base::as.integer(base::seq(1L, n - w + 1L, step))
-  n.rep <- base::ncol(L)
-  use.c <- !base::anyNA(L) && base::exists(".C_noisyr_concordance_col_c", inherits = TRUE)
+  use.c <- base::exists(".C_noisyr_concordance_col_c", inherits = TRUE)
   delta.d <- base::as.double(delta)
   null.adj <- base::isTRUE(null.adjust)
 
   process_rep <- function(j) {
-    o <- base::order(L[, j])
+    o <- base::order(L[, j], na.last = TRUE)
     if (use.c) {
       return(.Call(.C_noisyr_concordance_col_c, L, X, base::as.integer(j),
                    base::as.integer(o), starts, w, delta.d, null.adj))
     }
     lref <- L[o, j]
+    xref <- X[o, j]
     thr <- lref - delta.d
-    hit <- base::rowMeans(L[o, -j, drop = FALSE] >= thr)
+    other <- L[o, -j, drop = FALSE]
+    hit <- base::rowMeans(other >= thr, na.rm = TRUE)
+    hit[base::is.nan(hit) | !base::is.finite(lref) | !base::is.finite(xref)] <- NA_real_
     if (null.adj) {
       p0 <- base::ifelse(thr <= 0, 1, base::pmin(1, 2^(-thr)))
       hit <- hit - p0
     }
-    cs <- base::c(0, base::cumsum(hit))
-    cx <- base::c(0, base::cumsum(X[o, j]))
+    valid <- base::is.finite(hit)
+    hit.z <- base::ifelse(valid, hit, 0)
+    x.z <- base::ifelse(valid, xref, 0)
+    cs <- base::c(0, base::cumsum(hit.z))
+    cx <- base::c(0, base::cumsum(x.z))
+    cn <- base::c(0L, base::cumsum(base::as.integer(valid)))
+    cnt <- cn[starts + w] - cn[starts]
     base::list(
-      levels = (cx[starts + w] - cx[starts]) / w,
-      similarity = (cs[starts + w] - cs[starts]) / w
+      levels = base::ifelse(cnt > 0L, (cx[starts + w] - cx[starts]) / cnt, NA_real_),
+      similarity = base::ifelse(cnt > 0L, (cs[starts + w] - cs[starts]) / cnt, NA_real_)
     )
   }
 
@@ -558,9 +880,11 @@ calculate_edge_concordance <- function(
       n.cores <- base::min(base::as.integer(n.cores), avail.cores, n.rep)
     }
     by.rep <- parallel::mclapply(base::seq_len(n.rep), process_rep, mc.cores = n.cores)
-    failed <- base::vapply(by.rep, base::inherits, base::logical(1), what = "try-error")
+    failed <- base::vapply(by.rep, function(el) base::is.null(el) || base::inherits(el, "try-error"), base::logical(1))
     if (base::any(failed)) {
-      base::stop("Concordance calculation failed: ", by.rep[[base::which(failed)[1L]]])
+      bad <- by.rep[[base::which(failed)[1L]]]
+      msg <- if (base::is.null(bad)) "parallel worker terminated unexpectedly (returned NULL)" else base::as.character(bad)
+      base::stop("Concordance calculation failed: ", msg)
     }
   } else {
     by.rep <- base::lapply(base::seq_len(n.rep), process_rep)
@@ -575,48 +899,348 @@ calculate_edge_concordance <- function(
   )
 }
 
+# Read per-replicate K* from a noisyr_topset_curves object with calibrated abstention
+.read_topset_k <- function(curves, similarity.threshold = 0.3, z.min = 3.0) {
+  n.rep <- curves$n.rep
+  G <- base::length(curves$grid.k)
+  if (base::isTRUE(curves$all.empty) || G == 0L) {
+    return(base::list(
+      n.ge = base::rep(0, n.rep),
+      tau.used = base::rep(NA_real_, n.rep),
+      peak.excess = base::rep(0, n.rep),
+      status = "insufficient_evidence"
+    ))
+  }
+  grid.k <- curves$grid.k
+  use.z <- base::isTRUE(curves$null.adjust) && base::is.finite(z.min) && z.min > 0
+  auto.mode <- base::is.character(similarity.threshold) && base::identical(similarity.threshold[1L], "auto")
+
+  n.ge <- base::numeric(n.rep)
+  tau.used <- base::numeric(n.rep)
+  peak.excess <- base::numeric(n.rep)
+
+  for (j in base::seq_len(n.rep)) {
+    sh <- curves$shell_excess[, j]
+    sh.z <- curves$shell_z[, j]
+    cu <- curves$cum_excess[, j]
+    cu.z <- curves$cum_z[, j]
+
+    sh.fin <- base::is.finite(sh)
+    cu.fin <- base::is.finite(cu)
+    sh.sig <- sh.fin & (!use.z | (base::is.finite(sh.z) & sh.z >= z.min))
+    cu.sig <- cu.fin & (!use.z | (base::is.finite(cu.z) & cu.z >= z.min))
+
+    all.fin <- base::c(sh[sh.fin], cu[cu.fin])
+    peak.excess[j] <- if (base::length(all.fin) > 0L) base::max(all.fin) else 0
+
+    if (auto.mode) {
+      # Anchor auto threshold to smooth cumulative plateau peak (clamped to [0.15, 0.30])
+      sig.cu <- cu[cu.sig]
+      sig.all <- base::c(sig.cu, sh[sh.sig])
+      if (base::length(sig.all) == 0L || base::max(sig.all) < 0.08) {
+        tau.j <- 0.15
+        tau.used[j] <- tau.j
+        n.ge[j] <- 0
+        next
+      }
+      ref.peak <- if (base::length(sig.cu) > 0L) base::max(sig.cu) else base::max(sig.all)
+      tau.j <- base::max(0.15, base::min(0.30, 0.40 * ref.peak))
+    } else {
+      tau.j <- base::as.numeric(similarity.threshold[1L])
+    }
+    tau.used[j] <- tau.j
+
+    cu.pass <- cu.sig & (cu >= tau.j)
+    sh.pass <- sh.sig & (sh >= tau.j)
+    if (!base::any(cu.pass) && !base::any(sh.pass)) {
+      n.ge[j] <- 0
+      next
+    }
+
+    # Anchor at the strongest statistically significant plateau (handles shuffled equal-strength blocks)
+    if (base::any(cu.pass)) {
+      cand.cu <- base::which(cu.pass)
+      g.peak <- cand.cu[base::which.max(cu[cand.cu])]
+    } else {
+      cand.sh <- base::which(sh.pass)
+      g.peak <- cand.sh[base::which.max(sh[cand.sh])]
+    }
+
+    # Scan outward from g.peak along shell reproducibility; stop only upon a sustained
+    # drop (two consecutive populated shells failing tau.j) so single-shell finite-sample
+    # dips at small K cannot prematurely truncate a long reproducible plateau.
+    g.last <- g.peak
+    if (g.peak < G) {
+      g <- g.peak + 1L
+      consec.fail <- 0L
+      while (g <= G) {
+        if (!sh.fin[g]) {
+          g <- g + 1L
+          next
+        }
+        if (sh.pass[g]) {
+          g.last <- g
+          consec.fail <- 0L
+        } else {
+          consec.fail <- consec.fail + 1L
+          if (consec.fail >= 2L) break
+        }
+        g <- g + 1L
+      }
+    }
+
+    # Smooth linear interpolation between last passing shell and first failing populated shell
+    k.star <- grid.k[g.last]
+    if (g.last < G) {
+      rem <- (g.last + 1L):G
+      next.fin <- rem[sh.fin[rem]]
+      if (base::length(next.fin) > 0L) {
+        g.next <- next.fin[1L]
+        y1 <- if (sh.fin[g.last]) sh[g.last] else cu[g.last]
+        y2 <- sh[g.next]
+        if (base::is.finite(y1) && base::is.finite(y2) && y1 > tau.j && y2 < tau.j && y1 > y2) {
+          frac <- (y1 - tau.j) / (y1 - y2)
+          k.star <- grid.k[g.last] + frac * (grid.k[g.next] - grid.k[g.last])
+        }
+      }
+    }
+    n.ge[j] <- base::max(1, base::round(k.star))
+  }
+
+  status <- if (base::all(n.ge == 0)) "no_crossing" else "ok"
+  base::list(n.ge = n.ge, tau.used = tau.used, peak.excess = peak.excess, status = status)
+}
+
+# Compute per-edge reproducibility metadata (support, sign agreement, local reproducibility)
+.annotate_selected_edges <- function(sel.tbl, edges, curves, k, sel.rows = NULL) {
+  n.sel <- base::nrow(sel.tbl)
+  if (n.sel == 0L) {
+    sel.tbl$replicate_support <- base::numeric(0)
+    if (base::identical(edges$weight.mode, "signed")) {
+      sel.tbl$sign <- base::integer(0)
+      sel.tbl$sign_agreement <- base::numeric(0)
+    }
+    sel.tbl$local_reproducibility <- base::numeric(0)
+    return(sel.tbl)
+  }
+
+  # Match selected edges into edges$edge.table if sel.rows not already provided
+  if (base::is.null(sel.rows)) {
+    if (base::nrow(edges$edge.table) > 0L) {
+      k.sel <- base::paste(sel.tbl$from, sel.tbl$to, sep = "\r")
+      k.ref <- base::paste(edges$edge.table$from, edges$edge.table$to, sep = "\r")
+      sel.rows <- base::match(k.sel, k.ref)
+    } else {
+      sel.rows <- base::rep(NA_integer_, n.sel)
+    }
+  }
+
+  c.fac <- if (base::inherits(curves, "noisyr_topset_curves")) curves$c.factor else 2
+  rank.cut <- base::floor(c.fac * base::max(1, k))
+  ranks <- edges$ranks
+  signs <- edges$signs
+  n.rep <- edges$n.rep
+
+  support <- base::rep(0, n.sel)
+  sign.col <- base::integer(n.sel)
+  sign.agr <- base::rep(NA_real_, n.sel)
+  matched <- !base::is.na(sel.rows)
+
+  if (base::any(matched) && !base::is.null(ranks) && base::nrow(ranks) > 0L) {
+    rm <- ranks[sel.rows[matched], , drop = FALSE]
+    in.set <- base::is.finite(rm) & (rm <= rank.cut)
+    support[matched] <- base::rowMeans(in.set)
+    if (!base::is.null(signs)) {
+      sm <- signs[sel.rows[matched], , drop = FALSE]
+      if ("sign" %in% base::names(sel.tbl)) {
+        ref.s <- sel.tbl$sign[matched]
+      } else {
+        ref.s <- base::as.integer(base::sign(base::rowSums(sm * in.set)))
+        sign.col[matched] <- ref.s
+      }
+      n.supp <- base::rowSums(in.set)
+      same.s <- base::rowSums(in.set & (sm == ref.s) & (ref.s != 0L))
+      sign.agr[matched] <- base::ifelse(n.supp > 0L, same.s / n.supp, NA_real_)
+    }
+  }
+
+  # Interpolate local excess reproducibility along the curve at each edge's rank 1..n.sel
+  local.rep <- base::rep(NA_real_, n.sel)
+  if (base::inherits(curves, "noisyr_topset_curves") && base::length(curves$grid.k) > 0L) {
+    mean.sh <- base::rowMeans(curves$shell_excess, na.rm = TRUE)
+    ok.g <- base::is.finite(mean.sh)
+    if (base::sum(ok.g) >= 2L) {
+      local.rep <- stats::approx(curves$grid.k[ok.g], mean.sh[ok.g],
+                                 xout = base::seq_len(n.sel), rule = 2)$y
+    } else if (base::sum(ok.g) == 1L) {
+      local.rep <- base::rep(mean.sh[ok.g], n.sel)
+    }
+  }
+
+  if (base::identical(edges$weight.mode, "signed") && !("sign" %in% base::names(sel.tbl))) {
+    sel.tbl$sign <- sign.col
+  }
+  sel.tbl$replicate_support <- support
+  if (base::identical(edges$weight.mode, "signed")) {
+    sel.tbl$sign_agreement <- sign.agr
+  }
+  sel.tbl$local_reproducibility <- local.rep
+  sel.tbl
+}
+
 #' Read thresholded GRN edges from precomputed curves
 #' @description Fast second step of \code{\link{noisyr_adjacency}}: reads off
-#' per-replicate edge counts, raw weight thresholds, and selected edges from
-#' precomputed \code{curves} and \code{edges} at any \code{similarity.threshold}.
-#' When \code{full.adj} is supplied, the replicate-derived edge count \eqn{K} is
-#' applied to the full-data network ranking (higher AUPR than consensus ranking).
-#' @param curves output of \code{\link{calculate_noise_threshold_curves}}
-#' @param edges output of \code{\link{prepare_adjacency_edges}}
-#' @param similarity.threshold similarity (concordance or correlation) threshold;
-#' default 0.3 for concordance
+#' per-replicate edge counts, raw weight thresholds, status (\code{"ok"},
+#' \code{"no_crossing"}, or \code{"insufficient_evidence"}), and selected edges
+#' at any \code{similarity.threshold} (or \code{"auto"} for top-set curves).
+#' Cleanly abstains (\code{n.edges = 0L}) when no reproducible signal crosses
+#' the threshold. When \code{full.adj} is supplied, applies the derived edge
+#' count \eqn{K} to the deduplicated, name-aligned full-data network ranking.
+#' @param curves output of \code{\link{calculate_edge_topset}} or
+#' \code{\link{calculate_noise_threshold_curves}}
+#' @param edges output of \code{\link{prepare_adjacency_edges}} or
+#' \code{\link{prepare_adjacency_edges_streaming}}
+#' @param similarity.threshold reproducibility threshold (numeric, or
+#' \code{"auto"} for \code{noisyr_topset_curves}); default 0.3
 #' @param full.adj optional full-data adjacency network (dense matrix, sparse
-#' \code{Matrix}, or edge-list \code{data.frame}) to threshold at the derived
-#' edge count \eqn{K}
-#' @return A list with \code{n.edges}, \code{n.ge}, \code{tail.threshold},
-#' \code{weight.threshold}, \code{selected.edges} (tibble with \code{from},
-#' \code{to}, \code{score}), and \code{selected} (linear indices when dense).
-#' @seealso \code{\link{noisyr_adjacency}}
+#' \code{Matrix}, or edge-list \code{data.frame}) to threshold at \eqn{K}
+#' @param z.min minimum analytical hypergeometric Z-score required when
+#' \code{curves} is a null-adjusted \code{noisyr_topset_curves} object; default 3.0
+#' @return A list containing \code{status}, \code{n.edges}, \code{n.ge},
+#' \code{tail.threshold}, \code{weight.threshold}, \code{tau.used},
+#' \code{peak.reproducibility}, \code{selected.edges}, and \code{selected}.
+#' @seealso \code{\link{noisyr_adjacency}}, \code{\link{calculate_edge_topset}}
 #' @export
 adjacency_edges_from_curves <- function(
   curves,
   edges,
   similarity.threshold = 0.3,
-  full.adj = NULL
+  full.adj = NULL,
+  z.min = 3.0
 ) {
-  thr <- base::suppressMessages(noisyr::noise_thresholds_from_curves(curves, similarity.threshold))
-  n.ge <- base::pmax(1, base::round(edges$n / (thr + 1)))
-  if (edges$top.m < edges$n && base::any(n.ge > 0.9 * edges$top.m)) {
-    base::warning("noise threshold close to the top.m pre-filter boundary; increase top.m")
+  n.rep <- edges$n.rep
+  n <- base::as.double(edges$n)
+  active.counts <- if (!base::is.null(edges$active.counts)) edges$active.counts else base::rep(base::nrow(edges$X), n.rep)
+
+  if (base::inherits(curves, "noisyr_topset_curves")) {
+    rd <- .read_topset_k(curves, similarity.threshold = similarity.threshold, z.min = z.min)
+    n.ge <- rd$n.ge
+    tau.used <- rd$tau.used
+    peak.rep <- rd$peak.excess
+    status <- rd$status
+    thr <- base::ifelse(n.ge > 0, n / n.ge - 1, Inf)
+  } else {
+    # Legacy noisyr_threshold_curves (concordance / correlation / distance)
+    tau.val <- if (base::is.character(similarity.threshold)) 0.3 else base::as.numeric(similarity.threshold[1L])
+    tau.used <- base::rep(tau.val, n.rep)
+    if (base::isTRUE(curves$all.na) || base::nrow(edges$X) == 0L || base::all(active.counts == 0)) {
+      n.ge <- base::rep(0, n.rep)
+      thr <- base::rep(Inf, n.rep)
+      peak.rep <- base::rep(0, n.rep)
+      status <- "insufficient_evidence"
+    } else {
+      thr.raw <- base::suppressMessages(noisyr::noise_thresholds_from_curves(curves, tau.val))
+      thr <- base::rep_len(base::as.numeric(thr.raw), n.rep)
+      peak.rep <- base::rep(NA_real_, n.rep)
+      n.ge <- base::numeric(n.rep)
+      if (curves$approach %in% c("Boxplot", "Line_plot") && !base::is.null(curves$by.sample)) {
+        for (r in base::seq_len(n.rep)) {
+          yv <- curves$by.sample[[r]]$y
+          fin <- base::is.finite(yv)
+          peak.rep[r] <- if (base::any(fin)) base::max(yv[fin]) else 0
+          crossed <- if (curves$approach == "Boxplot") base::any(fin & (yv >= tau.val)) else base::any(fin & (yv > tau.val))
+          if (!crossed || active.counts[r] == 0 || !base::is.finite(thr[r])) {
+            n.ge[r] <- 0
+            thr[r] <- Inf
+          } else {
+            # Account for log2(x+1) Boxplot scale cleanly
+            denom <- if (curves$approach == "Boxplot") thr[r] else (thr[r] + 1)
+            n.ge[r] <- base::min(active.counts[r], base::max(1, base::round(n / base::max(1, denom))))
+          }
+        }
+      } else {
+        for (r in base::seq_len(n.rep)) {
+          if (active.counts[r] == 0 || !base::is.finite(thr[r])) {
+            n.ge[r] <- 0
+            thr[r] <- Inf
+          } else {
+            n.ge[r] <- base::min(active.counts[r], base::max(1, base::round(n / (thr[r] + 1))))
+          }
+        }
+      }
+      status <- if (base::all(n.ge == 0)) "no_crossing" else "ok"
+    }
   }
-  weight.thr <- base::vapply(base::seq_len(edges$n.rep), function(r) {
-    edges$top.weights[base::min(n.ge[r], edges$top.m), r]
+
+  # Boundary check when pre-filtered
+  if (edges$top.m < n && base::any(n.ge > 0)) {
+    lim <- if (base::inherits(curves, "noisyr_topset_curves")) {
+      0.9 * (edges$top.m / curves$c.factor)
+    } else {
+      0.9 * edges$top.m
+    }
+    if (base::any(n.ge > lim)) {
+      base::warning("noise threshold close to the top.m pre-filter boundary; increase top.m")
+    }
+  }
+
+  weight.thr <- base::vapply(base::seq_len(n.rep), function(r) {
+    if (n.ge[r] <= 0 || base::nrow(edges$top.weights) == 0L) return(Inf)
+    edges$top.weights[base::min(base::as.integer(n.ge[r]), base::nrow(edges$top.weights)), r]
   }, base::numeric(1))
 
   k <- base::as.integer(base::min(base::round(stats::median(n.ge)), base::nrow(edges$X)))
+  if (base::is.na(k) || k < 0L) k <- 0L
+  if (k == 0L && status == "ok") status <- "no_crossing"
+
+  if (k == 0L) {
+    if (status == "no_crossing") {
+      pk <- base::suppressWarnings(base::max(peak.rep, na.rm = TRUE))
+      if (base::is.finite(pk)) {
+        base::message(
+          "No reproducible GRN edges crossed similarity.threshold = ", similarity.threshold,
+          " (peak excess reproducibility = ", base::round(pk, 3), "); returning K = 0. ",
+          "Consider similarity.threshold = 'auto', a lower threshold, or fewer/larger cell folds."
+        )
+      }
+    }
+    empty.tbl <- tibble::tibble(from = base::character(0), to = base::character(0), score = base::numeric(0))
+    empty.tbl <- .annotate_selected_edges(empty.tbl, edges, curves, 0L)
+    out.zero <- base::list(
+      status = status, n.edges = 0L, n.ge = n.ge, tail.threshold = thr,
+      weight.threshold = weight.thr, tau.used = tau.used, peak.reproducibility = peak.rep,
+      selected.edges = empty.tbl, selected = if (!base::is.null(edges$idx)) base::integer(0) else NULL
+    )
+    if (!base::is.null(full.adj)) out.zero$full.weight.threshold <- Inf
+    return(out.zero)
+  }
+
+  weight.mode <- if (!base::is.null(edges$weight.mode)) edges$weight.mode else "magnitude"
 
   if (!base::is.null(full.adj)) {
     if (base::is.matrix(full.adj)) {
+      if (!base::is.null(edges$dims) && !base::identical(base::dim(full.adj), edges$dims)) {
+        base::stop("full.adj dimensions must match replicate adjacency matrices")
+      }
+      if (!base::is.null(edges$rownames) || !base::is.null(edges$colnames)) {
+        full.adj <- .align_matrix_to_ref(full.adj, edges$rownames, edges$colnames, label = "full.adj")
+      }
       idx <- .dense_edge_index(full.adj, edges$symmetric)
-      w <- base::as.numeric(full.adj[idx])
-      w[base::is.na(w)] <- -Inf
-      k.full <- base::min(k, base::length(w))
-      top.i <- base::order(w, decreasing = TRUE)[base::seq_len(k.full)]
+      raw.w <- base::as.numeric(full.adj[idx])
+      ss <- .score_and_sign(raw.w, weight.mode)
+      act <- base::which(ss$mag > 0)
+      k.full <- base::min(k, base::length(act))
+      if (k.full == 0L) {
+        empty.tbl <- tibble::tibble(from = base::character(0), to = base::character(0), score = base::numeric(0))
+        empty.tbl <- .annotate_selected_edges(empty.tbl, edges, curves, 0L)
+        return(base::list(
+          status = "insufficient_evidence", n.edges = 0L, n.ge = n.ge, tail.threshold = thr,
+          weight.threshold = weight.thr, full.weight.threshold = Inf,
+          tau.used = tau.used, peak.reproducibility = peak.rep,
+          selected.edges = empty.tbl, selected = base::integer(0)
+        ))
+      }
+      top.i <- act[base::order(ss$mag[act], decreasing = TRUE)[base::seq_len(k.full)]]
       lin.sel <- idx[top.i]
       nr <- base::nrow(full.adj)
       rn <- base::rownames(full.adj)
@@ -626,32 +1250,64 @@ adjacency_edges_from_curves <- function(
       sel.tbl <- tibble::tibble(
         from = if (!base::is.null(rn)) rn[ri] else base::as.character(ri),
         to = if (!base::is.null(cn)) cn[cj] else base::as.character(cj),
-        score = w[top.i]
+        score = raw.w[top.i]
       )
+      if (weight.mode == "signed") sel.tbl$sign <- ss$sign[top.i]
+      sel.tbl <- .annotate_selected_edges(sel.tbl, edges, curves, k.full)
       return(base::list(
-        n.edges = k.full, n.ge = n.ge, tail.threshold = thr,
+        status = status, n.edges = k.full, n.ge = n.ge, tail.threshold = thr,
         weight.threshold = weight.thr,
-        full.weight.threshold = if (k.full > 0L) w[top.i[k.full]] else Inf,
+        full.weight.threshold = ss$mag[top.i[k.full]],
+        tau.used = tau.used, peak.reproducibility = peak.rep,
         selected.edges = sel.tbl, selected = lin.sel
       ))
     }
-    tr <- .extract_edge_triplets(full.adj, edges$symmetric)
-    k.full <- base::min(k, base::length(tr$weight))
-    top.i <- base::order(tr$weight, decreasing = TRUE)[base::seq_len(k.full)]
-    if (!base::is.null(tr$i)) {
-      from.v <- if (!base::is.null(tr$rownames)) tr$rownames[tr$i[top.i]] else base::as.character(tr$i[top.i])
-      to.v <- if (!base::is.null(tr$colnames)) tr$colnames[tr$j[top.i]] else base::as.character(tr$j[top.i])
-    } else {
-      from.v <- tr$from[top.i]
-      to.v <- tr$to[top.i]
+
+    # Sparse Matrix or edge-list full.adj: align dimnames & deduplicate cleanly
+    if (base::inherits(full.adj, "sparseMatrix")) {
+      if (!base::is.null(edges$dims) && !base::identical(base::dim(full.adj), edges$dims)) {
+        base::stop("full.adj dimensions must match replicate adjacency matrices")
+      }
+      if (!base::is.null(edges$rownames) || !base::is.null(edges$colnames)) {
+        full.adj <- .align_matrix_to_ref(full.adj, edges$rownames, edges$colnames, label = "full.adj")
+      }
     }
+    tr <- .extract_edge_triplets(full.adj, edges$symmetric)
+    if (!base::is.null(tr$i)) {
+      from.all <- if (!base::is.null(tr$rownames)) tr$rownames[tr$i] else base::as.character(tr$i)
+      to.all <- if (!base::is.null(tr$colnames)) tr$colnames[tr$j] else base::as.character(tr$j)
+    } else {
+      from.all <- tr$from
+      to.all <- tr$to
+    }
+    kk <- base::paste(from.all, to.all, sep = "\r")
+    dd <- .dedup_edges_by_magnitude(kk, tr$weight, weight.mode)
+    act <- base::which(dd$mag > 0)
+    k.full <- base::min(k, base::length(act))
+    if (k.full == 0L) {
+      empty.tbl <- tibble::tibble(from = base::character(0), to = base::character(0), score = base::numeric(0))
+      empty.tbl <- .annotate_selected_edges(empty.tbl, edges, curves, 0L)
+      return(base::list(
+        status = "insufficient_evidence", n.edges = 0L, n.ge = n.ge, tail.threshold = thr,
+        weight.threshold = weight.thr, full.weight.threshold = Inf,
+        tau.used = tau.used, peak.reproducibility = peak.rep,
+        selected.edges = empty.tbl, selected = NULL
+      ))
+    }
+    top.i <- act[base::order(dd$mag[act], decreasing = TRUE)[base::seq_len(k.full)]]
+    parts <- base::strsplit(dd$keys[top.i], "\r", fixed = TRUE)
     sel.tbl <- tibble::tibble(
-      from = from.v, to = to.v, score = tr$weight[top.i]
+      from = base::vapply(parts, `[[`, base::character(1), 1L),
+      to = base::vapply(parts, `[[`, base::character(1), 2L),
+      score = dd$weights[top.i]
     )
+    if (weight.mode == "signed") sel.tbl$sign <- dd$sign[top.i]
+    sel.tbl <- .annotate_selected_edges(sel.tbl, edges, curves, k.full)
     return(base::list(
-      n.edges = k.full, n.ge = n.ge, tail.threshold = thr,
+      status = status, n.edges = k.full, n.ge = n.ge, tail.threshold = thr,
       weight.threshold = weight.thr,
-      full.weight.threshold = if (k.full > 0L) tr$weight[top.i[k.full]] else Inf,
+      full.weight.threshold = dd$mag[top.i[k.full]],
+      tau.used = tau.used, peak.reproducibility = peak.rep,
       selected.edges = sel.tbl, selected = NULL
     ))
   }
@@ -662,10 +1318,16 @@ adjacency_edges_from_curves <- function(
     to = edges$edge.table$to[sel.rows],
     score = edges$consensus.score[sel.rows]
   )
+  if (weight.mode == "signed" && !base::is.null(edges$consensus.sign)) {
+    sel.tbl$sign <- edges$consensus.sign[sel.rows]
+  }
+  sel.tbl <- .annotate_selected_edges(sel.tbl, edges, curves, k, sel.rows = sel.rows)
   sel.lin <- if (!base::is.null(edges$idx)) edges$idx[edges$kept[sel.rows]] else NULL
 
   base::list(
-    n.edges = k, n.ge = n.ge, tail.threshold = thr, weight.threshold = weight.thr,
+    status = status, n.edges = k, n.ge = n.ge, tail.threshold = thr,
+    weight.threshold = weight.thr, tau.used = tau.used,
+    peak.reproducibility = peak.rep,
     selected.edges = sel.tbl, selected = sel.lin
   )
 }
@@ -673,44 +1335,50 @@ adjacency_edges_from_curves <- function(
 #' Noise threshold estimation for weighted GRN adjacency networks
 #' @description Extends noisyR to weighted gene regulatory network (GRN)
 #' adjacency matrices or edge lists inferred across independent replicates
-#' (typically disjoint cell folds from \code{\link{split_cells_for_grn}}).
-#' Replicate weights are mapped onto a tool-agnostic tail-score scale and
-#' thresholded where cross-replicate concordance (default) collapses.
+#' (disjoint cell folds or donor/block groups from \code{\link{split_cells_for_grn}}).
+#' By default (\code{similarity.measure = "topset"}), evaluates exact tie-aware
+#' geometric-grid local-shell and cumulative top-set overlap against the
+#' analytical hypergeometric null (unsigned or sign-aware), returning calibrated
+#' edge counts (including \code{K = 0} abstention when no signal crosses the
+#' null) and per-edge reproducibility scores.
 #' @param adj.list list of \code{>= 2} replicate adjacency networks (dense
-#' numeric matrices, sparse \code{Matrix} objects, or edge-list
-#' \code{data.frame}s with \code{from}, \code{to}, \code{weight})
+#' matrices, sparse \code{Matrix} objects, or edge-list \code{data.frame}s),
+#' or a \code{noisyr_grn_replicates} object from \code{\link{infer_grn_replicates}}
 #' @param symmetric logical or \code{NULL} (auto-detected for matrices;
 #' \code{FALSE} for edge lists)
 #' @param top.m optional integer pre-filter keeping the union of each
-#' replicate's top \code{top.m} edges; widened automatically (4x) if the
+#' replicate's top \code{top.m} active edges; widened automatically (4x) if the
 #' threshold approaches the boundary
 #' @param n.total optional total candidate edge count for sparse/edge-list inputs
-#' @param full.adj optional full-data adjacency network to threshold using the
-#' replicate-derived edge count \eqn{K} (recommended for directed GRNs)
-#' @param window.frac sliding-window length as a fraction of kept edges; default 0.02
-#' @param n.step.fraction step size as a fraction of the window length; default 0.05
-#' @param similarity.measure \code{"concordance"} (default, recommended for GRNs)
-#' or any metric in \code{\link{get_methods_correlation_distance}}
-#' @param method.chosen thresholding method in
-#' \code{\link{get_methods_calculate_noise_threshold}}; default \code{"Boxplot-IQR"}
-#' @param similarity.threshold minimum reproducibility threshold; default 0.3
-#' @param binsize log2 bin width for boxplot methods; default 0.1
-#' @param delta concordance log2 tail-score tolerance; default 1
-#' @param null.adjust logical; chance-adjust concordance against the analytical
-#' independent-ranking null rate (see \code{\link{calculate_edge_concordance}});
-#' default \code{TRUE}
+#' @param full.adj optional full-data adjacency network to threshold at \eqn{K}
+#' @param window.frac sliding-window fraction (used only for legacy
+#' \code{"concordance"} or correlation/distance measures); default 0.02
+#' @param n.step.fraction step size fraction (legacy sliding-window methods); default 0.05
+#' @param similarity.measure \code{"topset"} (default, recommended — exact
+#' geometric-grid top-set overlap with hypergeometric null), \code{"concordance"}
+#' (sliding-window tail-score concordance), or any metric in
+#' \code{\link{get_methods_correlation_distance}}
+#' @param method.chosen thresholding method for sliding-window measures;
+#' default \code{"Boxplot-IQR"}
+#' @param similarity.threshold minimum excess reproducibility threshold (numeric,
+#' default 0.3; or \code{"auto"} for data-driven null-gated calibration under
+#' \code{"topset"})
+#' @param binsize log2 bin width for sliding-window Boxplot methods; default 0.1
+#' @param delta log2 rank-tolerance (\eqn{c = 2^{\delta}}); default 1
 #' @param n.cores number of cores on unix-alikes; default 1
 #' @param warn.overlap logical; warn when replicate top-edge Jaccard overlap
-#' exceeds 0.98 (often caused by bootstrap or random-seed replicates sharing
-#' cells rather than disjoint splits); default \code{TRUE}
-#' @return A list of class \code{noisyr_adjacency_result} containing
-#' \code{n.edges}, \code{n.ge}, \code{tail.threshold}, \code{weight.threshold},
-#' \code{selected.edges}, \code{selected}, \code{summary}, \code{curves}, and
-#' \code{edges}.
+#' exceeds 0.98; default \code{TRUE}
+#' @param null.adjust logical; subtract exact analytical independence null
+#' expectation; default \code{TRUE}
+#' @param weight.mode how edge weights are ranked: \code{"magnitude"} (default),
+#' \code{"signed"} (rank by \code{|weight|} and require matching sign across
+#' replicates), or \code{"positive"}
+#' @param z.min minimum analytical hypergeometric Z-score under
+#' \code{similarity.measure = "topset"} with \code{null.adjust = TRUE}; default 3.0
+#' @return A list of class \code{noisyr_adjacency_result}.
 #' @seealso \code{\link{prepare_adjacency_edges}},
-#' \code{\link{calculate_edge_concordance}},
-#' \code{\link{adjacency_edges_from_curves}},
-#' \code{\link{split_cells_for_grn}}
+#' \code{\link{calculate_edge_topset}}, \code{\link{adjacency_edges_from_curves}},
+#' \code{\link{split_cells_for_grn}}, \code{\link{infer_grn_replicates}}
 #' @export
 #' @examples
 #' set.seed(42)
@@ -731,15 +1399,18 @@ noisyr_adjacency <- function(
   full.adj = NULL,
   window.frac = 0.02,
   n.step.fraction = 0.05,
-  similarity.measure = "concordance",
+  similarity.measure = "topset",
   method.chosen = "Boxplot-IQR",
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
-  null.adjust = TRUE,
   n.cores = 1L,
-  warn.overlap = TRUE
+  warn.overlap = TRUE,
+  null.adjust = TRUE,
+  weight.mode = c("magnitude", "signed", "positive"),
+  z.min = 3.0
 ) {
+  weight.mode <- base::match.arg(weight.mode)
   if (base::inherits(adj.list, "noisyr_grn_replicates")) {
     if (base::is.null(full.adj) && !base::is.null(adj.list$full.adj)) {
       full.adj <- adj.list$full.adj
@@ -747,46 +1418,96 @@ noisyr_adjacency <- function(
     adj.list <- adj.list$adj.list
   }
   cur.top.m <- top.m
+  c.factor <- 2^base::as.double(delta)
   repeat {
-    edges <- prepare_adjacency_edges(adj.list, symmetric = symmetric,
-                                     top.m = cur.top.m, n.total = n.total)
+    edges <- prepare_adjacency_edges(
+      adj.list, symmetric = symmetric, top.m = cur.top.m,
+      n.total = n.total, weight.mode = weight.mode
+    )
     X <- edges$X
-    n.window <- base::min(base::nrow(X), base::max(20L, base::as.integer(base::round(window.frac * base::nrow(X)))))
-    if (similarity.measure == "concordance") {
-      summ <- calculate_edge_concordance(X, n.elements.per.window = n.window,
-                                         n.step.fraction = n.step.fraction,
-                                         delta = delta, null.adjust = null.adjust,
-                                         n.cores = n.cores)
+    if (similarity.measure == "topset") {
+      curves <- calculate_edge_topset(
+        edges, delta = delta, null.adjust = null.adjust,
+        sign.aware = (weight.mode == "signed")
+      )
+      summ <- base::list(
+        expression.matrix = curves$expression.matrix,
+        expression.levels = curves$expression.levels,
+        expression.levels.similarity = curves$expression.levels.similarity
+      )
+    } else if (base::nrow(X) == 0L) {
+      summ <- base::list(
+        expression.matrix = X,
+        expression.levels = base::matrix(NA_real_, 0L, edges$n.rep),
+        expression.levels.similarity = base::matrix(NA_real_, 0L, edges$n.rep)
+      )
+      curves <- base::list(method.chosen = method.chosen, approach = "Boxplot",
+                           n.samples = edges$n.rep, all.na = TRUE)
+      base::class(curves) <- "noisyr_threshold_curves"
     } else {
-      summ <- base::suppressMessages(noisyr::calculate_expression_similarity_counts(
-        X, similarity.measure = similarity.measure,
-        n.elements.per.window = n.window, n.step.fraction = n.step.fraction,
-        n.cores = n.cores
+      n.window <- base::min(base::nrow(X), base::max(20L, base::as.integer(base::round(window.frac * base::nrow(X)))))
+      if (similarity.measure == "concordance") {
+        summ <- calculate_edge_concordance(
+          X, n.elements.per.window = n.window, n.step.fraction = n.step.fraction,
+          delta = delta, n.cores = n.cores, null.adjust = null.adjust
+        )
+      } else {
+        summ <- base::suppressMessages(noisyr::calculate_expression_similarity_counts(
+          X, similarity.measure = similarity.measure,
+          n.elements.per.window = n.window, n.step.fraction = n.step.fraction,
+          n.cores = n.cores
+        ))
+      }
+      curves <- base::suppressMessages(noisyr::calculate_noise_threshold_curves(
+        summ, method.chosen = method.chosen, binsize = binsize
       ))
     }
-    curves <- base::suppressMessages(noisyr::calculate_noise_threshold_curves(
-      summ, method.chosen = method.chosen, binsize = binsize
-    ))
+
     out <- base::suppressWarnings(adjacency_edges_from_curves(
-      curves, edges, similarity.threshold = similarity.threshold, full.adj = full.adj
+      curves, edges, similarity.threshold = similarity.threshold,
+      full.adj = full.adj, z.min = z.min
     ))
+
+    max.active <- if (!base::is.null(edges$active.counts)) base::max(edges$active.counts) else base::nrow(X)
+    safe.bound <- if (similarity.measure == "topset") {
+      edges$top.m / (1.5 * c.factor)
+    } else {
+      edges$top.m / 2
+    }
     if (base::is.null(cur.top.m) || edges$top.m >= edges$n ||
-        base::max(out$n.ge) <= edges$top.m / 2 ||
-        (edges$input.type != "dense" && edges$top.m >= base::nrow(X))) {
+        edges$top.m >= max.active ||
+        base::max(out$n.ge) == 0 ||
+        base::max(out$n.ge) <= safe.bound) {
       break
     }
-    cur.top.m <- base::as.integer(base::min(4 * edges$top.m, edges$n))
+    cur.top.m <- base::as.integer(base::min(4 * base::as.double(edges$top.m), edges$n, .Machine$integer.max))
     base::message("  threshold near top.m boundary, retrying with top.m = ", cur.top.m)
   }
+
   if (warn.overlap && edges$max.top.jaccard > 0.98) {
     base::warning(
       "Replicate top-edge overlap is very high (Jaccard = ",
       base::round(edges$max.top.jaccard, 3),
-      "). Ensure replicates are inferred from disjoint cell subsets (see split_cells_for_grn()), ",
-      "not bootstraps or repeated random seeds on the same cells."
+      "). Ensure replicates are inferred from disjoint cell subsets or whole donors ",
+      "(see split_cells_for_grn()), not bootstraps or repeated random seeds on the same cells."
     )
   }
-  res <- base::c(out, base::list(summary = summ, curves = curves, edges = edges))
+
+  res <- base::c(
+    out,
+    base::list(
+      summary = summ, curves = curves, edges = edges,
+      call.params = base::list(
+        similarity.measure = similarity.measure,
+        similarity.threshold = similarity.threshold,
+        weight.mode = weight.mode,
+        delta = delta,
+        null.adjust = null.adjust,
+        z.min = z.min,
+        symmetric = edges$symmetric
+      )
+    )
+  )
   base::class(res) <- "noisyr_adjacency_result"
   res
 }

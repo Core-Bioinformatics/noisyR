@@ -18,14 +18,14 @@ can also be a vector}
 \item{log.transform}{whether to log-transform the data before the density estimation;
 default is TRUE}
 
-\item{adjust}{adjust factor for the smoothing, passed to density(); default is 2}
+\item{adjust}{adjust factor for the smoothing, passed to \code{stats::density()}; default is 2}
 
 \item{makeplots}{a logical value of whether a plot with a vertical line on the minimum found
-should be printed for each column of the matrix.}
+should be printed for each column of the matrix}
 }
 \value{
 The function outputs a single value corresponding to the median of the minima calculated
-for each column of the matrix. floor() is taken as a conservative estimate
+for each column of the matrix. \code{floor()} is taken as a conservative estimate.
 }
 \description{
 This function is used to estimate the first local minimum of the

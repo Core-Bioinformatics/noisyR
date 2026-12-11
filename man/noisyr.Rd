@@ -17,9 +17,10 @@ noisyr(
 \code{noisyr_transcript}, or \code{noisyr_adjacency}}
 }
 \value{
-For \code{"counts"}, the denoised expression matrix; for
-\code{"transcript"}, invisible \code{NULL} (denoised BAM files are written);
-for \code{"adjacency"}, a \code{noisyr_adjacency_result} list.
+For \code{"counts"}, the denoised expression matrix (or structured
+\code{noisyr_counts_result} / annotated container); for \code{"transcript"},
+invisible \code{NULL} (or filtered feature list when \code{write.bams = FALSE});
+for \code{"adjacency"}, a \code{noisyr_adjacency_result} object.
 }
 \description{
 Calls one of \code{\link{noisyr_counts}},

@@ -11,12 +11,14 @@ Authors@R: c(
 Maintainer: Ilias Moutsopoulos <im383@cam.ac.uk>
 Description: Quantifies and removes technical noise from high-throughput
         sequencing data and inferred gene regulatory networks. Three approaches
-        are provided: count-matrix expression, alignment BAM transcript
-        profiles, and weighted GRN adjacency networks across independent
-        replicates. Contains options for every step of the process, an
-        interactive Shiny app, and tools to assess output stability.
-Depends: R (>= 3.5.0)
+        are provided: count-matrix expression (supporting dense, sparse,
+        pseudobulk, and Bioconductor/Seurat containers), SAMv1 CIGAR-aware BAM
+        transcript profiles, and calibrated top-set overlap denoising for
+        weighted/signed GRN adjacency networks across independent replicates.
+        Includes an interactive Shiny app and tools to assess output stability.
+Depends: R (>= 4.1.0)
 Imports: 
+    methods,
     utils, 
     stats,
     grDevices, 
@@ -32,6 +34,10 @@ Imports:
     parallel
 Suggests: 
     Matrix,
+    SummarizedExperiment,
+    SingleCellExperiment,
+    SeuratObject,
+    arrow,
     testthat,
     roxygen2,
     knitr,

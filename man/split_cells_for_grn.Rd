@@ -2,32 +2,40 @@
 % Please edit documentation in R/noisyr_adjacency.R
 \name{split_cells_for_grn}
 \alias{split_cells_for_grn}
-\title{Partition cells into disjoint folds for GRN replicate inference}
+\title{Partition observations into disjoint folds for GRN replicate inference}
 \usage{
 split_cells_for_grn(
   n,
   n.rep = 5L,
   by = c("rows", "cols"),
   strata = NULL,
+  groups = NULL,
   seed = NULL
 )
 }
 \arguments{
-\item{n}{total number of observations (or a matrix/data.frame whose rows or
-columns are partitioned according to \code{by})}
+\item{n}{total number of observations (or a matrix/data.frame/\code{Matrix}
+whose rows or columns are partitioned according to \code{by})}
 
 \item{n.rep}{number of disjoint folds (must be >= 2); default 5}
 
-\item{by}{when \code{n} is a matrix or data.frame, whether observations are
-\code{"rows"} (cells x genes) or \code{"cols"} (genes x cells)}
+\item{by}{when \code{n} is 2D, whether observations are \code{"rows"}
+(cells x genes) or \code{"cols"} (genes x cells)}
 
 \item{strata}{optional factor/vector of length equal to the number of
-observations (e.g. cell types or batches) for stratified splitting}
+observations (e.g. cell types) for stratified splitting; \code{NA} values are
+preserved in their own stratum rather than dropped}
 
-\item{seed}{optional integer seed for reproducibility}
+\item{groups}{optional grouping vector (e.g. donor, biological replicate,
+batch, or spatial tissue block) kept strictly intact within each fold
+(GroupKFold); cannot contain \code{NA}}
+
+\item{seed}{optional integer seed for reproducible splitting (caller RNG state
+is restored on exit)}
 }
 \value{
-A list of length \code{n.rep} containing disjoint integer index vectors.
+A list of length \code{n.rep} containing disjoint integer index vectors
+covering \code{1:n} exactly once.
 }
 \description{
 Splits observation indices (cells or samples) into \code{n.rep}
@@ -35,11 +43,20 @@ disjoint subsets for independent gene regulatory network (GRN) inference.
 Disjoint splits ensure finite-sample technical noise is independent across
 replicates; bootstrap resamples or repeated random seeds on the same cells
 violate noisyR's independence assumption.
+
+For multi-donor, multi-batch, or spatial datasets, supply \code{groups}
+(e.g. donor ID, sample ID, or tissue section) so whole biological units stay
+intact within a single fold (GroupKFold) instead of leaking across folds.
+Use \code{strata} only for biological subpopulations (e.g. cell types) that
+should be balanced across folds within independent units.
 }
 \examples{
 folds <- split_cells_for_grn(100, n.rep = 5, seed = 42)
 lengths(folds)
+donors <- rep(paste0("D", 1:6), each = 20)
+donor_folds <- split_cells_for_grn(length(donors), n.rep = 3, groups = donors, seed = 42)
+lengths(donor_folds)
 }
 \seealso{
-\code{\link{noisyr_adjacency}}
+\code{\link{infer_grn_replicates}}, \code{\link{noisyr_adjacency}}
 }

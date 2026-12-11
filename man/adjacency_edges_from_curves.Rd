@@ -8,33 +8,40 @@ adjacency_edges_from_curves(
   curves,
   edges,
   similarity.threshold = 0.3,
-  full.adj = NULL
+  full.adj = NULL,
+  z.min = 3
 )
 }
 \arguments{
-\item{curves}{output of \code{\link{calculate_noise_threshold_curves}}}
+\item{curves}{output of \code{\link{calculate_edge_topset}} or
+\code{\link{calculate_noise_threshold_curves}}}
 
-\item{edges}{output of \code{\link{prepare_adjacency_edges}}}
+\item{edges}{output of \code{\link{prepare_adjacency_edges}} or
+\code{\link{prepare_adjacency_edges_streaming}}}
 
-\item{similarity.threshold}{similarity (concordance or correlation) threshold;
-default 0.3 for concordance}
+\item{similarity.threshold}{reproducibility threshold (numeric, or
+\code{"auto"} for \code{noisyr_topset_curves}); default 0.3}
 
 \item{full.adj}{optional full-data adjacency network (dense matrix, sparse
-\code{Matrix}, or edge-list \code{data.frame}) to threshold at the derived
-edge count \eqn{K}}
+\code{Matrix}, or edge-list \code{data.frame}) to threshold at \eqn{K}}
+
+\item{z.min}{minimum analytical hypergeometric Z-score required when
+\code{curves} is a null-adjusted \code{noisyr_topset_curves} object; default 3.0}
 }
 \value{
-A list with \code{n.edges}, \code{n.ge}, \code{tail.threshold},
-\code{weight.threshold}, \code{selected.edges} (tibble with \code{from},
-\code{to}, \code{score}), and \code{selected} (linear indices when dense).
+A list containing \code{status}, \code{n.edges}, \code{n.ge},
+\code{tail.threshold}, \code{weight.threshold}, \code{tau.used},
+\code{peak.reproducibility}, \code{selected.edges}, and \code{selected}.
 }
 \description{
 Fast second step of \code{\link{noisyr_adjacency}}: reads off
-per-replicate edge counts, raw weight thresholds, and selected edges from
-precomputed \code{curves} and \code{edges} at any \code{similarity.threshold}.
-When \code{full.adj} is supplied, the replicate-derived edge count \eqn{K} is
-applied to the full-data network ranking (higher AUPR than consensus ranking).
+per-replicate edge counts, raw weight thresholds, status (\code{"ok"},
+\code{"no_crossing"}, or \code{"insufficient_evidence"}), and selected edges
+at any \code{similarity.threshold} (or \code{"auto"} for top-set curves).
+Cleanly abstains (\code{n.edges = 0L}) when no reproducible signal crosses
+the threshold. When \code{full.adj} is supplied, applies the derived edge
+count \eqn{K} to the deduplicated, name-aligned full-data network ranking.
 }
 \seealso{
-\code{\link{noisyr_adjacency}}
+\code{\link{noisyr_adjacency}}, \code{\link{calculate_edge_topset}}
 }

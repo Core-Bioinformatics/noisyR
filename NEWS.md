@@ -1,5 +1,44 @@
 # noisyr 2.0.0.9000
 
+## New features & bug fixes (Wave 3)
+
+* Redesigned GRN adjacency denoising with C99 geometric-grid top-set overlap
+  (`calculate_edge_topset()`, new default `similarity.measure = "topset"`) with
+  exact tie-aware hypergeometric null and analytical Z-score gating: tracks
+  true edge counts cleanly across orders of magnitude, handles independent
+  per-fold strengths, supports `similarity.threshold = "auto"`, and cleanly
+  abstains (`n.edges = 0L`, `status = "no_crossing"` / `"insufficient_evidence"`)
+  on null/all-zero networks.
+* Added `weight.mode = c("magnitude", "signed", "positive")` with exact
+  empirical sign-adjusted null and per-edge `replicate_support`,
+  `sign_agreement`, and `local_reproducibility`; added `read_grn_edges()`
+  supporting GRNBoost2/pySCENIC, SCENIC+, CellOracle, LINGER, `.gz`, and
+  optional Apache Arrow Parquet; single-pass streaming (`two.pass = FALSE`)
+  matches full-matrix `"topset"` results identically.
+* Added whole-donor / spatial-block `groups` (GroupKFold) to
+  `split_cells_for_grn()`, in-fold `preprocess.fn` and deterministic per-fold
+  RNG to `infer_grn_replicates()`, and target-median centering + cross-regulator
+  empirical null calibration (`p_value`, `q_value`) to
+  `calculate_regulator_reproducibility()`.
+* Added sparse-native `pseudobulk_aggregate()` and direct `dgCMatrix`,
+  `SummarizedExperiment`, `SingleCellExperiment` (`SpatialExperiment`), and
+  `SeuratObject` support plus `return.details = TRUE` (`noisyr_counts_result`)
+  and `filter.only = TRUE` in `noisyr_counts()` / `remove_noise_from_matrix()`.
+* Added SAMv1 CIGAR-aware BAM coverage and overlap counting
+  (`noisyr_coverage_from_cigar_c`, `noisyr_cigar_exon_counts_c`,
+  `noisyr_cigar_overlaps_sorted_c`), fixed `remove_noise_from_bams()` to scan
+  in a single duplicate-free pass writing a 0-record header-only BAM on empty
+  retention, and fixed gene-level matching in `filter_genes_transcript()` and
+  GFF3 `##FASTA`/apostrophe parsing in `cast_gtf_to_genes()`.
+* Fixed `Density_based-RPM_normalisation` column-major recycling, per-sample NA
+  isolation in `calculate_noise_threshold()`, genuine zero-comparison averaging,
+  C99 constant-window (`min == max`) and `!R_FINITE` guards, dead-worker `NULL`
+  checks across parallel calls, and atomic fit invalidation + resource caps +
+  spreadsheet-safe CSV export in `run_noisyr_app()`.
+* Replaced `exportPattern` in `NAMESPACE` with explicit `roxygen2` exports and
+  S3 `print`/`summary`/`plot` methods, added `vignettes/vignette_noisyr_grn.Rmd`,
+  and fixed the `DE_edgeR` example in `vignettes/vignette_noisyr_counts.Rmd`.
+
 ## New features & performance (Wave 2)
 
 * Upgraded sliding-window Spearman in `src/sliding_cor.c` to an incremental

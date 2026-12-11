@@ -28,7 +28,8 @@ test_that("batch size and cores do not change the transcript similarity", {
   expect_identical(run(genes.per.batch = 2, ncores = 2), reference)
 })
 
-test_that("gene filtering keeps genes with any exon above the threshold", {
+test_that("gene filtering matches gene-level matrices by name and never recycles positionally", {
+  # Exon-level 1-to-1 matrix
   genes <- data.frame(gene_id = c("a", "a", "b", "c", "c"), seqid = "chr1", start = 1:5, end = 11:15)
   expression <- matrix(c(1, 50, 1, 1, 1,
                          1,  1, 2, 1, 60), ncol = 2)
@@ -36,21 +37,35 @@ test_that("gene filtering keeps genes with any exon above the threshold", {
   expect_equal(kept$gene_id, c("a", "a", "c", "c"))
   kept <- suppressMessages(filter_genes_transcript(genes, expression, c(10, 10), "exon"))
   expect_equal(kept$start, c(2, 5))
+
+  # Gene-level matrix (2 rows: A below threshold, B above) applied to 3-row exon table (A, A, B):
+  # must keep ONLY B (old positional recycling kept A, A and dropped B!)
+  genes3 <- data.frame(gene_id = c("A", "A", "B"), seqid = "chr1", start = c(1, 50, 200), end = c(30, 80, 250))
+  gene_expr <- matrix(c(1, 100, 1, 100), nrow = 2, ncol = 2, dimnames = list(c("A", "B"), c("S1", "S2")))
+  kept_g <- suppressMessages(filter_genes_transcript(genes3, gene_expr, c(50, 50), "gene"))
+  expect_equal(kept_g$gene_id, "B")
+  expect_error(suppressMessages(filter_genes_transcript(genes3, gene_expr, c(50, 50), "exon")),
+               "exon-level expression matrix")
 })
 
-test_that("gtf attributes handle exact keys, trailing semicolons, GFF3, and empty features", {
-  gtf <- tempfile(fileext = ".gtf")
+test_that("gtf parser handles exact keys, apostrophes, GFF3, missing attributes, and ##FASTA", {
+  gtf <- tempfile(fileext = ".gff3")
   on.exit(unlink(gtf), add = TRUE)
-  writeLines(c("#!header",
-               'chr1\tsrc\texon\t1\t100\t.\t+\t.\thavana_gene_id "WRONG"; gene_id "A"; transcript_id "A.1";',
-               'chr1\tsrc\texon\t1\t100\t.\t+\t.\tgene_id "A"; transcript_id "A.2";',
-               'chr1\tsrc\tgene\t1\t500\t.\t+\t.\tgene_id "A";',
-               'chr2\tsrc\texon\t50\t80\t.\t-\t.\ttranscript_id "B.1"; gene_id "B";',
-               'chr2\tsrc\texon\t90\t95\t.\t-\t.\ttranscript_id "X.1";',
-               'chr3\tsrc\texon\t10\t40\t.\t+\t.\tID=e1;gene_id=C_GFF3;Name=foo'), gtf)
-  genes <- cast_gtf_to_genes(gtf)
-  expect_equal(genes$gene_id, c("A", "B", NA, "C_GFF3"))
-  expect_equal(genes$start, c(1L, 50L, 90L, 10L))
+  writeLines(c(
+    "##gff-version 3",
+    'chr1\tsrc\texon\t1\t100\t.\t+\t.\thavana_gene_id "WRONG"; gene_id "A"; desc "5\'-nucleotidase";',
+    'chr1\tsrc\texon\t1\t100\t.\t+\t.\tgene_id "A"; transcript_id "A.2";',
+    'chr1\tsrc\tgene\t1\t500\t.\t+\t.\tgene_id "A";',
+    'chr2\tsrc\texon\t50\t80\t.\t-\t.\ttranscript_id "B.1"; gene_id "B";',
+    'chr2\tsrc\texon\t90\t95\t.\t-\t.\ttranscript_id "X.1";',
+    'chr3\tsrc\texon\t10\t40\t.\t+\t.\tID=e1;gene_id=C_GFF3;Name=foo',
+    "##FASTA",
+    ">chr1",
+    "ACGTACGTACGT"
+  ), gtf)
+  expect_warning(genes <- cast_gtf_to_genes(gtf), "lacked attribute")
+  expect_equal(genes$gene_id, c("A", "B", "C_GFF3"))
+  expect_equal(genes$start, c(1L, 50L, 10L))
   expect_equal(names(genes), c("gene_id", "seqid", "start", "end"))
 
   empty <- cast_gtf_to_genes(gtf, feature = "nonexistent_feature")
@@ -58,7 +73,40 @@ test_that("gtf attributes handle exact keys, trailing semicolons, GFF3, and empt
   expect_equal(names(empty), c("gene_id", "seqid", "start", "end"))
 })
 
-test_that("remove_noise_from_bams enforces exact mapq membership and supports parallel filtering", {
+test_that("CIGAR-aware coverage skips N introns and excludes upstream-only reads", {
+  # Spliced read 50M100N50M starting at pos 1 covers [1..50] and [151..200], NOT [51..150]
+  rc <- noisyr:::.coverage_from_cigar(
+    pos = c(1L, 10L),
+    cigar = c("50M100N50M", "10S20M"),
+    qwidth = c(100L, 30L),
+    region.start = 1L,
+    len = 220L
+  )
+  expect_equal(rc$n_overlapping, 2L)
+  expect_equal(rc$coverage[1:9], rep(1, 9))
+  expect_equal(rc$coverage[10:29], rep(2, 20))   # 10S20M covers [10..29], NOT [10..39]
+  expect_equal(rc$coverage[30:50], rep(1, 21))
+  expect_equal(rc$coverage[51:150], rep(0, 100)) # 100N intron strictly 0
+  expect_equal(rc$coverage[151:200], rep(1, 50))
+  expect_equal(rc$coverage[201:220], rep(0, 20))
+
+  # Exon inside intron [70..120] has 0 overlapping reads and 0 coverage
+  rc_intron <- noisyr:::.coverage_from_cigar(
+    pos = c(1L), cigar = c("50M100N50M"), qwidth = c(100L),
+    region.start = 70L, len = 51L
+  )
+  expect_equal(rc_intron$n_overlapping, 0L)
+  expect_true(all(rc_intron$coverage == 0))
+
+  # Exact per-exon counts match across multiple exons in a reduced region
+  cnts <- noisyr:::.cigar_exon_counts(
+    pos = c(1L, 500L), cigar = c("50M100N50M", "40M"), qwidth = c(100L, 40L),
+    ex.starts = c(10L, 70L, 160L), ex.ends = c(40L, 120L, 200L)
+  )
+  expect_identical(cnts, c(1L, 0L, 1L))
+})
+
+test_that("remove_noise_from_bams writes zero records on empty retention and never duplicates multi-exon reads", {
   skip_if_not_installed("Rsamtools")
   src_bam <- system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE)
   tmp_dir <- tempfile("noisyr_bam_test_")
@@ -66,36 +114,57 @@ test_that("remove_noise_from_bams enforces exact mapq membership and supports pa
   on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
   b1 <- file.path(tmp_dir, "s1.bam")
   b2 <- file.path(tmp_dir, "s2.bam")
-  file.copy(src_bam, b1)
-  file.copy(paste0(src_bam, ".bai"), paste0(b1, ".bai"))
-  file.copy(src_bam, b2)
-  file.copy(paste0(src_bam, ".bai"), paste0(b2, ".bai"))
+  file.copy(src_bam, b1); file.copy(paste0(src_bam, ".bai"), paste0(b1, ".bai"))
+  file.copy(src_bam, b2); file.copy(paste0(src_bam, ".bai"), paste0(b2, ".bai"))
 
+  # 1. Exact MAPQ membership + parallel filtering
   genes <- data.frame(gene_id = c("g1", "g2"), seqid = c("seq1", "seq2"),
                       start = c(1L, 100L), end = c(500L, 900L))
   expr <- matrix(100, nrow = 2, ncol = 2)
-  # ex1.bam has reads with MAPQ 0, intermediate values, and 99; exact %in% c(0, 99)
-  # must exclude intermediate MAPQs that legacy mapqFilter = 0 would have kept.
   suppressMessages(remove_noise_from_bams(
     bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
     mapq.unique = c(0, 99),
     destination.files = file.path(tmp_dir, c("out1.bam", "out2.bam")),
     ncores = if (.Platform$OS.type == "unix") 2L else 1L
   ))
-  out1 <- file.path(tmp_dir, "out1.bam")
-  out2 <- file.path(tmp_dir, "out2.bam")
-  expect_true(file.exists(out1) && file.exists(out2))
-  mq1 <- Rsamtools::scanBam(out1, param = Rsamtools::ScanBamParam(what = "mapq"))[[1]]$mapq
-  mq2 <- Rsamtools::scanBam(out2, param = Rsamtools::ScanBamParam(what = "mapq"))[[1]]$mapq
+  mq1 <- Rsamtools::scanBam(file.path(tmp_dir, "out1.bam"), param = Rsamtools::ScanBamParam(what = "mapq"))[[1]]$mapq
+  mq2 <- Rsamtools::scanBam(file.path(tmp_dir, "out2.bam"), param = Rsamtools::ScanBamParam(what = "mapq"))[[1]]$mapq
   expect_true(length(mq1) > 0L)
   expect_true(all(mq1 %in% c(0L, 99L)))
   expect_identical(mq1, mq2)
+
+  # 2. CRITICAL: Empty retention (all features below threshold) must write 0 records (valid header-only BAM)
+  out_empty <- file.path(tmp_dir, c("empty1.bam", "empty2.bam"))
+  suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(1e9, 1e9),
+    mapq.unique = c(0, 99), destination.files = out_empty
+  ))
+  expect_true(file.exists(out_empty[1]))
+  expect_equal(Rsamtools::countBam(out_empty[1])$records, 0L)
+
+  # 3. CRITICAL: Adjacent exons [100, 150] and [160, 200] must NEVER emit duplicate reads
+  genes_adj <- data.frame(gene_id = c("e1", "e2"), seqid = c("seq1", "seq1"),
+                          start = c(100L, 160L), end = c(150L, 200L))
+  out_adj <- file.path(tmp_dir, c("adj1.bam", "adj2.bam"))
+  suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes_adj, expression = matrix(100, 2, 2),
+    noise.thresholds = c(10, 10), unique.only = FALSE, destination.files = out_adj
+  ))
+  rec <- Rsamtools::scanBam(out_adj[1], param = Rsamtools::ScanBamParam(what = c("qname", "flag", "pos", "cigar")))[[1]]
+  keys <- paste(rec$qname, rec$flag, rec$pos, rec$cigar, sep = "|")
+  expect_equal(length(keys), length(unique(keys)))
+  expect_gt(length(keys), 0L)
+
+  # 4. Duplicate destination paths are rejected
+  expect_error(suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
+    destination.files = c(out_adj[1], out_adj[1])
+  )), "duplicate paths")
 })
 
 test_that("T16 reduced-region scanning matches calculate_expression_profile on overlapping and nested exons", {
   skip_if_not_installed("Rsamtools")
   bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
-  # Heavily overlapping, nested, and duplicate exons on seq1 plus isolated exon on seq2
   genes <- data.frame(
     id = 1:7,
     gene_id = paste0("g", 1:7),
@@ -109,4 +178,10 @@ test_that("T16 reduced-region scanning matches calculate_expression_profile on o
     expect_equal(batch$profiles[[n]], unname(single$profile), info = paste("exon", n))
     expect_equal(batch$expression[n, ], single$expression, info = paste("exon expr", n))
   }
+
+  # noisyr_transcript(..., write.bams = FALSE) returns filtered features cleanly
+  nt_res <- suppressMessages(noisyr_transcript(
+    bams = bams, genes = genes, mapq.unique = c(0, 99), write.bams = FALSE
+  ))
+  expect_true(is.list(nt_res) && all(c("genes.filtered", "noise.thresholds", "expression.summary") %in% names(nt_res)))
 })

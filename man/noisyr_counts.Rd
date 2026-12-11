@@ -10,39 +10,70 @@ noisyr_counts(
   optimise.window.length.logical = FALSE,
   similarity.threshold = 0.25,
   method.chosen = "Boxplot-IQR",
+  assay = "counts",
+  sample.id = NULL,
+  group.by = NULL,
+  min.cells = 10L,
+  return.details = FALSE,
   ...
 )
 }
 \arguments{
-\item{expression.matrix}{the expression matrix used as input for the similarity calculation;
-this argument is required}
+\item{expression.matrix}{numeric matrix, \code{data.frame}, sparse
+\code{Matrix}, \code{SummarizedExperiment}, \code{SingleCellExperiment}, or
+\code{Seurat} object}
 
-\item{n.elements.per.window}{number of elements to have in a window passed to
-calculate_expression_similarity_counts(); default 10\% of the number of rows}
+\item{n.elements.per.window}{number of elements per sliding window passed to
+\code{\link{calculate_expression_similarity_counts}}; default 10\% of rows}
 
-\item{optimise.window.length.logical}{whether to call optimise_window_length to try and
-optimise the value of n.elements.per.window}
+\item{optimise.window.length.logical}{whether to call
+\code{\link{optimise_window_length}}}
 
-\item{similarity.threshold, method.chosen}{parameters passed on to
-\code{\link{calculate_noise_threshold}}; they can be single values or vectors;
-if they are vectors optimal values are computed by calling
-\code{\link{calculate_noise_threshold_method_statistics}} and
-minimising the coefficient of variation across samples; all possible values for
-method.chosen can be viewed by \code{\link{get_methods_calculate_noise_threshold}}}
+\item{similarity.threshold, method.chosen}{parameters passed to
+\code{\link{calculate_noise_threshold}}; if vectors, selects the combination
+minimising threshold coefficient of variation across samples}
 
-\item{...}{arguments to be passed on to individual pipeline steps}
+\item{assay}{assay/layer name to extract when \code{expression.matrix} is a
+\code{SummarizedExperiment}/\code{SingleCellExperiment}/\code{Seurat} object;
+default \code{"counts"}}
+
+\item{sample.id}{optional biological sample/donor vector (or metadata column
+name) for pseudobulk single-cell/spatial denoising via
+\code{\link{pseudobulk_aggregate}}}
+
+\item{group.by}{optional cell-type or spatial-niche vector (or metadata column
+name) for per-group pseudobulk threshold estimation (requires \code{sample.id})}
+
+\item{min.cells}{minimum cells per pseudobulk sample when \code{sample.id} is
+provided; default \code{10L}}
+
+\item{return.details}{logical; if \code{FALSE} (default), returns the denoised
+matrix (or annotated container for Bioconductor inputs); if \code{TRUE},
+returns a structured \code{noisyr_counts_result} object containing
+\code{denoised}, \code{feature_mask}, \code{thresholds}, \code{summary}, and
+\code{curves}}
+
+\item{...}{additional arguments passed to individual pipeline steps}
 }
 \value{
-The denoised expression matrix.
+For plain matrices with \code{return.details = FALSE}, the denoised
+expression matrix. For \code{return.details = TRUE}, a
+\code{noisyr_counts_result} object. For \code{SummarizedExperiment} /
+\code{SingleCellExperiment} with \code{return.details = FALSE}, the input
+container annotated with \code{rowData(x)$noisyr_pass} and
+\code{metadata(x)$noisyr}.
 }
 \description{
-Calls the functions to run each of the three steps of the pipeline
-(similarity calculation, noise quantification, noise removal), with the specified parameters.
-See the individual function documentation for more details and required arguments.
-Required steps: \code{\link{calculate_expression_similarity_counts}},
-\code{\link{calculate_noise_threshold}}. \code{\link{remove_noise_from_matrix}}.
-Optional steps: \code{\link{optimise_window_length}},
-\code{\link{calculate_noise_threshold_method_statistics}}
+Runs the count-matrix denoising pipeline (similarity calculation,
+noise threshold estimation, and feature/matrix denoising). Accepts plain
+numeric matrices, \code{data.frame}s, sparse \code{Matrix} (\code{dgCMatrix}),
+\code{SummarizedExperiment}, \code{SingleCellExperiment} (including
+\code{SpatialExperiment}), and \code{Seurat} objects.
+
+For single-cell or spatial datasets, supply \code{sample.id} (and optionally
+\code{group.by}) to evaluate noise thresholds on donor/sample pseudobulks via
+\code{\link{pseudobulk_aggregate}} while returning raw-count feature masks
+and preserving the original container untouched.
 }
 \examples{
 noisyr_counts(
@@ -51,5 +82,6 @@ noisyr_counts(
     n.elements.per.window = 3)
 }
 \seealso{
-\code{\link{noisyr}}, \code{\link{noisyr_transcript}}
+\code{\link{noisyr}}, \code{\link{noisyr_transcript}},
+\code{\link{pseudobulk_aggregate}}, \code{\link{remove_noise_from_matrix}}
 }

@@ -2,37 +2,65 @@
 % Please edit documentation in R/noisyr_adjacency_ext.R
 \name{calculate_regulator_reproducibility}
 \alias{calculate_regulator_reproducibility}
-\title{Regulator-level reproducibility diagnostic across replicate GRNs}
+\title{Calibrated regulator-level reproducibility diagnostic across replicate GRNs}
 \usage{
 calculate_regulator_reproducibility(
   adj.list,
   method = c("pearson", "spearman", "cosine"),
-  similarity.threshold = 0.3
+  similarity.threshold = 0.3,
+  center.targets = TRUE,
+  calibrate.null = TRUE,
+  fdr.threshold = 0.05,
+  exclude.self = TRUE,
+  min.active.replicates = NULL
 )
 }
 \arguments{
 \item{adj.list}{list of \code{>= 2} dense or sparse replicate adjacency
-matrices (regulators x targets, identical dimensions) or a
-\code{noisyr_grn_replicates} object from \code{\link{infer_grn_replicates}}}
+matrices (regulators x targets) or a \code{noisyr_grn_replicates} object}
 
 \item{method}{pairwise vector similarity metric: \code{"pearson"} (default),
 \code{"spearman"}, or \code{"cosine"}}
 
-\item{similarity.threshold}{threshold used to flag \code{reproducible = TRUE};
-default 0.3}
+\item{similarity.threshold}{minimum mean pairwise similarity required for
+\code{reproducible = TRUE}; default 0.3}
+
+\item{center.targets}{logical; subtract each replicate's per-target mean
+across regulators before measuring similarity so shared target-level scaling
+(e.g. target variance / per-target normalised GENIE3 importances) does not
+create spurious correlation between decoy regulators; default \code{TRUE}}
+
+\item{calibrate.null}{logical; compare each regulator's self-reproducibility
+against cross-regulator pairs \eqn{(i \ne i')} across replicates to compute
+empirical \code{p_value} and BH \code{q_value}; default \code{TRUE}}
+
+\item{fdr.threshold}{maximum BH \code{q_value} required alongside
+\code{similarity.threshold} when \code{calibrate.null = TRUE}; default 0.05}
+
+\item{exclude.self}{logical; mask regulator self-edges (matching row and
+column names, or diagonal when unnamed square) before computing similarity;
+default \code{TRUE}}
+
+\item{min.active.replicates}{minimum number of replicates in which a
+regulator must have non-constant non-zero targets to be evaluated; default
+\code{ceiling(n.rep / 2)} (at least 2)}
 }
 \value{
 A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{regulator}, \code{mean_similarity}, \code{min_similarity},
-\code{max_similarity}, \code{mean_nonzero_targets}, \code{mean_weight_sum},
-and \code{reproducible}.
+\code{max_similarity}, \code{n_active_replicates}, \code{n_valid_pairs},
+\code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
+\code{q_value}, and \code{reproducible}.
 }
 \description{
-Evaluates per-regulator reproducibility in \eqn{O(G \cdot R)} by
-comparing each regulator's target-weight vector (row) across replicate
-adjacency matrices. Complements edge-level thresholding
-(\code{\link{noisyr_adjacency}}) by identifying regulators whose inferred
-regulons are consistent versus noisy across disjoint cell folds.
+Evaluates per-regulator (TF) reproducibility across replicate
+adjacency matrices (regulators x targets). By default, removes shared
+target-level baseline scaling (\code{center.targets = TRUE}) and calibrates
+each regulator against an empirical cross-regulator null distribution
+(\code{calibrate.null = TRUE}, Benjamini-Hochberg \code{q_value}), preventing
+decoy regulators driven solely by shared target variance from being flagged.
+Sparse \code{dgCMatrix} inputs are transposed once for \eqn{O(\text{nnz})}
+access rather than \eqn{O(G \cdot \text{nnz})} row slicing.
 }
 \examples{
 set.seed(1)

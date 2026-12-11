@@ -2,25 +2,34 @@
 % Please edit documentation in R/run_noisyr_app.R
 \name{run_noisyr_app}
 \alias{run_noisyr_app}
-\title{Launch the interactive noisyR app}
+\title{Launch the interactive noisyR Shiny app}
 \usage{
-run_noisyr_app(...)
+run_noisyr_app(max.upload.mb = 100, max.cores = NULL, ...)
 }
 \arguments{
-\item{...}{arguments passed on to \code{shiny::runApp}, e.g. \code{port} or \code{launch.browser}}
+\item{max.upload.mb}{maximum upload size in megabytes for \code{fileInput};
+default 100}
+
+\item{max.cores}{server-side cap on the worker cores exposed in the UI;
+defaults to \code{min(4L, parallel::detectCores())}}
+
+\item{...}{arguments passed on to \code{\link[shiny]{runApp}} (such as
+\code{port}, \code{host}, or \code{launch.browser})}
 }
 \value{
-Called for its side effect of running the app.
+The return value of \code{\link[shiny]{runApp}}.
 }
 \description{
-Opens a Shiny app covering both the count matrix approach
-(loading counts, computing window similarities, interactively comparing
-noise threshold methods/sliders, and exporting denoised matrices) and the
-GRN adjacency network approach (uploading replicate edge lists or running
-the built-in directed GRN demo, exploring concordance curves with an instant
-threshold slider, checking replicate overlap, and downloading denoised edge
-lists and reproducible R scripts).
+Opens an interactive dashboard for both the count-matrix
+denoising workflow (similarity curves, instant threshold selection, method
+comparison heatmap, raw-count or adjusted export) and the GRN adjacency
+denoising workflow (multi-replicate upload or demo, top-set overlap /
+concordance curves, signed weight modes, calibrated \code{K = 0} abstention,
+overlap warnings, and reproducible R script export).
+Requires the optional packages \pkg{shiny}, \pkg{bslib}, and \pkg{plotly}.
 }
 \examples{
-if(interactive()) run_noisyr_app()
+if (interactive()) {
+  run_noisyr_app()
+}
 }

@@ -12,71 +12,82 @@ noisyr_adjacency(
   full.adj = NULL,
   window.frac = 0.02,
   n.step.fraction = 0.05,
-  similarity.measure = "concordance",
+  similarity.measure = "topset",
   method.chosen = "Boxplot-IQR",
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
-  null.adjust = TRUE,
   n.cores = 1L,
-  warn.overlap = TRUE
+  warn.overlap = TRUE,
+  null.adjust = TRUE,
+  weight.mode = c("magnitude", "signed", "positive"),
+  z.min = 3
 )
 }
 \arguments{
 \item{adj.list}{list of \code{>= 2} replicate adjacency networks (dense
-numeric matrices, sparse \code{Matrix} objects, or edge-list
-\code{data.frame}s with \code{from}, \code{to}, \code{weight})}
+matrices, sparse \code{Matrix} objects, or edge-list \code{data.frame}s),
+or a \code{noisyr_grn_replicates} object from \code{\link{infer_grn_replicates}}}
 
 \item{symmetric}{logical or \code{NULL} (auto-detected for matrices;
 \code{FALSE} for edge lists)}
 
 \item{top.m}{optional integer pre-filter keeping the union of each
-replicate's top \code{top.m} edges; widened automatically (4x) if the
+replicate's top \code{top.m} active edges; widened automatically (4x) if the
 threshold approaches the boundary}
 
 \item{n.total}{optional total candidate edge count for sparse/edge-list inputs}
 
-\item{full.adj}{optional full-data adjacency network to threshold using the
-replicate-derived edge count \eqn{K} (recommended for directed GRNs)}
+\item{full.adj}{optional full-data adjacency network to threshold at \eqn{K}}
 
-\item{window.frac}{sliding-window length as a fraction of kept edges; default 0.02}
+\item{window.frac}{sliding-window fraction (used only for legacy
+\code{"concordance"} or correlation/distance measures); default 0.02}
 
-\item{n.step.fraction}{step size as a fraction of the window length; default 0.05}
+\item{n.step.fraction}{step size fraction (legacy sliding-window methods); default 0.05}
 
-\item{similarity.measure}{\code{"concordance"} (default, recommended for GRNs)
-or any metric in \code{\link{get_methods_correlation_distance}}}
+\item{similarity.measure}{\code{"topset"} (default, recommended — exact
+geometric-grid top-set overlap with hypergeometric null), \code{"concordance"}
+(sliding-window tail-score concordance), or any metric in
+\code{\link{get_methods_correlation_distance}}}
 
-\item{method.chosen}{thresholding method in
-\code{\link{get_methods_calculate_noise_threshold}}; default \code{"Boxplot-IQR"}}
+\item{method.chosen}{thresholding method for sliding-window measures;
+default \code{"Boxplot-IQR"}}
 
-\item{similarity.threshold}{minimum reproducibility threshold; default 0.3}
+\item{similarity.threshold}{minimum excess reproducibility threshold (numeric,
+default 0.3; or \code{"auto"} for data-driven null-gated calibration under
+\code{"topset"})}
 
-\item{binsize}{log2 bin width for boxplot methods; default 0.1}
+\item{binsize}{log2 bin width for sliding-window Boxplot methods; default 0.1}
 
-\item{delta}{concordance log2 tail-score tolerance; default 1}
-
-\item{null.adjust}{logical; chance-adjust concordance against the analytical
-independent-ranking null rate (see \code{\link{calculate_edge_concordance}});
-default \code{TRUE}}
+\item{delta}{log2 rank-tolerance (\eqn{c = 2^{\delta}}); default 1}
 
 \item{n.cores}{number of cores on unix-alikes; default 1}
 
 \item{warn.overlap}{logical; warn when replicate top-edge Jaccard overlap
-exceeds 0.98 (often caused by bootstrap or random-seed replicates sharing
-cells rather than disjoint splits); default \code{TRUE}}
+exceeds 0.98; default \code{TRUE}}
+
+\item{null.adjust}{logical; subtract exact analytical independence null
+expectation; default \code{TRUE}}
+
+\item{weight.mode}{how edge weights are ranked: \code{"magnitude"} (default),
+\code{"signed"} (rank by \code{|weight|} and require matching sign across
+replicates), or \code{"positive"}}
+
+\item{z.min}{minimum analytical hypergeometric Z-score under
+\code{similarity.measure = "topset"} with \code{null.adjust = TRUE}; default 3.0}
 }
 \value{
-A list of class \code{noisyr_adjacency_result} containing
-\code{n.edges}, \code{n.ge}, \code{tail.threshold}, \code{weight.threshold},
-\code{selected.edges}, \code{selected}, \code{summary}, \code{curves}, and
-\code{edges}.
+A list of class \code{noisyr_adjacency_result}.
 }
 \description{
 Extends noisyR to weighted gene regulatory network (GRN)
 adjacency matrices or edge lists inferred across independent replicates
-(typically disjoint cell folds from \code{\link{split_cells_for_grn}}).
-Replicate weights are mapped onto a tool-agnostic tail-score scale and
-thresholded where cross-replicate concordance (default) collapses.
+(disjoint cell folds or donor/block groups from \code{\link{split_cells_for_grn}}).
+By default (\code{similarity.measure = "topset"}), evaluates exact tie-aware
+geometric-grid local-shell and cumulative top-set overlap against the
+analytical hypergeometric null (unsigned or sign-aware), returning calibrated
+edge counts (including \code{K = 0} abstention when no signal crosses the
+null) and per-edge reproducibility scores.
 }
 \examples{
 set.seed(42)
@@ -92,7 +103,6 @@ res$n.edges
 }
 \seealso{
 \code{\link{prepare_adjacency_edges}},
-\code{\link{calculate_edge_concordance}},
-\code{\link{adjacency_edges_from_curves}},
-\code{\link{split_cells_for_grn}}
+\code{\link{calculate_edge_topset}}, \code{\link{adjacency_edges_from_curves}},
+\code{\link{split_cells_for_grn}}, \code{\link{infer_grn_replicates}}
 }

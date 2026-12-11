@@ -6,6 +6,99 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
 
 ## Unreleased (`v2` — `2.0.0.9000`)
 
+### Fresh-Eyes Audit Remediation & 2027 Modernization (`v2` Wave 3)
+- **Redesigned GRN Adjacency Engine (`src/sliding_cor.c`, `R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`):**
+  - Added C99 `noisyr_topset_overlap_c` implementing geometric-$K$ local-shell and
+    cumulative top-set overlap (`calculate_edge_topset()`, new default
+    `similarity.measure = "topset"`) against the exact tie-aware hypergeometric
+    null $p_0$ and conditional standard error $Z$-score gate (`z.min = 3.0`),
+    with sustained-drop selection and linear interpolation:
+    - Eliminates window-size saturation under dense `top.m = NULL`: `K*` now
+      tracks planted network size across two orders of magnitude ($G = 2000$:
+      `200 -> 217`, `1,000 -> 1,124`, `4,000 -> 4,647`, `20,000 -> 23,442`,
+      `F1 = 0.921–0.959`).
+    - Eliminates rank-1 fragility when true edges have independent per-fold
+      strengths (`200 -> 229`, `4,000 -> 4,632`, `20,000 -> 23,331`,
+      `F1 = 0.923–0.932`).
+    - First-class calibrated abstention (`K = 0`, `status = "no_crossing"` /
+      `"insufficient_evidence"`) on all-zero and pure white-noise networks
+      (both `"topset"` and legacy `"concordance"`).
+    - Supports `similarity.threshold = "auto"` (null-gated cumulative plateau
+      calibration) and per-edge `replicate_support`, `sign_agreement`, and
+      `local_reproducibility`.
+  - Added **`weight.mode = c("magnitude", "signed", "positive")`** across dense,
+    sparse, edge-list, and streaming paths (ranking by `|weight|` with exact
+    empirical sign-adjusted hypergeometric null when `"signed"`).
+  - Under `"topset"`, single-pass streaming (`two.pass = FALSE`) matches dense
+    in-memory evaluation identically for every $K \le \text{top.m} / 2^{\delta}$;
+    fixed boundary-tie multiplicity tracking (eliminating streaming tie
+    promotion), `gzfile()` decompression for `.gz` files, literal gene IDs
+    (`"NA"`, `"T"`, `"F"`), and added universal tool importer **`read_grn_edges()`**
+    (GRNBoost2 / pySCENIC, SCENIC+, CellOracle, LINGER, CSV/TSV/gz, and optional
+    Apache Arrow Parquet).
+  - Automatic dimname alignment across replicates and `full.adj`, `full.adj`
+    deduplication, `symmetric = TRUE` square-matrix check, sparse $2^{53}$ key
+    bound check, and double-safe overlap checks.
+- **Leakage-Safe Experimental Design & Calibrated Regulator QC:**
+  - Upgraded `split_cells_for_grn()` with whole-donor / batch / spatial-block
+    GroupKFold (`groups = ...`), explicit preservation of `NA` strata, 100%
+    partition assertion, and local RNG state preservation.
+  - Upgraded `infer_grn_replicates()` with in-fold `preprocess.fn = ...`
+    (eliminating cross-fold normalisation/scaling leakage) and deterministic
+    per-fold RNG streams identical across serial and parallel runs.
+  - Upgraded `calculate_regulator_reproducibility()` with robust per-target
+    median centering (`center.targets = TRUE`) and cross-regulator empirical
+    null calibration (`p_value`, BH `q_value`, rejecting target-variance decoys),
+    $O(\text{nnz})$ transposed `CsparseMatrix` access, self-edge exclusion, and
+    absent-replicate accounting (matched-decoy AUROC `1.000`, `FPR = 0.000`).
+- **Single-Cell, Spatial & Bioconductor Native Counts Workflow (`R/noisyr_containers.R`, `R/noisyr_counts.R`, `R/remove_noise_from_matrix.R`):**
+  - Exported sparse-native `pseudobulk_aggregate()` (`counts %*% indicator` by
+    `sample.id` and optional `group.by`) and added direct `dgCMatrix`,
+    `SummarizedExperiment`, `SingleCellExperiment` (`SpatialExperiment`), and
+    `SeuratObject` support in `noisyr_counts()`.
+  - Added `return.details = TRUE` (`noisyr_counts_result` with raw-count
+    `feature_mask`) and `filter.only = TRUE` / `round.threshold` in
+    `remove_noise_from_matrix()` without allocating an `nrow x ncol` dense
+    threshold matrix.
+- **Critical & High Pipeline Bug Fixes (Transcript, Counts, C99, Shiny, Packaging):**
+  - **BAM filtering (`R/remove_noise_from_bams.R`, `R/noisyr_transcript.R`):**
+    replaced `filterBam(which = gr)` with a single-pass, duplicate-free C99
+    CIGAR-aware `FilterRules` scan (`noisyr_cigar_overlaps_sorted_c`), fixing
+    both Rsamtools' empty-`which` unrestricted-read retention bug (now writes a
+    valid 0-record header-only BAM) and duplicate emission of reads spanning
+    multiple retained exons; forwarded `ncores` from `noisyr_transcript()`,
+    added `write.bams = FALSE`, and rejected duplicate `destination.files`.
+  - **CIGAR-aware transcript coverage (`src/sliding_cor.c`, `R/calculate_expression_profile.R`, `R/calculate_expression_similarity_transcript.R`):**
+    added `noisyr_coverage_from_cigar_c` and `noisyr_cigar_exon_counts_c`
+    handling SAMv1 `M/=/X/D` blocks and `N` intron skips while excluding
+    upstream-slack-only reads identically across single-exon and T16 batches.
+  - **Transcript filtering & GTF parsing (`R/filter_genes_transcript.R`, `R/cast_gtf_to_genes.R`):**
+    fixed gene-level `expression.matrix` matching by `rownames` (eliminating
+    positional logical recycling over exons); fixed GTF/GFF3 parsing for
+    apostrophes (`quote = ""`), `##FASTA` trailers, and missing attributes.
+  - **Counts & C99 correctness (`src/sliding_cor.c`, `R/calculate_noise_threshold.R`, `R/calculate_expression_similarity_counts.R`, `R/optimise_window_length.R`, `R/calculate_first_minimum_density.R`, `R/get_methods_correlation_distance.R`):**
+    fixed `Density_based-RPM_normalisation` column-major recycling (`sweep`),
+    per-sample NA isolation in threshold curves, genuine zero-comparison
+    averaging across all `ncol - 1` samples, direct `min == max` constant-window
+    detection (fixing `rep(0.1, 12)` in Pearson), scale-safe `!R_FINITE` guards,
+    `int64_t` coverage bounds, `R_CheckUserInterrupt()`, dead-worker `NULL`
+    checks across all `mclapply` call sites, and explicit name-based metric
+    classification.
+  - **Shiny hardening (`inst/shiny/noisyR_app/app.R`, `R/run_noisyr_app.R`):**
+    bound counts and GRN pipelines to atomic fit objects invalidated immediately
+    on dataset replacement, added `max.upload.mb` / `max.cores` caps, density
+    subsampling, dynamic inverse-distance slider scaling, spreadsheet-safe CSV
+    export guard, Wave 3 GRN controls (`topset`, `weight.mode`, `auto`, `K = 0`
+    banner), and faithful reproducible script generation.
+  - **Package hygiene & docs:** switched `NAMESPACE` to explicit `roxygen2`
+    exports + S3 registrations (`R/s3_methods.R`: `print`/`summary`/`plot`),
+    added executable GRN vignette (`vignettes/vignette_noisyr_grn.Rmd`), fixed
+    `DE_edgeR` example in `vignettes/vignette_noisyr_counts.Rmd`, bumped
+    `Depends: R (>= 4.1.0)`, expanded `testthat` to **293 passing assertions**
+    (including live `SingleCellExperiment`, `SeuratObject`, and Arrow Parquet
+    tests), and passed `R CMD check --as-cran --no-manual` with **0 errors,
+    0 warnings**.
+
 ### Integrated Upstream Work
 - Merged `perf/optimise-counts-pipeline-and-shiny-app` (`bd248ec`) and
   `claude/grn-adjacency-noise-3f108c` (`bfa21f7`) cleanly onto `v2` (`b82befa`,
