@@ -19,16 +19,17 @@ This project was presented at the UK Conference of Bioinformatics and Computatio
 
 ## Similarity calculation across samples ##
 
-For the sample-similarity calculation, two approaches are available:
+Three approaches are available through `noisyr()`:
 
-1. The **count matrix approach** uses the original, un-normalised expression matrix, as provided after alignment and feature quantification; each sample is processed individually, only the relative expressions across samples are compared. Relying on the hypothesis that the majority of genes are not DE, most of the evaluations are expected to point towards a high similarity across samples. Choosing from a collection of >45 similarity metrics, users can select a measure to assess the localised consistency in expression across samples. A sliding window approach is used to compare the similarity of ranks or abundances for the selected features between samples. The window length is a hyperparameter, which can be user-defined or inferred from the data. 
-2. The **transcript approach** uses as input the alignment files derived from read-mappers (in BAM format). For each sample and each exon, the point-to-point similarity of expression across the transcript is calculated across samples in a pairwise all-versus-all comparison. 
+1. The **count matrix approach** (`noisyr_counts()`) uses the original, un-normalised expression matrix, as provided after alignment and feature quantification; each sample is processed individually, only the relative expressions across samples are compared. Relying on the hypothesis that the majority of genes are not DE, most of the evaluations are expected to point towards a high similarity across samples. Choosing from a collection of >45 similarity metrics (with compiled C99 acceleration for Pearson, incremental sliding-window Spearman, and 10 hot probability distances/similarities), users can select a measure to assess the localised consistency in expression across samples. A sliding window approach is used to compare the similarity of ranks or abundances for the selected features between samples. The window length is a hyperparameter, which can be user-defined or inferred from the data. 
+2. The **transcript approach** (`noisyr_transcript()`) uses as input the alignment files derived from read-mappers (in BAM format). For each sample and each exon, the point-to-point similarity of expression across the transcript is calculated across samples in a pairwise all-versus-all comparison.
+3. The **GRN adjacency approach** (`noisyr_adjacency()`, `noisyr_adjacency_streaming()`) extends reproducibility thresholding to weighted gene regulatory network (GRN) adjacency matrices, sparse `Matrix` objects, edge lists, or streamed column blocks inferred across independent disjoint cell folds (`split_cells_for_grn()`, `infer_grn_replicates()`). Replicate weights are mapped to a tool-agnostic tail-score scale and thresholded via chance-adjusted cross-replicate concordance (`calculate_edge_concordance()`) plus regulator-level QC (`calculate_regulator_reproducibility()`).
 
-The output formats for the two approaches correspond to their inputs: a denoised count matrix for the count matrix approach, and denoised BAM files for the transcript approach.
+The output formats correspond to the inputs: a denoised count matrix, denoised BAM files, or a thresholded GRN edge table / edge count `K`.
 
-Main functions: *calculate_expression_similarity_counts()*, *calculate_expression_similarity_transcript()* 
+Main functions: *calculate_expression_similarity_counts()*, *calculate_expression_similarity_transcript()*, *noisyr_adjacency()*, *noisyr_adjacency_streaming()*
 
-Supporting functions:  *get_methods_correlation_distance()*, *optimise_window_length()*, *calculate_expression_profile()*
+Supporting functions: *get_methods_correlation_distance()*, *optimise_window_length()*, *calculate_expression_profile()*, *split_cells_for_grn()*, *infer_grn_replicates()*, *calculate_edge_concordance()*, *calculate_regulator_reproducibility()*
 
 Input preparation functions: *cast_matrix_to_numeric()*, *cast_gtf_to_genes()* 
 
@@ -61,12 +62,13 @@ Main functions: *remove_noise_from_matrix()*, *remove_noise_from_bams()*
 
 ## Interactive app ##
 
-`run_noisyr_app()` opens a Shiny app for the count matrix approach (needs the *shiny*, *bslib* and *plotly* packages):
+`run_noisyr_app()` opens a Shiny app for the count matrix and GRN adjacency approaches (needs the *shiny*, *bslib* and *plotly* packages):
 
 1. **Data**: upload a count matrix (CSV/TSV) or use simulated data; library sizes and expression distributions.
 2. **Similarity**: choose the similarity measure, window length and step; plot the similarity of each sliding window against expression for every sample; optionally search for a stable window length.
 3. **Threshold**: pick a method and move the similarity threshold slider. The thresholds update instantly, because the costly part (loess fits, boxplot bins, densities) is computed once per method with *calculate_noise_threshold_curves()* and read off with *noise_thresholds_from_curves()*. A heatmap compares the coefficient of variation of the thresholds across all methods and similarity thresholds; clicking a cell selects that method and threshold.
 4. **Denoise**: choose the removal options, see how many genes are kept, and download the denoised matrix plus an R script that reproduces the analysis.
+5. **GRN Adjacency**: upload 2+ replicate edge lists (plus an optional full-data network) or run the built-in simulated directed GRN demo, explore cross-replicate concordance curves with an instant threshold slider (`adjacency_edges_from_curves()`), check for high replicate overlap, and download the denoised edge list and reproducible R script.
 
 ## Performance ##
 
@@ -104,6 +106,7 @@ Transcript approach, on simulated data (2,000 exons, 4 BAM files of 400,000 read
 * philentropy
 
 ### Bioconductor (use *BiocManager::install()*) ###
+* S4Vectors
 * IRanges
 * GenomicRanges
 * Rsamtools

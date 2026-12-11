@@ -144,10 +144,8 @@ split_cells_for_grn <- function(
       }
       ii <- ii[keep]; jj <- jj[keep]; ww <- ww[keep]
     }
-    from <- if (!base::is.null(rn)) rn[ii] else base::as.character(ii)
-    to <- if (!base::is.null(cn)) cn[jj] else base::as.character(jj)
     return(base::list(
-      from = from, to = to, weight = ww,
+      i = ii, j = jj, weight = ww,
       dims = base::dim(obj),
       rownames = rn, colnames = cn
     ))
@@ -274,9 +272,9 @@ prepare_adjacency_edges <- function(
       top.weights[, r] <- s[n:(n - top.m + 1L)]
     }
 
-    # Check replicate top-edge overlap to warn against accidental bootstrap/seed replicates
+    # Check replicate overlap in top min(top.m, 20% of n) edges to warn against bootstrap/seed leaks
     max.jaccard <- 0
-    k.chk <- base::max(2L, base::min(top.m, base::as.integer(base::floor(0.05 * n))))
+    k.chk <- base::max(2L, base::min(top.m, base::as.integer(base::floor(0.20 * n))))
     thr.chk <- n / k.chk - 1
     for (a in base::seq_len(n.rep - 1L)) {
       ma <- X[, a] >= thr.chk
@@ -352,13 +350,20 @@ prepare_adjacency_edges <- function(
     n <- base::as.numeric(n.total)
   }
 
-  # Canonicalise per-replicate keys and deduplicate (taking max weight per edge)
+  # Canonicalise per-replicate keys and deduplicate (taking max weight per edge).
+  # For sparse matrices, use exact 53-bit integer composite keys ii + (jj - 1) * nr
+  # (zero CHARSXP string allocations until decoding the final kept edge table).
   rep.keys <- base::vector("list", n.rep)
   rep.w <- base::vector("list", n.rep)
   max.nnz <- 0L
+  nr.d <- if (is_sparse) base::as.double(dims[1L]) else 0
   for (r in base::seq_len(n.rep)) {
     tr <- triplets[[r]]
-    kk <- base::paste(tr$from, tr$to, sep = "\r")
+    kk <- if (is_sparse) {
+      base::as.double(tr$i) + (base::as.double(tr$j) - 1) * nr.d
+    } else {
+      base::paste(tr$from, tr$to, sep = "\r")
+    }
     ww <- tr$weight
     if (base::anyDuplicated(kk)) {
       o <- base::order(ww, decreasing = TRUE)
@@ -380,13 +385,14 @@ prepare_adjacency_edges <- function(
   # Select union of top.m.eff edges across replicates
   top.key.sets <- base::vector("list", n.rep)
   sorted.w <- base::vector("list", n.rep)
+  empty.key <- if (is_sparse) base::numeric(0) else base::character(0)
   for (r in base::seq_len(n.rep)) {
     ww <- rep.w[[r]]
     m.r <- base::length(ww)
     s <- base::sort.int(ww, method = "radix")
     sorted.w[[r]] <- s
     if (m.r == 0L) {
-      top.key.sets[[r]] <- base::character(0)
+      top.key.sets[[r]] <- empty.key
     } else if (m.r <= top.m.eff) {
       top.key.sets[[r]] <- rep.keys[[r]]
     } else {
@@ -423,9 +429,9 @@ prepare_adjacency_edges <- function(
     }
   }
 
-  # Replicate top-edge overlap check (consistent with dense path: top min(top.m, 5% of n))
+  # Replicate overlap check (consistent with dense path: top min(top.m, 20% of n))
   max.jaccard <- 0
-  k.chk <- base::max(2L, base::min(top.m.eff, base::as.integer(base::floor(0.05 * n))))
+  k.chk <- base::max(2L, base::min(top.m.eff, base::as.integer(base::floor(0.20 * n))))
   thr.chk <- n / k.chk - 1
   for (a in base::seq_len(n.rep - 1L)) {
     ma <- X[, a] >= thr.chk
@@ -436,11 +442,23 @@ prepare_adjacency_edges <- function(
     }
   }
 
-  parts <- base::strsplit(union.keys, "\r", fixed = TRUE)
-  edge.table <- tibble::tibble(
-    from = base::vapply(parts, `[[`, base::character(1), 1L),
-    to = base::vapply(parts, `[[`, base::character(1), 2L)
-  )
+  if (is_sparse) {
+    k0 <- union.keys - 1
+    row.i <- base::as.integer((k0 %% nr.d) + 1)
+    col.j <- base::as.integer((k0 %/% nr.d) + 1)
+    rn <- triplets[[1L]]$rownames
+    cn <- triplets[[1L]]$colnames
+    edge.table <- tibble::tibble(
+      from = if (!base::is.null(rn)) rn[row.i] else base::as.character(row.i),
+      to = if (!base::is.null(cn)) cn[col.j] else base::as.character(col.j)
+    )
+  } else {
+    parts <- base::strsplit(union.keys, "\r", fixed = TRUE)
+    edge.table <- tibble::tibble(
+      from = base::vapply(parts, `[[`, base::character(1), 1L),
+      to = base::vapply(parts, `[[`, base::character(1), 2L)
+    )
+  }
   consensus.score <- base::rowMeans(base::log2(X + 1))
 
   res <- base::list(
@@ -473,6 +491,11 @@ prepare_adjacency_edges <- function(
 #' @param n.step.fraction step size as a fraction of the window size; default 0.05
 #' @param delta allowed drop in \eqn{\log_2} tail score (one unit = one doubling
 #' of tail rank); default 1
+#' @param null.adjust logical; if \code{TRUE} (default), subtracts the exact
+#' expected hit rate under independent rankings
+#' \eqn{p_0 = \min(1, 2^{-(L_j - \delta)})} (excess concordance above chance),
+#' preventing the noise tail from climbing back toward 1 on small or dense
+#' networks while preserving the \eqn{[0, 1]} scale in the signal tail
 #' @param n.cores number of cores for parallelising across replicates on unix-alikes
 #' @return A list with slots \code{expression.matrix}, \code{expression.levels},
 #' and \code{expression.levels.similarity}.
@@ -488,6 +511,7 @@ calculate_edge_concordance <- function(
   n.elements.per.window,
   n.step.fraction = 0.05,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L
 ) {
   if (!base::is.matrix(X) || base::ncol(X) < 2L) {
@@ -505,14 +529,21 @@ calculate_edge_concordance <- function(
   n.rep <- base::ncol(L)
   use.c <- !base::anyNA(L) && base::exists(".C_noisyr_concordance_col_c", inherits = TRUE)
   delta.d <- base::as.double(delta)
+  null.adj <- base::isTRUE(null.adjust)
 
   process_rep <- function(j) {
     o <- base::order(L[, j])
     if (use.c) {
       return(.Call(.C_noisyr_concordance_col_c, L, X, base::as.integer(j),
-                   base::as.integer(o), starts, w, delta.d))
+                   base::as.integer(o), starts, w, delta.d, null.adj))
     }
-    hit <- base::rowMeans(L[o, -j, drop = FALSE] >= L[o, j] - delta.d)
+    lref <- L[o, j]
+    thr <- lref - delta.d
+    hit <- base::rowMeans(L[o, -j, drop = FALSE] >= thr)
+    if (null.adj) {
+      p0 <- base::ifelse(thr <= 0, 1, base::pmin(1, 2^(-thr)))
+      hit <- hit - p0
+    }
     cs <- base::c(0, base::cumsum(hit))
     cx <- base::c(0, base::cumsum(X[o, j]))
     base::list(
@@ -607,8 +638,15 @@ adjacency_edges_from_curves <- function(
     tr <- .extract_edge_triplets(full.adj, edges$symmetric)
     k.full <- base::min(k, base::length(tr$weight))
     top.i <- base::order(tr$weight, decreasing = TRUE)[base::seq_len(k.full)]
+    if (!base::is.null(tr$i)) {
+      from.v <- if (!base::is.null(tr$rownames)) tr$rownames[tr$i[top.i]] else base::as.character(tr$i[top.i])
+      to.v <- if (!base::is.null(tr$colnames)) tr$colnames[tr$j[top.i]] else base::as.character(tr$j[top.i])
+    } else {
+      from.v <- tr$from[top.i]
+      to.v <- tr$to[top.i]
+    }
     sel.tbl <- tibble::tibble(
-      from = tr$from[top.i], to = tr$to[top.i], score = tr$weight[top.i]
+      from = from.v, to = to.v, score = tr$weight[top.i]
     )
     return(base::list(
       n.edges = k.full, n.ge = n.ge, tail.threshold = thr,
@@ -658,6 +696,9 @@ adjacency_edges_from_curves <- function(
 #' @param similarity.threshold minimum reproducibility threshold; default 0.3
 #' @param binsize log2 bin width for boxplot methods; default 0.1
 #' @param delta concordance log2 tail-score tolerance; default 1
+#' @param null.adjust logical; chance-adjust concordance against the analytical
+#' independent-ranking null rate (see \code{\link{calculate_edge_concordance}});
+#' default \code{TRUE}
 #' @param n.cores number of cores on unix-alikes; default 1
 #' @param warn.overlap logical; warn when replicate top-edge Jaccard overlap
 #' exceeds 0.98 (often caused by bootstrap or random-seed replicates sharing
@@ -695,9 +736,16 @@ noisyr_adjacency <- function(
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE
 ) {
+  if (base::inherits(adj.list, "noisyr_grn_replicates")) {
+    if (base::is.null(full.adj) && !base::is.null(adj.list$full.adj)) {
+      full.adj <- adj.list$full.adj
+    }
+    adj.list <- adj.list$adj.list
+  }
   cur.top.m <- top.m
   repeat {
     edges <- prepare_adjacency_edges(adj.list, symmetric = symmetric,
@@ -707,7 +755,8 @@ noisyr_adjacency <- function(
     if (similarity.measure == "concordance") {
       summ <- calculate_edge_concordance(X, n.elements.per.window = n.window,
                                          n.step.fraction = n.step.fraction,
-                                         delta = delta, n.cores = n.cores)
+                                         delta = delta, null.adjust = null.adjust,
+                                         n.cores = n.cores)
     } else {
       summ <- base::suppressMessages(noisyr::calculate_expression_similarity_counts(
         X, similarity.measure = similarity.measure,

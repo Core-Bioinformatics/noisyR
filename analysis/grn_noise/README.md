@@ -311,3 +311,33 @@ What this shows:
   GRNBoost2/GENIE3 runs on 5-fold cell splits. Add IDR and a locfdr mixture as
   comparators. Test a non-linear or count-based simulation (dropouts, NB noise),
   since the linear Gaussian SEM here favours the ridge proxy.
+
+---
+
+## 7. v2 Package Promotion & Extended Validation (`run_validation_v2.R`)
+
+The prototype methodology above has been promoted into the exported `noisyr` v2
+package API (`R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`,
+`src/sliding_cor.c`, and the interactive `"5 · GRN Adjacency"` tab in
+`run_noisyr_app()`):
+
+- `split_cells_for_grn()` & `infer_grn_replicates()` — disjoint/stratified cell
+  folds and parallel replicate + full-data inference.
+- `prepare_adjacency_edges()` & `noisyr_adjacency()` — supports dense matrices,
+  sparse `Matrix` (integer composite keys, zero densification), and edge-list
+  `data.frame`s, with `full.adj` ranking, replicate-overlap Jaccard warnings,
+  and chance-adjusted concordance (`null.adjust = TRUE`, subtracting the exact
+  analytical independent-ranking null hit rate $p_0 = \min(1, 2^{-(L_j - \delta)})$).
+- `stream_dense_blocks()`, `prepare_adjacency_edges_streaming()`, and
+  `noisyr_adjacency_streaming()` — bounded $O(M \cdot R)$ memory streaming with
+  reservoir quantile sketches for genome-scale (e.g. 20k-gene) GRNs.
+- `calculate_regulator_reproducibility()` — $O(G \cdot R)$ per-regulator QC
+  diagnostic across disjoint folds.
+
+Extended validation scripts (`analysis/grn_noise/R/comparators_v2.R` and
+`analysis/grn_noise/run_validation_v2.R`) evaluate `noisyr_adjacency()` and
+`noisyr_adjacency_streaming()` on nonlinear Hill-kinetics + Negative-Binomial +
+dropout scRNA-seq simulations using tree-based GENIE3-RF (`ranger` with unbiased
+`impurity_corrected` importance), Ridge, and CLR against Li et al. (2011) IDR
+Gaussian copula mixture EM, Empirical-Bayes local FDR (`locfdr`), permutation
+FDR, stability selection, and regulator-level QC AUROC.

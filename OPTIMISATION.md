@@ -10,7 +10,7 @@ Status: **done** = implemented on this branch with output verified identical to 
 | C1 | `calculate_expression_similarity_counts` | One `cor()`/`distance()` call per sample pair per window → one call per window comparing the sorted sample with all others (`cor(x, Y)`, `philentropy::dist_one_many`) | done |
 | C2 | same | Samples are independent → `n.cores` (forked `mclapply`) | done |
 | C3 | same | Exact two-pass sliding-window Pearson correlation in compiled C (`src/sliding_cor.c`, `noisyr_sliding_pearson_c`) with zero per-window allocations | done (v2) |
-| C4 | same | Exact tie-aware sliding-window Spearman correlation in compiled C (`src/sliding_cor.c`, `noisyr_sliding_spearman_c`), exploiting the already-sorted reference column and skipping constant windows | done (v2) |
+| C4 | same | Incremental tie-aware sliding-window Spearman (`O(w + step log step)` survivor filter + merge) and C99 kernels for 10 hot `philentropy` distance/similarity metrics (`euclidean`, `manhattan`, `chebyshev`, `squared_euclidean`, `cosine`, `canberra`, `sorensen`, `jaccard`, `hellinger`, `jensen-shannon`) in `src/sliding_cor.c` | done (v2) |
 | C5 | `calculate_noise_threshold` | Loess fits, boxplot bins and densities do not depend on the similarity threshold → `calculate_noise_threshold_curves()` + `noise_thresholds_from_curves()` | done |
 | C6 | `calculate_noise_threshold_method_statistics` | Recomputed every method for every threshold → curves once per method (56x) | done |
 | C7 | same | Growing a tibble with `rbind` in a loop → `bind_rows` once | done |
@@ -39,7 +39,7 @@ Status: **done** = implemented on this branch with output verified identical to 
 | T13 | `remove_noise_from_bams` | Overlapping exon ranges queried repeatedly → `GenomicRanges::reduce` first (output unchanged; `filterBam` does not duplicate reads) | done |
 | T14 | same | BAM files filtered sequentially → optional parallel filtering (`ncores`, Unix `mclapply`) | done (v2) |
 | T15 | `remove_noise_from_bams` vs profiles | `mapqFilter = mapq.unique` kept `mapq >= value` instead of exact `mapq %in% mapq.unique` → harmonised via `S4Vectors::FilterRules` | done (v2) |
-| T16 | whole approach | Exons sharing a region are scanned once per exon | open: could scan reduced regions once and slice coverage per exon |
+| T16 | whole approach | Exons sharing a genomic locus were scanned once per exon → reduced overlapping query ranges (`GenomicRanges::reduce`) scanned once per BAM per batch with shared C99 coverage vector (`noisyr_coverage_from_reads_c`) sliced per exon | done (v2) |
 
 ## Benchmarks
 

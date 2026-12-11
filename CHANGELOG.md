@@ -33,7 +33,62 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
     similarity, and simulated benchmarks against permutation FDR and stability
     selection.
 
-### Performance, Bug Fixes & GRN Adjacency API (`v2` Wave 1)
+### Performance, Streaming GRN, Shiny Tab & Validation (`v2` Wave 2)
+- **Incremental C99 Spearman & 10 C99 distance kernels (`src/sliding_cor.c`, `R/calculate_expression_similarity_counts.R`, `OPTIMISATION.md` C4):**
+  - Upgraded `noisyr_sliding_spearman_c` from per-window full sorting (`O(w log w)`)
+    to incremental sliding-window survivor filtering + merge (`O(w + step log step)`),
+    delivering a further **6.03x** speedup at 1 core (`2.231s -> 0.370s`, **20.5x**
+    vs vectorised R) and **4.80x** at 4 cores (`0.586s -> 0.122s`, **16.2x** vs
+    vectorised R) on 20k genes × 12 samples with exact (`< 1e-13`) tie-aware parity.
+  - Added C99 kernel `noisyr_sliding_dist_c` accelerating 10 hot `philentropy`
+    probability distances/similarities (`euclidean`, `manhattan`, `chebyshev`,
+    `squared_euclidean`, `cosine`, `canberra`, `sorensen`, `jaccard`, `hellinger`,
+    `jensen-shannon`) with exact (`< 1e-12`) parity (**2.69x–2.93x** faster on
+    Euclidean/Manhattan/Cosine, sub-100ms on 4 cores).
+- **Transcript `T16` reduced-region scanning & C99 coverage (`src/sliding_cor.c`, `R/calculate_expression_profile.R`, `R/calculate_expression_similarity_transcript.R`):**
+  - Implemented `GenomicRanges::reduce()` + `findOverlaps()` batch merging in
+    `.expression_profiles_batch()` so overlapping exons sharing a genomic locus
+    are queried once per BAM and sliced from a single C99 difference-array
+    coverage vector (`noisyr_coverage_from_reads_c`), matching
+    `calculate_expression_profile()` identically (~14% faster on 2k overlapping
+    simulated exons, reducing BAM seeks proportionally to isoform overlap).
+- **Sparse integer keys, streaming GRNs, ergonomics & regulator QC (`R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`):**
+  - Replaced string `paste`/`strsplit` keys in the sparse `Matrix` path of
+    `prepare_adjacency_edges()` with exact 53-bit integer composite keys
+    (`ii + (jj - 1) * nr`), speeding up sparse GRN processing **3.26x** at
+    $G = 5000$ (`2.614s -> 0.801s`, now **2.95x faster** than dense `2.362s`).
+  - Added `infer_grn_replicates()` (disjoint/stratified splits + parallel fold
+    inference + optional `full.adj`, directly accepted by `noisyr_adjacency()`).
+  - Added bounded-memory $O(M \cdot R)$ streaming with reservoir quantile sketches:
+    `stream_dense_blocks()`, `prepare_adjacency_edges_streaming()`, and
+    `noisyr_adjacency_streaming()` (verified on a 20k-gene × 2k-TF = 40M-edge/rep
+    network across 3 replicates in `30.1s` at `232 MB` peak RSS with `F1 = 0.988`).
+  - Added **chance-adjusted concordance** (`null.adjust = TRUE` default in
+    `calculate_edge_concordance()`, subtracting the exact independence null
+    $p_0 = \min(1, 2^{-(L_j - \delta)})$) so the noise floor stays at `0` even on
+    small or dense networks without left-tail blow-up.
+  - Added `calculate_regulator_reproducibility()` for $O(G \cdot R)$ per-regulator
+    QC across disjoint folds (AUROC `1.000` separating active vs decoy TFs on
+    nonlinear NB/dropout scRNA-seq simulations).
+- **Shiny app GRN Adjacency tab (`inst/shiny/noisyR_app/app.R`, `R/run_noisyr_app.R`):**
+  - Added `"5 · GRN Adjacency"` nav panel with multi-file edge-list upload,
+    optional full-data network upload, built-in simulated directed GRN demo,
+    instant concordance threshold slider (`adjacency_edges_from_curves()`),
+    high-Jaccard overlap warning banner, edge preview, CSV and reproducible R
+    script downloads, and fixed a `plotly_click` startup warning.
+- **Extended GRN validation (`analysis/grn_noise/R/comparators_v2.R`, `analysis/grn_noise/run_validation_v2.R`):**
+  - Added nonlinear Hill-kinetics + Negative-Binomial + dropout scRNA-seq
+    simulations, real tree-based GENIE3-RF (`ranger`, highlighting why unbiased
+    `impurity_corrected` importance is critical vs biased raw impurity), CLR,
+    Li et al. (2011) IDR Gaussian copula mixture EM, Empirical-Bayes local FDR
+    (`locfdr`), and fold-size / threshold sensitivity analysis.
+- **Tests & documentation:** generated Rd files for all 5 new exported functions,
+  updated `README.md` / `OPTIMISATION.md` / `analysis/grn_noise/README.md`, and
+  expanded `testthat` coverage to **190 passing assertions** (including
+  `shiny::testServer()` reactive testing; `R CMD check --as-cran`: 0 errors,
+  0 warnings).
+
+### Performance, Bug Fixes & GRN Adjacency API (`v2` Wave 1, `1b0c74b`)
 - **Compiled C99 sliding-window kernels (`src/sliding_cor.c`, `OPTIMISATION.md` C3 & C4):**
   - Added exact two-pass sliding-window Pearson (`noisyr_sliding_pearson_c`) and
     tie-aware sliding-window Spearman (`noisyr_sliding_spearman_c`, exploiting

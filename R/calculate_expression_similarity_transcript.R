@@ -208,33 +208,84 @@ calculate_expression_similarity_transcript <- function(
 }
 
 # Expression profiles (reads overlapping each position) and read counts of a batch of exons;
-# same output as calling calculate_expression_profile() on each exon
+# reduces overlapping exon query windows (T16) so each genomic region is scanned once per BAM
+# and shared coverage vectors are sliced per exon, matching calculate_expression_profile().
 .expression_profiles_batch <- function(genes, bams, unique.only=TRUE, mapq.unique=c(50,255), slack=200){
-  lengths <- genes$end - genes$start + 1
-  gr <- GenomicRanges::GRanges(seqnames = genes$seqid,
-                               ranges = IRanges::IRanges(start=genes$start-slack,
-                                                         end=genes$end))
-  params <- Rsamtools::ScanBamParam(which=gr, what=c("pos", "qwidth", "mapq"))
-  # scanBam returns one element per range, grouped by seqname (in the order of the
-  # seqlevels) and in input order within each seqname
-  result.order <- base::order(base::as.integer(GenomicRanges::seqnames(gr)), base::seq_along(gr))
+  n.exons <- base::nrow(genes)
+  n.bams <- base::length(bams)
+  lengths <- base::as.integer(genes$end - genes$start + 1)
+  q.starts <- base::as.integer(genes$start - slack)
+  q.ends <- base::as.integer(genes$end)
+  gr.exons <- GenomicRanges::GRanges(seqnames = genes$seqid,
+                                     ranges = IRanges::IRanges(start = q.starts, end = q.ends))
+  # Merge overlapping query ranges so each genomic locus is queried once per BAM (T16)
+  gr.red <- GenomicRanges::reduce(gr.exons)
+  n.red <- base::length(gr.red)
+  exon.to.red <- GenomicRanges::findOverlaps(gr.exons, gr.red, type = "within", select = "first")
+  red.groups <- base::split(base::seq_len(n.exons), base::factor(exon.to.red, levels = base::seq_len(n.red)))
+
+  # scanBam returns one element per range, grouped by seqname (in seqlevels order)
+  # and in input order within each seqname
+  red.order <- base::order(base::as.integer(GenomicRanges::seqnames(gr.red)), base::seq_len(n.red))
   coord <- function(x) base::format(x, scientific=FALSE, trim=TRUE)
-  expected.names <- base::paste0(genes$seqid, ":", coord(genes$start-slack), "-", coord(genes$end))[result.order]
-  profiles <- base::lapply(lengths, function(len) base::matrix(0, nrow=len, ncol=base::length(bams)))
-  expression <- base::matrix(0, nrow=base::nrow(genes), ncol=base::length(bams))
-  for(j in base::seq_along(bams)){
+  red.seq <- base::as.character(GenomicRanges::seqnames(gr.red))
+  red.st <- IRanges::start(gr.red)
+  red.en <- IRanges::end(gr.red)
+  expected.names <- base::paste0(red.seq, ":", coord(red.st), "-", coord(red.en))[red.order]
+
+  params <- Rsamtools::ScanBamParam(which = gr.red, what = c("pos", "qwidth", "mapq"))
+  profiles <- base::lapply(lengths, function(len) base::matrix(0, nrow=len, ncol=n.bams))
+  expression <- base::matrix(0, nrow=n.exons, ncol=n.bams)
+
+  for(j in base::seq_len(n.bams)){
     bamFile <- Rsamtools::BamFile(bams[j], base::paste0(bams[j], ".bai"))
     aln <- Rsamtools::scanBam(bamFile, param = params)
     if(!identical(base::names(aln), expected.names)){
       base::stop("Unexpected order of the reads returned by Rsamtools::scanBam")
     }
     for(k in base::seq_along(aln)){
-      n <- result.order[k]
+      r <- red.order[k]
       reads <- aln[[k]]
-      keep <- if(unique.only) reads$mapq %in% mapq.unique else base::rep(TRUE, base::length(reads$pos))
-      expression[n, j] <- base::sum(keep)
-      profiles[[n]][, j] <- .coverage_from_reads(reads$pos[keep] - genes$start[n] + 1,
-                                                 reads$qwidth[keep], lengths[n])
+      pos <- reads$pos
+      qw <- reads$qwidth
+      if(unique.only){
+        keep <- reads$mapq %in% mapq.unique
+        pos <- pos[keep]
+        qw <- qw[keep]
+      }
+      exons.in.r <- red.groups[[r]]
+      if(base::length(exons.in.r) == 1L){
+        n <- exons.in.r[1L]
+        expression[n, j] <- base::length(pos)
+        profiles[[n]][, j] <- .coverage_from_reads(pos - genes$start[n] + 1L, qw, lengths[n])
+      } else {
+        # Multiple exons share this reduced genomic region: build region coverage once
+        # whenever reads respect the slack bound, and slice each exon's base range.
+        r.ex.start <- base::min(genes$start[exons.in.r])
+        r.ex.end <- base::max(genes$end[exons.in.r])
+        r.ex.len <- base::as.integer(r.ex.end - r.ex.start + 1L)
+        read.end <- pos + qw - 1L
+        can.slice <- (base::length(pos) == 0L) ||
+          (!base::all(base::is.na(qw)) && base::max(qw, na.rm = TRUE) <= slack && r.ex.len <= 10000000L)
+        if(can.slice){
+          reg.cov <- .coverage_from_reads(pos - r.ex.start + 1L, qw, r.ex.len)
+          for(n in exons.in.r){
+            in.win <- !base::is.na(pos) & !base::is.na(read.end) &
+              pos <= q.ends[n] & read.end >= q.starts[n]
+            expression[n, j] <- base::sum(in.win)
+            off <- base::as.integer(genes$start[n] - r.ex.start)
+            profiles[[n]][, j] <- reg.cov[(off + 1L):(off + lengths[n])]
+          }
+        } else {
+          for(n in exons.in.r){
+            in.win <- !base::is.na(pos) & !base::is.na(read.end) &
+              pos <= q.ends[n] & read.end >= q.starts[n]
+            expression[n, j] <- base::sum(in.win)
+            profiles[[n]][, j] <- .coverage_from_reads(pos[in.win] - genes$start[n] + 1L,
+                                                       qw[in.win], lengths[n])
+          }
+        }
+      }
     }
   }
   base::list(profiles=profiles, expression=expression)

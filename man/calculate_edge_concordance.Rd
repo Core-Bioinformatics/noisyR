@@ -9,6 +9,7 @@ calculate_edge_concordance(
   n.elements.per.window,
   n.step.fraction = 0.05,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L
 )
 }
@@ -22,6 +23,12 @@ calculate_edge_concordance(
 
 \item{delta}{allowed drop in \eqn{\log_2} tail score (one unit = one doubling
 of tail rank); default 1}
+
+\item{null.adjust}{logical; if \code{TRUE} (default), subtracts the exact
+expected hit rate under independent rankings
+\eqn{p_0 = \min(1, 2^{-(L_j - \delta)})} (excess concordance above chance),
+preventing the noise tail from climbing back toward 1 on small or dense
+networks while preserving the \eqn{[0, 1]} scale in the signal tail}
 
 \item{n.cores}{number of cores for parallelising across replicates on unix-alikes}
 }

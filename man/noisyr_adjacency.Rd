@@ -17,6 +17,7 @@ noisyr_adjacency(
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE
 )
@@ -53,6 +54,10 @@ or any metric in \code{\link{get_methods_correlation_distance}}}
 \item{binsize}{log2 bin width for boxplot methods; default 0.1}
 
 \item{delta}{concordance log2 tail-score tolerance; default 1}
+
+\item{null.adjust}{logical; chance-adjust concordance against the analytical
+independent-ranking null rate (see \code{\link{calculate_edge_concordance}});
+default \code{TRUE}}
 
 \item{n.cores}{number of cores on unix-alikes; default 1}
 

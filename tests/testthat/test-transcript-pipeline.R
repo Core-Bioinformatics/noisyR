@@ -91,3 +91,22 @@ test_that("remove_noise_from_bams enforces exact mapq membership and supports pa
   expect_true(all(mq1 %in% c(0L, 99L)))
   expect_identical(mq1, mq2)
 })
+
+test_that("T16 reduced-region scanning matches calculate_expression_profile on overlapping and nested exons", {
+  skip_if_not_installed("Rsamtools")
+  bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
+  # Heavily overlapping, nested, and duplicate exons on seq1 plus isolated exon on seq2
+  genes <- data.frame(
+    id = 1:7,
+    gene_id = paste0("g", 1:7),
+    seqid = c("seq1", "seq1", "seq1", "seq1", "seq1", "seq1", "seq2"),
+    start = c(1L, 150L, 200L, 700L, 700L, 850L, 100L),
+    end   = c(300L, 450L, 350L, 1500L, 1500L, 1200L, 600L)
+  )
+  batch <- noisyr:::.expression_profiles_batch(genes, bams, mapq.unique = c(0, 99), slack = 200)
+  for (n in seq_len(nrow(genes))) {
+    single <- calculate_expression_profile(genes[n, ], bams, mapq.unique = c(0, 99), slack = 200)
+    expect_equal(batch$profiles[[n]], unname(single$profile), info = paste("exon", n))
+    expect_equal(batch$expression[n, ], single$expression, info = paste("exon expr", n))
+  }
+})

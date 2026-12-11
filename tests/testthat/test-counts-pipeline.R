@@ -205,3 +205,49 @@ test_that("Boxplot noise_thresholds_from_curves picks last bin even with duplica
   thr <- noise_thresholds_from_curves(curves, similarity.threshold = 0.25)
   expect_equal(thr, 2^4)
 })
+
+test_that("C sliding-window distance kernels match philentropy reference across all 10 accelerated metrics", {
+  set.seed(123)
+  m <- matrix(round(stats::rlnorm(320 * 4, 1, 1.3), 2), nrow = 320, ncol = 4)
+  m[1:40, ] <- 0
+  m[41:60, 2] <- 0
+  m[180, 4] <- NA_real_
+
+  hot <- c("euclidean", "manhattan", "chebyshev", "squared_euclidean", "cosine",
+           "canberra", "sorensen", "jaccard", "hellinger", "jensen-shannon")
+  method_types <- get_methods_correlation_distance(names = FALSE)
+  method_names <- get_methods_correlation_distance(names = TRUE)
+
+  for (dm in hot) {
+    full_name <- paste0("distance_", dm)
+    es <- suppressMessages(calculate_expression_similarity_counts(
+      m, similarity.measure = full_name, n.elements.per.window = 40, n.step = 10
+    ))
+    ref <- reference_similarity(m, 40, 10, function(x) {
+      s <- colSums(x)
+      if (any(is.na(s) | s == 0)) return(NA)
+      suppressMessages(philentropy::distance(t(x) / s, method = dm, test.na = FALSE))
+    })
+    if (method_types[match(full_name, method_names)] == "d") {
+      ref <- 1 / ref
+    }
+    expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-12,
+                 info = paste("metric:", full_name))
+  }
+})
+
+test_that("incremental C Spearman kernel matches reference across small, large, and skipped-NA steps", {
+  set.seed(77)
+  m <- matrix(round(stats::rlnorm(240 * 5, 1.5, 1.2), 2), nrow = 240, ncol = 5)
+  m[1:30, 1] <- 0
+  m[100:115, 3] <- 7.5
+  m[140, 2] <- NA_real_
+  for (st in c(1L, 3L, 15L, 25L)) {
+    es <- suppressMessages(calculate_expression_similarity_counts(
+      m, similarity.measure = "correlation_spearman", n.elements.per.window = 30L, n.step = st
+    ))
+    ref <- reference_similarity(m, 30L, st, function(x) stats::cor(x, method = "spearman")[1, 2])
+    expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-13,
+                 info = paste("step:", st))
+  }
+})

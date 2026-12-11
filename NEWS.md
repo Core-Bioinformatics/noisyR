@@ -1,5 +1,26 @@
 # noisyr 2.0.0.9000
 
+## New features & performance (Wave 2)
+
+* Upgraded sliding-window Spearman in `src/sliding_cor.c` to an incremental
+  `O(w + step log step)` survivor-filter + merge algorithm (~5–6x faster than
+  Wave 1 C and ~16–20x faster than vectorised R, exact `< 1e-13` parity) and
+  added C99 kernels for 10 hot `philentropy` distance/similarity metrics
+  (`euclidean`, `manhattan`, `chebyshev`, `squared_euclidean`, `cosine`,
+  `canberra`, `sorensen`, `jaccard`, `hellinger`, `jensen-shannon`).
+* Implemented `T16` reduced-region BAM scanning (`GenomicRanges::reduce()` +
+  C99 `noisyr_coverage_from_reads_c`) in `.expression_profiles_batch()` so
+  overlapping exons are queried once per BAM and sliced from shared coverage.
+* Accelerated sparse `Matrix` inputs in `prepare_adjacency_edges()` via exact
+  53-bit integer composite keys (~3.3x faster at G = 5000, beating dense ~3x).
+* Added `infer_grn_replicates()`, bounded-memory streaming GRN ingestion
+  (`stream_dense_blocks()`, `prepare_adjacency_edges_streaming()`,
+  `noisyr_adjacency_streaming()`), chance-adjusted concordance
+  (`null.adjust = TRUE` default), and `calculate_regulator_reproducibility()`.
+* Added the interactive `"5 · GRN Adjacency"` tab to `run_noisyr_app()` with
+  instant curve-backed threshold slider, demo mode, overlap warnings, and CSV /
+  reproducible R script export; fixed `plotly_click` startup warning.
+
 ## New features & performance (Wave 1)
 
 * Added compiled C99 sliding-window similarity kernels (`src/sliding_cor.c`) for

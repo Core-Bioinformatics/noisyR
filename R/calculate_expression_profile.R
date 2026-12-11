@@ -72,9 +72,13 @@ calculate_expression_profile = function(gene,
 # pos[r], ..., pos[r]+qwidth[r]-1; computed with a difference array
 # instead of incrementing the positions of every read one by one
 .coverage_from_reads <- function(pos, qwidth, len){
+  len.int <- base::as.integer(len)
+  if(base::exists(".C_noisyr_coverage_from_reads_c", inherits = TRUE)){
+    return(.Call(.C_noisyr_coverage_from_reads_c, pos, qwidth, len.int))
+  }
   start <- base::pmax(pos, 1)
-  end <- base::pmin(pos + qwidth - 1, len)
+  end <- base::pmin(pos + qwidth - 1, len.int)
   keep <- !base::is.na(start) & !base::is.na(end) & start <= end
-  delta <- base::tabulate(start[keep], nbins=len+1) - base::tabulate(end[keep] + 1, nbins=len+1)
-  base::cumsum(delta)[base::seq_len(len)]
+  delta <- base::tabulate(start[keep], nbins=len.int+1) - base::tabulate(end[keep] + 1, nbins=len.int+1)
+  base::cumsum(delta)[base::seq_len(len.int)]
 }

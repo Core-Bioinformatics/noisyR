@@ -1,9 +1,11 @@
 #' Launch the interactive noisyR app
-#' @description Opens a Shiny app that walks through the count matrix approach:
-#' loading a count matrix, computing the window similarities, choosing a noise
-#' threshold method and similarity threshold interactively (with all methods compared
-#' side by side), and denoising, with downloads of the denoised matrix and of an
-#' R script that reproduces the chosen parameters.
+#' @description Opens a Shiny app covering both the count matrix approach
+#' (loading counts, computing window similarities, interactively comparing
+#' noise threshold methods/sliders, and exporting denoised matrices) and the
+#' GRN adjacency network approach (uploading replicate edge lists or running
+#' the built-in directed GRN demo, exploring concordance curves with an instant
+#' threshold slider, checking replicate overlap, and downloading denoised edge
+#' lists and reproducible R scripts).
 #' @param ... arguments passed on to \code{shiny::runApp}, e.g. \code{port} or \code{launch.browser}
 #' @return Called for its side effect of running the app.
 #' @export

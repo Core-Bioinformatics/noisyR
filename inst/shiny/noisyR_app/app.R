@@ -1,4 +1,4 @@
-# noisyR interactive app: count matrix approach
+# noisyR interactive app: count matrix and GRN adjacency approaches
 # Launch with noisyr::run_noisyr_app()
 library(shiny)
 library(bslib)
@@ -29,7 +29,38 @@ read_counts <- function(path, name) {
   nr$cast_matrix_to_numeric(as.matrix(df))
 }
 
+read_edgelist <- function(path, name) {
+  sep <- if (grepl("\\.(tsv|txt)(\\.gz)?$", name, ignore.case = TRUE)) "\t" else ","
+  df <- utils::read.delim(path, sep = sep, check.names = FALSE, stringsAsFactors = FALSE)
+  if (ncol(df) < 3L) {
+    stop("Edge-list file '", name, "' must have at least 3 columns (from, to, weight)")
+  }
+  df
+}
+
+simulate_grn_demo <- function(g = 60L, n.true = 80L, n.rep = 4L, seed = 42L) {
+  set.seed(seed)
+  genes <- sprintf("G%03d", seq_len(g))
+  cand <- which(row(matrix(0, g, g)) != col(matrix(0, g, g)))
+  true.idx <- sample(cand, n.true)
+  base.sig <- stats::rlnorm(n.true, meanlog = 2.4, sdlog = 0.25)
+  make_one <- function(scale_noise = 1) {
+    m <- matrix(stats::rlnorm(g * g, meanlog = 0, sdlog = 0.5) * scale_noise,
+                g, g, dimnames = list(genes, genes))
+    m[true.idx] <- m[true.idx] + base.sig * stats::rlnorm(n.true, 0, 0.25)
+    diag(m) <- 0
+    m
+  }
+  list(
+    adj.list = lapply(seq_len(n.rep), function(i) make_one()),
+    full.adj = make_one(scale_noise = 0.5),
+    rep.names = paste0("fold_", seq_len(n.rep)),
+    label = sprintf("Simulated directed GRN (%d genes, %d replicates, %d true edges)", g, n.rep, n.true)
+  )
+}
+
 methods.threshold <- nr$get_methods_calculate_noise_threshold()
+methods.threshold.grn <- methods.threshold[!grepl("^Density", methods.threshold)]
 methods.similarity <- nr$get_methods_correlation_distance()
 
 step_card <- function(title, ...) card(card_header(title), ...)
@@ -117,6 +148,43 @@ ui <- page_navbar(
       ),
       step_card("Expression before and after denoising (log2 counts + 1)",
                 plotlyOutput("denoise_plot", height = 380))
+    )
+  ),
+  nav_panel(
+    "5 · GRN Adjacency",
+    layout_sidebar(
+      sidebar = sidebar(
+        fileInput("grn_files", "Replicate edge lists (2+ CSV/TSV: from, to, weight)",
+                  multiple = TRUE, accept = c(".csv", ".tsv", ".txt", ".gz")),
+        fileInput("grn_full_file", "Optional full-data edge list (CSV/TSV)",
+                  accept = c(".csv", ".tsv", ".txt", ".gz")),
+        actionButton("grn_use_demo", "Use simulated GRN demo", class = "btn-outline-primary"),
+        hr(),
+        checkboxInput("grn_symmetric", "Undirected / symmetric network", FALSE),
+        numericInput("grn_top_m", "Top-M pre-filter (empty = all)", value = NA, min = 20),
+        numericInput("grn_n_total", "Total candidate edges n (optional)", value = NA, min = 10),
+        selectInput("grn_method", "Threshold method", methods.threshold.grn, selected = "Boxplot-IQR"),
+        sliderInput("grn_delta", "Concordance tolerance delta (log2 rank)", 0.25, 3, 1, 0.25),
+        actionButton("grn_run", "Compute concordance curves", class = "btn-primary"),
+        hr(),
+        sliderInput("grn_sim_thr", "Concordance threshold (instant)", 0.05, 0.95, 0.30, 0.02),
+        helpText("Slider updates K and selected edges instantly from precomputed curves."),
+        downloadButton("grn_download_edges", "Denoised edges (CSV)"),
+        downloadButton("grn_download_script", "Reproducible GRN script")
+      ),
+      uiOutput("grn_overlap_warn"),
+      layout_columns(
+        value_box("Selected edges (K)", textOutput("grn_k_edges")),
+        value_box("Candidate edges evaluated", textOutput("grn_n_kept")),
+        value_box("Max replicate overlap (Jaccard)", textOutput("grn_jaccard"))
+      ),
+      layout_columns(
+        col_widths = c(8, 4),
+        step_card("Cross-replicate edge concordance curves", plotlyOutput("grn_concordance_plot", height = 400)),
+        step_card("Per-replicate thresholds", tableOutput("grn_rep_table"),
+                  textOutput("grn_source_label"))
+      ),
+      step_card("Top denoised edges (first 100 rows)", tableOutput("grn_edges_preview"))
     )
   )
 )
@@ -249,9 +317,9 @@ server <- function(input, output, session) {
       layout(xaxis = list(title = "similarity threshold"), yaxis = list(title = "")) |>
       event_register("plotly_click")
   })
-  observeEvent(event_data("plotly_click", source = "stats"), {
+  observe({
     req(stats_table())
-    click <- event_data("plotly_click", source = "stats")
+    click <- suppressWarnings(event_data("plotly_click", source = "stats"))
     req(!is.null(click), !is.null(click$x), !is.null(click$y))
     updateSelectInput(session, "method_chosen", selected = click$y)
     updateSliderInput(session, "similarity_threshold", value = click$x)
@@ -300,6 +368,208 @@ server <- function(input, output, session) {
                 input$similarity_threshold, deparse(input$method_chosen), input$binsize),
         sprintf("expression.matrix.denoised <- remove_noise_from_matrix(expression.matrix, noise.thresholds, add.threshold = %s, average.threshold = %s, remove.noisy.features = %s)",
                 input$add_threshold, input$average_threshold, input$remove_noisy)
+      ), file)
+    }
+  )
+
+  # Step 5: GRN Adjacency ----------------------------------------------------
+  grn_data <- reactiveVal(NULL)
+  observeEvent(input$grn_files, {
+    req(input$grn_files)
+    if (nrow(input$grn_files) < 2L) {
+      showNotification("Please upload at least 2 replicate edge-list files.", type = "warning")
+      return()
+    }
+    parsed <- tryCatch({
+      adj.list <- lapply(seq_len(nrow(input$grn_files)), function(i) {
+        read_edgelist(input$grn_files$datapath[i], input$grn_files$name[i])
+      })
+      full.adj <- if (!is.null(input$grn_full_file)) {
+        read_edgelist(input$grn_full_file$datapath, input$grn_full_file$name)
+      } else {
+        NULL
+      }
+      list(
+        adj.list = adj.list,
+        full.adj = full.adj,
+        rep.names = tools::file_path_sans_ext(input$grn_files$name),
+        label = sprintf("Uploaded %d replicate edge lists%s",
+                        length(adj.list),
+                        if (!is.null(full.adj)) " + full-data network" else "")
+      )
+    }, error = function(e) {
+      showNotification(conditionMessage(e), type = "error")
+      NULL
+    })
+    grn_data(parsed)
+  })
+
+  observeEvent(input$grn_full_file, {
+    cur <- grn_data()
+    if (is.null(cur) || is.null(input$grn_full_file)) return()
+    full.adj <- tryCatch(
+      read_edgelist(input$grn_full_file$datapath, input$grn_full_file$name),
+      error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL }
+    )
+    if (!is.null(full.adj)) {
+      cur$full.adj <- full.adj
+      grn_data(cur)
+    }
+  })
+
+  observeEvent(input$grn_use_demo, {
+    grn_data(simulate_grn_demo())
+  })
+
+  grn_computed <- eventReactive(input$grn_run, {
+    req(grn_data())
+    gd <- grn_data()
+    top.m <- if (is.na(input$grn_top_m)) NULL else as.integer(input$grn_top_m)
+    n.tot <- if (is.na(input$grn_n_total)) NULL else as.numeric(input$grn_n_total)
+    withProgress(message = "Computing GRN concordance curves...", {
+      res <- quiet(nr$noisyr_adjacency(
+        adj.list = gd$adj.list,
+        symmetric = input$grn_symmetric,
+        top.m = top.m,
+        n.total = n.tot,
+        full.adj = gd$full.adj,
+        method.chosen = input$grn_method,
+        similarity.threshold = input$grn_sim_thr,
+        delta = input$grn_delta,
+        n.cores = input$n_cores,
+        warn.overlap = FALSE
+      ))
+      list(
+        edges = res$edges,
+        summary = res$summary,
+        curves = res$curves,
+        full.adj = gd$full.adj,
+        rep.names = gd$rep.names,
+        params = list(
+          symmetric = input$grn_symmetric,
+          top.m = top.m,
+          n.total = n.tot,
+          method.chosen = input$grn_method,
+          delta = input$grn_delta
+        )
+      )
+    })
+  })
+
+  # Instant threshold read-off whenever slider moves
+  grn_selected <- reactive({
+    req(grn_computed())
+    gc <- grn_computed()
+    quiet(nr$adjacency_edges_from_curves(
+      gc$curves, gc$edges,
+      similarity.threshold = input$grn_sim_thr,
+      full.adj = gc$full.adj
+    ))
+  })
+
+  output$grn_overlap_warn <- renderUI({
+    req(grn_computed())
+    jac <- grn_computed()$edges$max.top.jaccard
+    if (!is.null(jac) && jac > 0.98) {
+      div(
+        class = "alert alert-warning",
+        sprintf("High replicate overlap detected (max top-edge Jaccard = %.3f). Ensure replicates were inferred from disjoint cell folds (split_cells_for_grn()), not bootstraps or repeated random seeds on the same cells.", jac)
+      )
+    }
+  })
+
+  output$grn_k_edges <- renderText({
+    if (is.null(grn_data())) return("-")
+    req(grn_selected())
+    format(grn_selected()$n.edges, big.mark = ",")
+  })
+  output$grn_n_kept <- renderText({
+    if (is.null(grn_data())) return("-")
+    req(grn_computed())
+    format(nrow(grn_computed()$edges$X), big.mark = ",")
+  })
+  output$grn_jaccard <- renderText({
+    if (is.null(grn_data())) return("-")
+    req(grn_computed())
+    sprintf("%.3f", grn_computed()$edges$max.top.jaccard)
+  })
+  output$grn_source_label <- renderText({
+    if (is.null(grn_data())) "Upload 2+ replicate edge lists or click 'Use simulated GRN demo'."
+    else grn_data()$label
+  })
+
+  output$grn_concordance_plot <- renderPlotly({
+    req(grn_computed(), grn_selected())
+    gc <- grn_computed()
+    sel <- grn_selected()
+    es <- gc$summary
+    rnames <- if (length(gc$rep.names) == ncol(es$expression.levels)) gc$rep.names else paste0("rep_", seq_len(ncol(es$expression.levels)))
+    p <- plot_ly()
+    for (j in seq_len(ncol(es$expression.levels))) {
+      p <- add_lines(p, x = log2(es$expression.levels[, j] + 1), y = es$expression.levels.similarity[, j],
+                     name = rnames[j], line = list(width = 1.5))
+    }
+    shapes <- c(
+      list(list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+                y0 = input$grn_sim_thr, y1 = input$grn_sim_thr,
+                line = list(dash = "dash", color = "black"))),
+      lapply(log2(sel$tail.threshold + 1), function(x) {
+        list(type = "line", yref = "paper", y0 = 0, y1 = 1,
+             x0 = x, x1 = x, line = list(color = "grey", width = 1))
+      })
+    )
+    layout(p, shapes = shapes,
+           xaxis = list(title = "log2(tail score + 1) = -log2(tail fraction)"),
+           yaxis = list(title = "cross-replicate concordance"))
+  })
+
+  output$grn_rep_table <- renderTable({
+    req(grn_computed(), grn_selected())
+    gc <- grn_computed()
+    sel <- grn_selected()
+    rnames <- if (length(gc$rep.names) == length(sel$n.ge)) gc$rep.names else paste0("rep_", seq_along(sel$n.ge))
+    data.frame(
+      replicate = rnames,
+      n_edges = as.integer(sel$n.ge),
+      weight_thr = signif(sel$weight.threshold, 4)
+    )
+  })
+
+  output$grn_edges_preview <- renderTable({
+    req(grn_selected())
+    utils::head(as.data.frame(grn_selected()$selected.edges), 100L)
+  }, digits = 4)
+
+  output$grn_download_edges <- downloadHandler(
+    filename = function() "noisyR_denoised_grn_edges.csv",
+    content = function(file) {
+      req(grn_selected())
+      utils::write.csv(grn_selected()$selected.edges, file, row.names = FALSE)
+    }
+  )
+
+  output$grn_download_script <- downloadHandler(
+    filename = function() "noisyR_grn_analysis.R",
+    content = function(file) {
+      p <- if (!is.null(grn_computed())) grn_computed()$params else list(
+        symmetric = input$grn_symmetric,
+        top.m = if (is.na(input$grn_top_m)) NULL else as.integer(input$grn_top_m),
+        n.total = if (is.na(input$grn_n_total)) NULL else as.numeric(input$grn_n_total),
+        method.chosen = input$grn_method,
+        delta = input$grn_delta
+      )
+      writeLines(c(
+        "library(noisyr)",
+        "# Load replicate edge lists inferred on disjoint cell folds (see split_cells_for_grn() / infer_grn_replicates())",
+        "rep_files <- list.files(\"replicates\", pattern = \"\\\\.(csv|tsv)$\", full.names = TRUE)",
+        "adj_list <- lapply(rep_files, read.csv, stringsAsFactors = FALSE)",
+        "# Optional: full_adj <- read.csv(\"full_network.csv\", stringsAsFactors = FALSE)",
+        sprintf(
+          "res <- noisyr_adjacency(adj_list, symmetric = %s, top.m = %s, n.total = %s, method.chosen = %s, similarity.threshold = %s, delta = %s)",
+          p$symmetric, deparse(p$top.m), deparse(p$n.total),
+          deparse(p$method.chosen), input$grn_sim_thr, p$delta
+        ),
+        "write.csv(res$selected.edges, \"noisyR_denoised_grn_edges.csv\", row.names = FALSE)"
       ), file)
     }
   )

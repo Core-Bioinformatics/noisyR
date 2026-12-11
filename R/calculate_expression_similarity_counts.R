@@ -97,12 +97,29 @@ calculate_expression_similarity_counts = function(
   }
 
   win.len.int <- base::as.integer(n.elements.per.window)
+  c.dist.map <- base::c(
+    "distance_euclidean" = 0L,
+    "distance_manhattan" = 1L,
+    "distance_chebyshev" = 2L,
+    "distance_squared_euclidean" = 3L,
+    "distance_cosine" = 4L,
+    "distance_canberra" = 5L,
+    "distance_sorensen" = 6L,
+    "distance_jaccard" = 7L,
+    "distance_hellinger" = 8L,
+    "distance_jensen-shannon" = 9L
+  )
   use.c.pearson <- (similarity.measure == "correlation_pearson") &&
     (win.len.int >= 2L) &&
     base::exists(".C_noisyr_sliding_pearson_c", inherits = TRUE)
   use.c.spearman <- (similarity.measure == "correlation_spearman") &&
     (win.len.int >= 2L) &&
     base::exists(".C_noisyr_sliding_spearman_c", inherits = TRUE)
+  c.dist.id <- if (similarity.measure %in% base::names(c.dist.map)) c.dist.map[[similarity.measure]] else NA_integer_
+  use.c.dist <- !base::is.na(c.dist.id) &&
+    (win.len.int >= 1L) &&
+    base::exists(".C_noisyr_sliding_dist_c", inherits = TRUE) &&
+    (!(c.dist.id %in% c(8L, 9L)) || !base::any(expression.matrix.unnamed < 0, na.rm = TRUE))
 
   ## for one sample, returns the average expression level of each sliding window
   ## and the average similarity of the window to the other samples
@@ -119,6 +136,11 @@ calculate_expression_similarity_counts = function(
       return(.Call(.C_noisyr_sliding_spearman_c,
                    expression.matrix.sorted, base::as.integer(j),
                    nsequence, win.len.int))
+    }
+    if(use.c.dist){
+      return(.Call(.C_noisyr_sliding_dist_c,
+                   expression.matrix.sorted, base::as.integer(j),
+                   nsequence, win.len.int, c.dist.id))
     }
     levels <- base::numeric(base::length(nsequence))
     similarity <- base::numeric(base::length(nsequence))
