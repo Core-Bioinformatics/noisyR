@@ -20,7 +20,7 @@ which should be a list with 3 slots: \code{expression.matrix}, \code{expression.
 \code{expression.levels.similarity}; alternatively, just an expression matrix (only density based
 methods are available for the latter case)}
 
-\item{similarity.threshold}{similarity (correlation or inverse distance) threshold to be used
+\item{similarity.threshold}{similarity (correlation or transformed distance) threshold to be used
 to find corresponding noise threshold; the default, 0.25 is usually suitable for the
 Pearson correlation (the default similarity measure)}
 
@@ -36,13 +36,16 @@ if a bin has fewer observations, it is merged with the one to its left; default 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-The output is a vector of noise thresholds, the same length as the number of columns in
-the expression matrix, or a single value in the case of density based methods.
+The output is a numeric vector of raw-scale noise thresholds (one per sample, or
+a single scalar for unnormalised density estimation), with \code{NA_real_} for failed/unusable samples.
 }
 \description{
 This function is used to calculate the noise threshold for a given expression matrix.
 It uses as input an expression profile, or just an expression matrix for a simple calculation based on density.
-A variety of methods are available to obtain a noise threshold using an input similarity threshold.
+All approaches return thresholds on the original raw expression scale (applying exact
+inverse \eqn{2^x - 1} for \eqn{\log_2(c + 1)} curves, and inverting RPM / quantile
+normalisation back to per-sample raw-count units). Samples whose similarity curves
+cannot be estimated (all-NA / unusable libraries) return \code{NA_real_} rather than \code{0}.
 }
 \examples{
 expression.summary <- calculate_expression_similarity_counts(

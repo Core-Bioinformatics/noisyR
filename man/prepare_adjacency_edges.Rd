@@ -16,12 +16,15 @@ prepare_adjacency_edges(
 \item{adj.list}{list of \code{>= 2} replicate adjacency networks}
 
 \item{symmetric}{logical; \code{TRUE} for undirected networks (square matrices),
-\code{FALSE} for directed networks. If \code{NULL}, inferred from \code{adj.list[[1]]}}
+\code{FALSE} for directed networks. If \code{NULL}, inferred consistently across
+all non-empty matrix replicates}
 
 \item{top.m}{optional positive integer pre-filter keeping the union of each
-replicate's top \code{top.m} active edges; \code{NULL} keeps all candidate/observed edges}
+replicate's top \code{top.m} active edges (censoring ranks > \code{top.m}
+identically to single-pass streaming); \code{NULL} keeps all active edges}
 
-\item{n.total}{optional total number of candidate edges in the full network}
+\item{n.total}{optional total number of candidate edges in the full network,
+or a \code{\link{grn_universe}} object}
 
 \item{weight.mode}{how edge weights are ranked and signed:
 \code{"magnitude"} (default, rank by \code{|weight|}, preserves signs),
@@ -30,10 +33,7 @@ reproducibility assessment), or \code{"positive"} (positive weights only;
 \code{<= 0} treated as inactive)}
 }
 \value{
-A list of class \code{noisyr_adjacency_edges} holding \code{X} (tail scores),
-\code{ranks} (exact tie-aware upper-tail ranks, \code{Inf} for inactive/zero edges),
-\code{signs} (\code{+1L/-1L/0L}), \code{active.counts}, \code{edge.table},
-\code{top.weights}, \code{consensus.score}, \code{consensus.sign}, and diagnostics.
+A list of class \code{noisyr_adjacency_edges}.
 }
 \description{
 Converts a list of replicate weighted adjacency networks into a
@@ -41,8 +41,10 @@ tool-agnostic edge-by-replicate representation containing exact tie-aware
 upper-tail ranks \eqn{n_{\ge}}, tail scores \eqn{x = n / n_{\ge} - 1}, and
 edge signs. Supports dense numeric matrices, sparse \code{Matrix} objects
 (via exact 53-bit integer composite keys), and edge-list \code{data.frame}s
-without densifying sparse or edge-list inputs. Automatically validates and
-aligns permuted row/column names across replicates.
+without densifying sparse or edge-list inputs. Validates unique row/column
+identities across all replicates, canonicalises undirected edge endpoints
+identically across representations, and distinguishes untruncated sparse
+networks from explicitly truncated top-\code{top.m} selections.
 }
 \examples{
 set.seed(1)
@@ -57,5 +59,5 @@ dim(edges$X)
 }
 \seealso{
 \code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
-\code{\link{noisyr_adjacency}}
+\code{\link{noisyr_adjacency}}, \code{\link{grn_universe}}
 }

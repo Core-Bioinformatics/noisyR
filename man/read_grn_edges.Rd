@@ -11,7 +11,9 @@ read_grn_edges(
   sep = NULL,
   stream = FALSE,
   symmetric = FALSE,
-  chunk.rows = 200000L
+  chunk.rows = 200000L,
+  cols = NULL,
+  keep.extra = FALSE
 )
 }
 \arguments{
@@ -24,24 +26,39 @@ or \code{"generic"}}
 
 \item{sep}{optional delimiter override; auto-detected from extension if \code{NULL}}
 
-\item{stream}{logical; if \code{TRUE}, return a chunk-iterator function compatible
-with \code{\link{noisyr_adjacency_streaming}} instead of reading the full file into RAM}
+\item{stream}{logical; if \code{TRUE}, return a bounded-memory chunk-iterator
+function compatible with \code{\link{noisyr_adjacency_streaming}}}
 
-\item{symmetric}{logical; canonicalise undirected endpoints when \code{stream = TRUE}}
+\item{symmetric}{logical; canonicalise undirected endpoints consistently}
 
-\item{chunk.rows}{lines per chunk when \code{stream = TRUE}; default \code{200000L}}
+\item{chunk.rows}{rows/lines per batch when \code{stream = TRUE}; default \code{200000L}}
+
+\item{cols}{optional named character/integer mapping \code{c(from = ..., to = ..., weight = ...)}
+overriding automatic schema column selection}
+
+\item{keep.extra}{logical; when \code{TRUE} and \code{stream = FALSE}, preserve
+extended multi-omic / provenance columns (e.g. \code{region_id}, \code{motif_support},
+\code{regulator_region_score}, \code{region_target_score}, \code{cell_type},
+\code{condition}, \code{donor}) alongside \code{from}, \code{to}, \code{weight}}
 }
 \value{
-A \code{tibble} with columns \code{from}, \code{to}, \code{weight}, or a
-stream function \code{function(callback)} when \code{stream = TRUE}.
+A \code{tibble} with columns \code{from}, \code{to}, \code{weight} (plus
+extra columns when \code{keep.extra = TRUE}, and attribute \code{"n_dropped_invalid"}),
+or a stream function \code{function(callback)} when \code{stream = TRUE}.
 }
 \description{
 Imports edge lists from GRNBoost2 / pySCENIC, SCENIC+, CellOracle,
 LINGER, or generic delimited / gzipped / Parquet files into a canonical
-\code{tibble(from, to, weight)} (or returns a bounded-memory chunk-stream
-function when \code{stream = TRUE}). Preserves literal gene names such as
-\code{"NA"}, \code{"T"}, and \code{"F"} and preserves signed weights.
+\code{tibble(from, to, weight)} (optionally preserving extended multi-omic
+columns such as \code{region_id}, \code{motif_support}, \code{cell_type} when
+\code{keep.extra = TRUE}), or returns a genuinely bounded-memory chunk-stream
+function when \code{stream = TRUE}. For Parquet files with \code{stream = TRUE},
+uses Apache Arrow column projection and \code{RecordBatchReader} batching so
+peak memory stays bounded by \code{chunk.rows}. Signed coefficients
+(\code{importance_x_rho}, \code{coef_mean}) take strict priority over unsigned
+columns (\code{importance}, \code{coef_abs}).
 }
 \seealso{
-\code{\link{noisyr_adjacency}}, \code{\link{noisyr_adjacency_streaming}}
+\code{\link{noisyr_adjacency}}, \code{\link{noisyr_adjacency_streaming}},
+\code{\link{noisyr_adjacency_multiomic}}
 }

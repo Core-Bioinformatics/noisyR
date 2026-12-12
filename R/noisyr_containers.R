@@ -1,7 +1,38 @@
-# Internal helper: extract a 2D counts matrix (genes x observations) from raw matrices
-# or Bioconductor/Seurat single-cell/spatial containers without forcing densification.
-.extract_counts_matrix <- function(x, assay = "counts") {
-  if (base::is.matrix(x) || base::inherits(x, "Matrix")) {
+# Internal helper: canonicalise any Matrix::sparseMatrix (including symmetric dsCMatrix,
+# triangular dtCMatrix, or triplet dgTMatrix) into a general dgCMatrix with explicit
+# finite-value policy matching dense matrices (fixes B3 / R3).
+.canonicalize_sparse_dgC <- function(x, na.policy = c("zero", "error")) {
+  na.policy <- base::match.arg(na.policy)
+  if (!base::requireNamespace("Matrix", quietly = TRUE)) {
+    base::stop("Package 'Matrix' is required to process sparse matrices")
+  }
+  m <- methods::as(methods::as(x, "generalMatrix"), "CsparseMatrix")
+  if (!base::inherits(m, "dMatrix")) {
+    m <- methods::as(m, "dMatrix")
+  }
+  bad <- !base::is.finite(m@x)
+  if (base::any(bad)) {
+    if (na.policy == "error") {
+      base::stop("Sparse matrix contains ", base::sum(bad), " NA/non-finite entries (na.policy = 'error')")
+    }
+    base::warning("Count matrix contains non-finite values: converted to 0.")
+    m@x[bad] <- 0
+    m <- Matrix::drop0(m)
+  }
+  m
+}
+
+# Internal helper: extract a 2D counts matrix (genes x observations) from raw matrices,
+# sparse Matrices, DelayedMatrix, Bioconductor containers, or Seurat v4/v5 objects
+# without forcing densification and without silent split-layer cell loss (fixes B1 / B4).
+.extract_counts_matrix <- function(
+  x,
+  assay = "counts",
+  layer = NULL,
+  layer.policy = c("error", "join")
+) {
+  layer.policy <- base::match.arg(layer.policy)
+  if (base::is.matrix(x) || base::inherits(x, "Matrix") || base::inherits(x, "DelayedArray")) {
     return(x)
   }
   if (base::is.data.frame(x)) {
@@ -27,19 +58,73 @@
     if (!base::requireNamespace("SeuratObject", quietly = TRUE)) {
       base::stop("Package 'SeuratObject' is required for Seurat inputs")
     }
+    avail.assays <- SeuratObject::Assays(x)
     def.assay <- SeuratObject::DefaultAssay(x)
-    layer.name <- if (!base::is.null(assay)) assay else "counts"
-    mat <- base::tryCatch(
-      SeuratObject::LayerData(x, assay = def.assay, layer = layer.name),
-      error = function(e) SeuratObject::GetAssayData(x, assay = def.assay, slot = layer.name)
+    if (!base::is.null(layer)) {
+      use.assay <- if (base::is.null(assay) || !(assay %in% avail.assays)) def.assay else assay
+      use.layer <- layer
+    } else if (!base::is.null(assay) && assay %in% avail.assays) {
+      use.assay <- assay
+      use.layer <- "counts"
+    } else {
+      use.assay <- def.assay
+      use.layer <- if (!base::is.null(assay)) assay else "counts"
+    }
+
+    all.layers <- base::tryCatch(
+      SeuratObject::Layers(x, assay = use.assay),
+      error = function(e) base::character(0)
     )
+    split.pattern <- base::paste0("^", base::gsub("([][{}()+*^$.|\\\\?])", "\\\\\\1", use.layer), "\\.")
+    split.layers <- all.layers[base::grepl(split.pattern, all.layers)]
+    has.exact <- use.layer %in% all.layers
+
+    if (!has.exact && base::length(split.layers) > 0L) {
+      if (layer.policy == "error") {
+        base::stop(
+          "Seurat assay '", use.assay, "' contains split layers matching '", use.layer,
+          "' (", base::paste(split.layers, collapse = ", "), "). ",
+          "Call SeuratObject::JoinLayers(x, assay = '", use.assay,
+          "') first or set layer.policy = 'join' to avoid silent cell loss."
+        )
+      }
+      x <- SeuratObject::JoinLayers(x, assay = use.assay)
+    }
+
+    mat <- base::tryCatch(
+      SeuratObject::LayerData(x, assay = use.assay, layer = use.layer),
+      error = function(e) SeuratObject::GetAssayData(x, assay = use.assay, slot = use.layer)
+    )
+
+    exp.cells <- base::colnames(x)
+    if (base::ncol(mat) != base::ncol(x)) {
+      if (layer.policy == "join" && base::length(split.layers) > 0L) {
+        x <- SeuratObject::JoinLayers(x, assay = use.assay)
+        mat <- SeuratObject::LayerData(x, assay = use.assay, layer = use.layer)
+      }
+      if (base::ncol(mat) != base::ncol(x)) {
+        base::stop(
+          "Extracted Seurat layer '", use.layer, "' from assay '", use.assay,
+          "' has ", base::ncol(mat), " cells but Seurat object has ", base::ncol(x),
+          " cells (refusing silent cell loss)."
+        )
+      }
+    }
+    if (!base::is.null(exp.cells) && !base::is.null(base::colnames(mat)) &&
+        !base::identical(base::colnames(mat), exp.cells)) {
+      if (!base::setequal(base::colnames(mat), exp.cells)) {
+        base::stop("Extracted Seurat layer cell IDs do not match colnames(x)")
+      }
+      mat <- mat[, exp.cells, drop = FALSE]
+    }
     return(mat)
   }
   base::stop("Unsupported input class for counts pipeline: ", base::paste(base::class(x), collapse = "/"))
 }
 
-# Internal helper: extract sample/group column from container colData/meta.data if given as column name
-.resolve_cell_vector <- function(x, vec, arg.name) {
+# Internal helper: extract sample/group column from container colData/meta.data if given
+# as column name, and strictly align named vectors against matrix cell names (fixes B2).
+.resolve_cell_vector <- function(x, vec, arg.name, cell.names = NULL) {
   if (base::is.null(vec)) return(NULL)
   if (base::is.character(vec) && base::length(vec) == 1L) {
     if (base::inherits(x, "SummarizedExperiment")) {
@@ -54,28 +139,62 @@
       if (!(vec %in% base::colnames(md))) {
         base::stop("Column '", vec, "' not found in Seurat meta.data (", arg.name, ")")
       }
-      return(base::as.vector(md[[vec]]))
+      out <- base::as.vector(md[[vec]])
+      if (!base::is.null(base::rownames(md)) && !base::is.null(cell.names) &&
+          !base::identical(base::rownames(md), cell.names)) {
+        if (!base::setequal(base::rownames(md), cell.names)) {
+          base::stop("Seurat meta.data rownames do not match cell IDs for ", arg.name)
+        }
+        out <- out[base::match(cell.names, base::rownames(md))]
+      }
+      return(out)
     }
+  }
+  vec.nms <- base::names(vec)
+  if (!base::is.null(vec.nms)) {
+    if (base::anyNA(vec.nms) || base::any(!base::nzchar(vec.nms)) || base::anyDuplicated(vec.nms)) {
+      base::stop("Named ", arg.name, " vector must have unique non-empty cell names")
+    }
+    if (base::is.null(cell.names)) {
+      base::stop("Named ", arg.name, " vector cannot be aligned because input has no colnames")
+    }
+    if (base::length(vec.nms) != base::length(cell.names) || !base::setequal(vec.nms, cell.names)) {
+      base::stop("Names of ", arg.name, " do not match colnames(x) exactly (refusing positional fallback)")
+    }
+    vec <- base::unname(vec[cell.names])
   }
   vec
 }
 
-#' Aggregate single-cell or spatial counts into sparse-native pseudobulk matrices
+#' Aggregate single-cell or spatial counts into sparse- and delayed-native pseudobulk matrices
 #' @description Sums feature counts across cells belonging to each biological
 #' sample / donor / spatial niche using sparse matrix multiplication
-#' (\code{counts \%*\% indicator}), avoiding densification of large single-cell
-#' matrices. Supports dense matrices, sparse \code{Matrix} (\code{dgCMatrix}),
+#' (\code{counts \%*\% indicator}) or blockwise \code{DelayedArray} reads, avoiding
+#' densification of large single-cell matrices. Supports dense matrices, sparse
+#' \code{Matrix} (\code{dgCMatrix}, \code{dsCMatrix}, etc.), \code{DelayedMatrix},
 #' \code{SummarizedExperiment}, \code{SingleCellExperiment} (including
-#' \code{SpatialExperiment}), and \code{Seurat} objects.
-#' @param x genes-by-cells count matrix or Bioconductor/Seurat container
+#' \code{SpatialExperiment}), and \code{Seurat} v4/v5 objects.
+#' Named \code{sample.id} and \code{group.by} vectors are strictly aligned by cell
+#' name rather than consumed positionally.
+#' @param x genes-by-cells count matrix, \code{DelayedMatrix}, or Bioconductor/Seurat container
 #' @param sample.id vector of biological sample / donor / section IDs (length
-#' \code{ncol(x)}), or a column name in \code{colData(x)} / \code{meta.data}
+#' \code{ncol(x)}, aligned by name if named), or a column name in \code{colData(x)} / \code{meta.data}
 #' @param group.by optional vector (or metadata column name) of cell types,
 #' clusters, or spatial niches; when supplied, returns a named list of
 #' pseudobulk matrices (one per group)
-#' @param assay assay/layer name to extract from containers; default \code{"counts"}
+#' @param assay assay name to extract from containers; default \code{"counts"}
+#' (for \code{Seurat} v5 objects, selects either a named assay or, when \code{layer = NULL},
+#' a layer on \code{DefaultAssay(x)})
 #' @param min.cells minimum number of cells required for a pseudobulk column to
 #' be retained; default \code{10L}
+#' @param layer optional explicit \code{Seurat} v5 layer name (e.g. \code{"counts"});
+#' keeps assay selection and layer selection cleanly separated
+#' @param layer.policy how to handle split \code{Seurat} v5 layers matching \code{layer}:
+#' \code{"error"} (default, refuses silent cell loss and prompts \code{JoinLayers()}) or
+#' \code{"join"} (joins matching split layers and verifies all cells are preserved)
+#' @param na.policy missing/non-finite entry handling across dense, sparse, and delayed
+#' representations: \code{"zero"} (default, treats NA/non-finite as 0 identically across
+#' all storage classes) or \code{"error"} (raises an error if any non-finite value is present)
 #' @return If \code{group.by} is \code{NULL}, a numeric matrix (genes x samples)
 #' with attribute \code{"n.cells"}. If \code{group.by} is supplied, a named list
 #' of per-group pseudobulk matrices (groups with fewer than 2 retained samples
@@ -94,11 +213,17 @@ pseudobulk_aggregate <- function(
   sample.id,
   group.by = NULL,
   assay = "counts",
-  min.cells = 10L
+  min.cells = 10L,
+  layer = NULL,
+  layer.policy = c("error", "join"),
+  na.policy = c("zero", "error")
 ) {
-  mat <- .extract_counts_matrix(x, assay = assay)
-  s.vec <- .resolve_cell_vector(x, sample.id, "sample.id")
-  g.vec <- .resolve_cell_vector(x, group.by, "group.by")
+  layer.policy <- base::match.arg(layer.policy)
+  na.policy <- base::match.arg(na.policy)
+  mat <- .extract_counts_matrix(x, assay = assay, layer = layer, layer.policy = layer.policy)
+  cell.names <- base::colnames(mat)
+  s.vec <- .resolve_cell_vector(x, sample.id, "sample.id", cell.names = cell.names)
+  g.vec <- .resolve_cell_vector(x, group.by, "group.by", cell.names = cell.names)
   n.cells <- base::ncol(mat)
   if (base::length(s.vec) != n.cells) {
     base::stop("sample.id length (", base::length(s.vec), ") must match ncol(x) (", n.cells, ")")
@@ -128,21 +253,60 @@ pseudobulk_aggregate <- function(
     f.sub <- base::factor(base::as.character(sub.s[cell.keep]), levels = keep.names)
     cell.counts <- base::tabulate(f.sub, nbins = base::length(keep.names))
     base::names(cell.counts) <- keep.names
+    n.grp <- base::length(keep.names)
+    n.feat <- base::nrow(sub.mat)
 
-    if (base::inherits(sub.mat, "sparseMatrix") && base::requireNamespace("Matrix", quietly = TRUE)) {
+    if (base::inherits(sub.mat, "DelayedArray") && base::requireNamespace("DelayedArray", quietly = TRUE)) {
+      # Genuine blockwise column sweep avoiding full DelayedArray materialisation (B4)
+      pb <- base::matrix(0, nrow = n.feat, ncol = n.grp)
+      grid <- DelayedArray::colAutoGrid(sub.mat)
+      f.int <- base::as.integer(f.sub)
+      for (b in base::seq_along(grid)) {
+        vp <- grid[[b]]
+        blk <- DelayedArray::read_block(sub.mat, vp)
+        col.rng <- base::seq.int(DelayedArray::start(vp)[2L], DelayedArray::end(vp)[2L])
+        blk.f <- f.int[col.rng]
+        if (base::inherits(blk, "sparseMatrix")) {
+          blk <- .canonicalize_sparse_dgC(blk, na.policy = na.policy)
+          G.b <- Matrix::sparseMatrix(
+            i = base::seq_along(blk.f), j = blk.f, x = 1,
+            dims = base::c(base::length(blk.f), n.grp)
+          )
+          pb <- pb + base::as.matrix(blk %*% G.b)
+        } else {
+          blk.m <- base::as.matrix(blk)
+          bad <- !base::is.finite(blk.m)
+          if (base::any(bad)) {
+            if (na.policy == "error") base::stop("DelayedArray block contains NA/non-finite entries")
+            blk.m[bad] <- 0
+          }
+          for (k in base::unique(blk.f)) {
+            pb[, k] <- pb[, k] + base::rowSums(blk.m[, blk.f == k, drop = FALSE])
+          }
+        }
+      }
+    } else if (base::inherits(sub.mat, "sparseMatrix") && base::requireNamespace("Matrix", quietly = TRUE)) {
+      sm <- .canonicalize_sparse_dgC(sub.mat, na.policy = na.policy)
       G <- Matrix::sparseMatrix(
-        i = base::seq_len(base::ncol(sub.mat)),
+        i = base::seq_len(base::ncol(sm)),
         j = base::as.integer(f.sub),
         x = 1,
-        dims = base::c(base::ncol(sub.mat), base::length(keep.names))
+        dims = base::c(base::ncol(sm), n.grp)
       )
-      pb <- base::as.matrix(sub.mat %*% G)
+      pb <- base::as.matrix(sm %*% G)
     } else {
       dm <- base::as.matrix(sub.mat)
-      pb <- base::matrix(0, nrow = base::nrow(dm), ncol = base::length(keep.names))
+      bad <- !base::is.finite(dm)
+      if (base::any(bad)) {
+        if (na.policy == "error") {
+          base::stop("Expression matrix contains ", base::sum(bad), " NA/non-finite entries (na.policy = 'error')")
+        }
+        dm[bad] <- 0
+      }
+      pb <- base::matrix(0, nrow = n.feat, ncol = n.grp)
       idx.by <- base::split(base::seq_len(base::ncol(dm)), f.sub)
       for (k in base::seq_along(keep.names)) {
-        pb[, k] <- base::rowSums(dm[, idx.by[[k]], drop = FALSE], na.rm = TRUE)
+        pb[, k] <- base::rowSums(dm[, idx.by[[k]], drop = FALSE])
       }
     }
     base::rownames(pb) <- base::rownames(sub.mat)
@@ -171,4 +335,124 @@ pseudobulk_aggregate <- function(
     }
   }
   out
+}
+
+#' Convert a noisyR counts result into an annotated SingleCellExperiment
+#' @description Maps a \code{noisyr_counts_result} (and original counts matrix) into
+#' the standard Bioconductor \code{SingleCellExperiment} layout: raw counts in
+#' \code{assays(sce)[["counts"]]}, feature eligibility mask in
+#' \code{rowData(sce)$noisyr_pass}, per-sample thresholds and status in
+#' \code{colData(sce)}, and fit parameters/provenance in \code{metadata(sce)$noisyr}.
+#' @param counts.res a \code{noisyr_counts_result} object from
+#' \code{\link{noisyr_counts}(..., return.details = TRUE)}
+#' @param raw.counts optional original genes-by-samples count matrix (defaults to
+#' \code{counts.res$summary$expression.matrix} or \code{counts.res$denoised})
+#' @param col.data optional sample metadata \code{data.frame} aligned by rownames to
+#' \code{colnames(raw.counts)}
+#' @return A \code{SingleCellExperiment} object preserving raw counts and noisyR annotations.
+#' @seealso \code{\link{noisyr_counts}}, \code{\link{export_noisyr_anndata}}
+#' @export
+as_noisyr_sce <- function(counts.res, raw.counts = NULL, col.data = NULL) {
+  if (!base::inherits(counts.res, "noisyr_counts_result")) {
+    base::stop("counts.res must be a noisyr_counts_result object")
+  }
+  if (!base::requireNamespace("SingleCellExperiment", quietly = TRUE) ||
+      !base::requireNamespace("SummarizedExperiment", quietly = TRUE) ||
+      !base::requireNamespace("S4Vectors", quietly = TRUE)) {
+    base::stop("Packages 'SingleCellExperiment', 'SummarizedExperiment', and 'S4Vectors' are required")
+  }
+  mat <- raw.counts
+  if (base::is.null(mat)) {
+    mat <- if (!base::is.null(counts.res$summary$expression.matrix)) {
+      counts.res$summary$expression.matrix
+    } else {
+      counts.res$denoised
+    }
+  }
+  if (base::nrow(mat) != base::length(counts.res$feature_mask)) {
+    base::stop("nrow(raw.counts) must match length(counts.res$feature_mask)")
+  }
+  rd <- S4Vectors::DataFrame(
+    noisyr_pass = base::as.logical(counts.res$feature_mask),
+    row.names = base::rownames(mat)
+  )
+  cd <- S4Vectors::DataFrame(row.names = base::colnames(mat))
+  if (!base::is.null(col.data)) {
+    col.data <- base::as.data.frame(col.data)
+    if (!base::is.null(base::rownames(col.data)) && !base::is.null(base::colnames(mat))) {
+      if (!base::setequal(base::rownames(col.data), base::colnames(mat))) {
+        base::stop("col.data rownames do not match colnames(raw.counts)")
+      }
+      col.data <- col.data[base::colnames(mat), , drop = FALSE]
+    } else if (base::nrow(col.data) != base::ncol(mat)) {
+      base::stop("nrow(col.data) must match ncol(raw.counts)")
+    }
+    cd <- S4Vectors::DataFrame(col.data, row.names = base::colnames(mat))
+  }
+  if (base::is.numeric(counts.res$thresholds) && base::length(counts.res$thresholds) == base::ncol(mat)) {
+    cd$noisyr_threshold <- base::as.numeric(counts.res$thresholds)
+  }
+  sce <- SingleCellExperiment::SingleCellExperiment(
+    assays = base::list(counts = mat),
+    rowData = rd,
+    colData = cd
+  )
+  S4Vectors::metadata(sce)$noisyr <- base::list(
+    schema_version = "1.0",
+    mode = counts.res$mode,
+    method.chosen = counts.res$method.chosen,
+    similarity.threshold = counts.res$similarity.threshold,
+    thresholds = counts.res$thresholds,
+    n_features_in = counts.res$n_features_in,
+    n_features_eligible = counts.res$n_features_kept,
+    status = counts.res$status
+  )
+  sce
+}
+
+#' Export a noisyR-annotated SingleCellExperiment to AnnData (.h5ad)
+#' @description Writes a \code{SingleCellExperiment} (or \code{noisyr_counts_result}
+#' converted via \code{\link{as_noisyr_sce}}) to an AnnData \code{.h5ad} file using
+#' the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw counts to
+#' \code{X}/\code{layers["counts"]}, feature masks to \code{var}, sample metadata to
+#' \code{obs}, and noisyR provenance to \code{uns}.
+#' @param x a \code{SingleCellExperiment} or \code{noisyr_counts_result}
+#' @param file output \code{.h5ad} file path
+#' @param backend \code{"auto"} (prefer \pkg{anndataR}, fallback \pkg{zellkonverter}),
+#' \code{"anndataR"}, or \code{"zellkonverter"}
+#' @param raw.counts optional raw counts matrix when \code{x} is a \code{noisyr_counts_result}
+#' @return Invisibly returns \code{file}.
+#' @seealso \code{\link{as_noisyr_sce}}
+#' @export
+export_noisyr_anndata <- function(
+  x,
+  file,
+  backend = c("auto", "anndataR", "zellkonverter"),
+  raw.counts = NULL
+) {
+  backend <- base::match.arg(backend)
+  sce <- if (base::inherits(x, "noisyr_counts_result")) {
+    as_noisyr_sce(x, raw.counts = raw.counts)
+  } else if (base::inherits(x, "SingleCellExperiment")) {
+    x
+  } else {
+    base::stop("x must be a SingleCellExperiment or noisyr_counts_result")
+  }
+  use.ar <- (backend == "anndataR") ||
+    (backend == "auto" && base::requireNamespace("anndataR", quietly = TRUE))
+  if (use.ar) {
+    if (!base::requireNamespace("anndataR", quietly = TRUE)) {
+      base::stop("Package 'anndataR' is not installed")
+    }
+    from_sce <- base::getExportedValue("anndataR", "from_SingleCellExperiment")
+    ad <- from_sce(sce)
+    ad$write_h5ad(file)
+    return(base::invisible(file))
+  }
+  if (!base::requireNamespace("zellkonverter", quietly = TRUE)) {
+    base::stop("Install either 'anndataR' or 'zellkonverter' to export AnnData (.h5ad) files")
+  }
+  write_h5 <- base::getExportedValue("zellkonverter", "writeH5AD")
+  write_h5(sce, file = file)
+  base::invisible(file)
 }

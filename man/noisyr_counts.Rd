@@ -15,13 +15,23 @@ noisyr_counts(
   group.by = NULL,
   min.cells = 10L,
   return.details = FALSE,
-  ...
+  ...,
+  filter.only = FALSE,
+  output = c("adjust", "filter", "diagnostic"),
+  condition = NULL,
+  threshold.scope = c("pooled", "within_condition"),
+  min.replicates = 1L,
+  layer = NULL,
+  layer.policy = c("error", "join"),
+  na.policy = c("zero", "error"),
+  metadata.key = "noisyr",
+  rowdata.col = "noisyr_pass"
 )
 }
 \arguments{
 \item{expression.matrix}{numeric matrix, \code{data.frame}, sparse
-\code{Matrix}, \code{SummarizedExperiment}, \code{SingleCellExperiment}, or
-\code{Seurat} object}
+\code{Matrix}, \code{DelayedMatrix}, \code{SummarizedExperiment},
+\code{SingleCellExperiment}, or \code{Seurat} object}
 
 \item{n.elements.per.window}{number of elements per sliding window passed to
 \code{\link{calculate_expression_similarity_counts}}; default 10\% of rows}
@@ -31,10 +41,9 @@ noisyr_counts(
 
 \item{similarity.threshold, method.chosen}{parameters passed to
 \code{\link{calculate_noise_threshold}}; if vectors, selects the combination
-minimising threshold coefficient of variation across samples}
+minimising threshold coefficient of variation across valid samples}
 
-\item{assay}{assay/layer name to extract when \code{expression.matrix} is a
-\code{SummarizedExperiment}/\code{SingleCellExperiment}/\code{Seurat} object;
+\item{assay}{assay name to extract from Bioconductor/Seurat containers;
 default \code{"counts"}}
 
 \item{sample.id}{optional biological sample/donor vector (or metadata column
@@ -47,33 +56,65 @@ name) for per-group pseudobulk threshold estimation (requires \code{sample.id})}
 \item{min.cells}{minimum cells per pseudobulk sample when \code{sample.id} is
 provided; default \code{10L}}
 
-\item{return.details}{logical; if \code{FALSE} (default), returns the denoised
-matrix (or annotated container for Bioconductor inputs); if \code{TRUE},
-returns a structured \code{noisyr_counts_result} object containing
-\code{denoised}, \code{feature_mask}, \code{thresholds}, \code{summary}, and
-\code{curves}}
+\item{return.details}{logical; if \code{TRUE}, returns a structured
+\code{noisyr_counts_result} object (automatically \code{TRUE} when
+\code{output = "diagnostic"})}
 
-\item{...}{additional arguments passed to individual pipeline steps}
+\item{...}{additional named arguments routed cleanly to individual pipeline steps}
+
+\item{filter.only}{logical; shortcut equivalent to \code{output = "filter"}
+(preserves raw counts untouched); default \code{FALSE}}
+
+\item{output}{explicit output contract: \code{"adjust"} (default), \code{"filter"}
+(unmodified retained raw counts), or \code{"diagnostic"} (structured
+\code{noisyr_counts_result})}
+
+\item{condition}{optional sample condition vector (or \code{colData}/\code{meta.data}
+column name) for \code{threshold.scope = "within_condition"}}
+
+\item{threshold.scope}{\code{"pooled"} (default, all samples together) or
+\code{"within_condition"} (estimates thresholds separately inside each biological
+condition and retains features eligible in \code{>= 1} condition)}
+
+\item{min.replicates}{minimum valid samples (within pooled or within a condition)
+required to retain a feature; default \code{1L}}
+
+\item{layer}{optional explicit \code{Seurat} v5 layer name}
+
+\item{layer.policy}{split-layer handling for \code{Seurat} v5: \code{"error"}
+(default) or \code{"join"}}
+
+\item{na.policy}{missing/non-finite handling across dense, sparse, and delayed
+inputs: \code{"zero"} (default) or \code{"error"}}
+
+\item{metadata.key}{metadata slot name when annotating \code{SummarizedExperiment};
+default \code{"noisyr"}}
+
+\item{rowdata.col}{\code{rowData} column name when annotating
+\code{SummarizedExperiment}; default \code{"noisyr_pass"}}
 }
 \value{
-For plain matrices with \code{return.details = FALSE}, the denoised
-expression matrix. For \code{return.details = TRUE}, a
-\code{noisyr_counts_result} object. For \code{SummarizedExperiment} /
-\code{SingleCellExperiment} with \code{return.details = FALSE}, the input
-container annotated with \code{rowData(x)$noisyr_pass} and
-\code{metadata(x)$noisyr}.
+For plain matrices with \code{return.details = FALSE}, the denoised/filtered
+expression matrix. For \code{return.details = TRUE} or \code{output = "diagnostic"},
+a \code{noisyr_counts_result} object. For \code{SummarizedExperiment} /
+\code{SingleCellExperiment} with \code{return.details = FALSE}, the input container
+annotated in \code{rowData} and \code{metadata} with previous history preserved.
 }
 \description{
 Runs the count-matrix denoising pipeline (similarity calculation,
 noise threshold estimation, and feature/matrix denoising). Accepts plain
-numeric matrices, \code{data.frame}s, sparse \code{Matrix} (\code{dgCMatrix}),
-\code{SummarizedExperiment}, \code{SingleCellExperiment} (including
-\code{SpatialExperiment}), and \code{Seurat} objects.
+numeric matrices, \code{data.frame}s, sparse \code{Matrix} (\code{dgCMatrix},
+\code{dsCMatrix}, etc.), \code{DelayedMatrix}, \code{SummarizedExperiment},
+\code{SingleCellExperiment} (including \code{SpatialExperiment}), and
+\code{Seurat} v4/v5 objects.
 
-For single-cell or spatial datasets, supply \code{sample.id} (and optionally
-\code{group.by}) to evaluate noise thresholds on donor/sample pseudobulks via
-\code{\link{pseudobulk_aggregate}} while returning raw-count feature masks
-and preserving the original container untouched.
+Supports three explicit output modes via \code{output}: \code{"adjust"}
+(default historical behaviour, or raw-count filtering when \code{filter.only = TRUE}),
+\code{"filter"} (raw-count filtering recommended before edgeR/DESeq2/pseudobulk DE),
+and \code{"diagnostic"} (returns full \code{noisyr_counts_result} with masks,
+thresholds, sample statuses, and curves). Supports condition-aware filtering
+(\code{condition}, \code{threshold.scope = "within_condition"}, \code{min.replicates})
+so genuine condition-exclusive genes are retained without pooled-sample penalisation.
 }
 \examples{
 noisyr_counts(

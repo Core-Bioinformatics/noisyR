@@ -9,13 +9,16 @@ Authors@R: c(
             person("Elze", "Lauzikaite", email = "el523@cam.ac.uk", role = "ctb")
             )
 Maintainer: Ilias Moutsopoulos <im383@cam.ac.uk>
-Description: Quantifies and removes technical noise from high-throughput
-        sequencing data and inferred gene regulatory networks. Three approaches
-        are provided: count-matrix expression (supporting dense, sparse,
-        pseudobulk, and Bioconductor/Seurat containers), SAMv1 CIGAR-aware BAM
-        transcript profiles, and calibrated top-set overlap denoising for
-        weighted/signed GRN adjacency networks across independent replicates.
-        Includes an interactive Shiny app and tools to assess output stability.
+Description: Estimates the reproducible component of high-throughput
+        sequencing expression profiles and inferred gene regulatory networks
+        with explicit statistical calibration and experimental-design awareness.
+        Three approaches are provided: count-matrix expression (supporting dense,
+        sparse, DelayedArray, pseudobulk, condition-aware filtering, and
+        Bioconductor/Seurat containers), SAMv1 CIGAR-aware BAM transcript
+        profiles with atomic output staging, and geometric-grid top-set overlap
+        denoising for weighted, signed, and multi-omic GRNs across independent
+        replicates with exact discrete hypergeometric calibration and
+        degree-conditioned null models. Includes an interactive Shiny app.
 Depends: R (>= 4.1.0)
 Imports: 
     methods,
@@ -34,6 +37,7 @@ Imports:
     parallel
 Suggests: 
     Matrix,
+    DelayedArray,
     SummarizedExperiment,
     SingleCellExperiment,
     SeuratObject,

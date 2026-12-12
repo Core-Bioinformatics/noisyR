@@ -155,11 +155,23 @@ test_that("remove_noise_from_bams writes zero records on empty retention and nev
   expect_equal(length(keys), length(unique(keys)))
   expect_gt(length(keys), 0L)
 
-  # 4. Duplicate destination paths are rejected
+  # 4. Duplicate destination paths, input/output collisions, and overwrite protection (T1)
   expect_error(suppressMessages(remove_noise_from_bams(
     bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
     destination.files = c(out_adj[1], out_adj[1])
   )), "duplicate paths")
+  expect_error(suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
+    destination.files = c(b2, file.path(tmp_dir, "safe_out.bam"))
+  )), "collides with input BAM")
+  expect_error(suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
+    destination.files = out_adj, overwrite = FALSE
+  )), "already exist")
+  expect_no_error(suppressMessages(remove_noise_from_bams(
+    bams = c(b1, b2), genes = genes, expression = expr, noise.thresholds = c(10, 10),
+    unique.only = FALSE, destination.files = out_adj, overwrite = TRUE
+  )))
 })
 
 test_that("T16 reduced-region scanning matches calculate_expression_profile on overlapping and nested exons", {
@@ -184,4 +196,48 @@ test_that("T16 reduced-region scanning matches calculate_expression_profile on o
     bams = bams, genes = genes, mapq.unique = c(0, 99), write.bams = FALSE
   ))
   expect_true(is.list(nt_res) && all(c("genes.filtered", "noise.thresholds", "expression.summary") %in% names(nt_res)))
+})
+
+test_that("Wave 4 transcript/CIGAR hardening: deletions policy, malformed CIGARs, MAPQ zero-read guard, T3 & T4", {
+  # C3: D deletions excluded from sequenced-base coverage by default, included when include.deletions = TRUE
+  rc_def <- noisyr:::.coverage_from_cigar(1L, "2M3D2M", 4L, 1L, 7L, include.deletions = FALSE)
+  expect_equal(rc_def$coverage, c(1, 1, 0, 0, 0, 1, 1))
+  rc_del <- noisyr:::.coverage_from_cigar(1L, "2M3D2M", 4L, 1L, 7L, include.deletions = TRUE)
+  expect_equal(rc_del$coverage, c(1, 1, 1, 1, 1, 1, 1))
+  expect_false(noisyr:::.cigar_overlaps_sorted(1L, "2M3D2M", 4L, 3L, 5L, include.deletions = FALSE))
+  expect_true(noisyr:::.cigar_overlaps_sorted(1L, "2M3D2M", 4L, 3L, 5L, include.deletions = TRUE))
+
+  # C2/C3: Malformed and overflowing CIGAR strings raise clean errors (no silent acceptance or UB)
+  expect_error(noisyr:::.coverage_from_cigar(1L, "2M3Z2M", 4L, 1L, 7L), "Malformed CIGAR")
+  expect_error(noisyr:::.coverage_from_cigar(1L, "2M3", 4L, 1L, 7L), "Malformed CIGAR")
+  expect_error(noisyr:::.coverage_from_cigar(1L, "99999999999999999999M", 4L, 1L, 7L), "overflows")
+
+  # T4: Named noise.thresholds align by sample name, NOT column position
+  genes2 <- data.frame(gene_id = c("g1", "g2"), seqid = "chr1", start = c(1L, 50L), end = c(30L, 80L))
+  expr_ba <- matrix(c(3, 0, 0, 0), nrow = 2, ncol = 2, dimnames = list(c("g1", "g2"), c("B", "A")))
+  kept_ba <- suppressMessages(filter_genes_transcript(genes2, expr_ba, c(A = 10, B = 2), "gene"))
+  expect_equal(kept_ba$gene_id, "g1")
+
+  skip_if_not_installed("Rsamtools")
+  bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
+  genes_ex <- data.frame(id = 1:2, gene_id = c("gene1", "gene2"),
+                         seqid = c("seq1", "seq2"), start = c(1L, 1L), end = c(1600L, 1600L))
+
+  # T2: All-zero BAM under wrong MAPQ warns with observed MAPQ, returns NA thresholds, retains 0 features
+  expect_warning(
+    nt_zero <- suppressMessages(noisyr_transcript(
+      bams = bams, genes = genes_ex, mapq.unique = 255, write.bams = FALSE
+    )),
+    "Zero reads passed MAPQ"
+  )
+  expect_true(all(is.na(nt_zero$noise.thresholds)))
+  expect_equal(nrow(nt_zero$genes.filtered), 0L)
+  expect_equal(nt_zero$status, "insufficient_evidence")
+
+  # T3: Passing explicit expression.matrix with write.bams = FALSE works without duplicate-argument crash
+  e_ext <- matrix(c(100, 200, 120, 220), nrow = 2, ncol = 2, dimnames = list(c("gene1", "gene2"), c("S1", "S2")))
+  nt_ext <- suppressMessages(noisyr_transcript(
+    bams = bams, genes = genes_ex, expression.matrix = e_ext, mapq.unique = 99, write.bams = FALSE
+  ))
+  expect_true(is.list(nt_ext) && nrow(nt_ext$genes.filtered) >= 1L)
 })

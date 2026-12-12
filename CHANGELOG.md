@@ -6,6 +6,106 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
 
 ## Unreleased (`v2` — `2.0.0.9000`)
 
+### Wave 4 — Statistical Calibration, Data Integrity, Scalability & 2027 Interop
+- **Exact Discrete GRN Calibration, Degree-Conditioned Nulls & Change-Point Selection (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Rebuilt `noisyr_topset_overlap_c` with cancellation-free exact discrete
+    upper-tail p-values (`phyper`/`dhyper` and exact discrete convolution for
+    unsigned and signed overlaps), exact signed multivariate-hypergeometric
+    variance, and compact `uint16_t` target scratch (50% native memory reduction).
+  - Replaced the heuristic cutoff scan with global Bonferroni FWER gating
+    (`alpha = 0.05`, optional `calibration = "permutation"`), strict majority
+    replicate confirmation (`floor(R/2) + 1`), exact Shell-CUSUM change-point
+    selection (fixing the two-failing-shell bypass, gating adjacent interpolation
+    on significance, and capping strictly at observed `active.counts`), optional
+    `selection.rule = "lcb"`, `k.ci` bounds, and `global.p.value`.
+    - Across **22,000 independent null trials** (2,000 trials × 11 unsigned &
+      signed cells covering `N = 100, 1,000, 10,000`, `R = 2, 3, 4`, and signed
+      `p+ = 0.5, 0.9`), empirical FWER dropped from `5.7%–25.5%` to **`0.0000`**
+      (`0/2,000`, 95% CI `[0.0000, 0.0018]`) for both fixed `0.30` and `"auto"`.
+  - Added **`null.model = c("exchangeable", "within_target", "within_regulator",
+    "degree_preserving")`** backed by C99 `noisyr_topset_stratified_c` and an
+    exact $O((n_r + n_t)\log(n_r + n_t))$ capped Sinkhorn-Knopp degree solver
+    supporting both directed bipartite and symmetric undirected graphs (rejecting
+    directed strata nulls on undirected inputs):
+    - Hot-target nulls (`40x40` 5 hot at `20x`, `50x50` 10 hot at `15x`, 30 trials
+      each): cuts false-positive rate from `100%` (`median K = 174 / 383`) down
+      to **`0.0%` (`0/30, max K = 0`)**.
+    - Planted signal (`60` true edges) + 5 hot targets (`10x`): raises `F1` from
+      `0.426` (`exchangeable`) to **`0.984`** (`within_target` & `degree_preserving`).
+    - Undirected `CLR G=400` scRNA-seq benchmark: symmetric `degree_preserving`
+      raises `F1` from `0.118` (`K = 9,438`) to **`0.258`** (`K = 2,841`).
+- **Canonical Identity, Exact Streaming Parity & 2027 GRN Workflows (`R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`):**
+  - Added `grn_universe()`, universal truncation-independent geometric grids
+    (`step.min = 5`), `is.truncated` tracking, single `.canonical_edge_endpoints()`
+    canonicalization across dense/sparse/streaming/full-data paths, exact top-$M$
+    censoring parity, cross-chunk duplicate guards (`deduplicate = c("buffer", "exact")`),
+    all-replicate symmetry inference, duplicate-dimname validation, sign-coherent
+    consensus with strict `min.sign.agreement = 0.6` (rejecting unresolved `sign == 0`
+    and legacy `"concordance"` in signed mode), and honest edge diagnostics
+    (`support_n`, `eligible_n`, `rank_median`, `rank_iqr`, `rank_shell_excess`).
+  - Added replayable **`fit_noisyr_adjacency()` -> `select_edges()` ->
+    `apply_edge_selection()`**, multi-omic **`noisyr_adjacency_multiomic()`**
+    (TF-region-gene pathways), and buffered **`split_spatial_blocks()`**.
+  - Updated `read_grn_edges()` with genuine column-projected Arrow Parquet
+    batch streaming (`arrow::Scanner$create(ds, projection = ..., batch_size = ...)`:
+    `2,000,000` rows streamed in `1.02s`, `21` batches `<= 100k`, flat `+43.7 MB`
+    RSS), priority-ordered signed column precedence (`importance_x_rho` > `importance`,
+    `coef_mean` > `coef_abs`), explicit `cols` override, and `keep.extra = TRUE`.
+- **Sparse-Native Regulator QC & Experimental Design (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`, `R/noisyr_adjacency.R`):**
+  - Rebuilt `calculate_regulator_reproducibility()` with genuine self-coordinate
+    exclusion (fixing `matrix(1, 2, 2)` artifact), general `dgCMatrix`
+    canonicalization (fixing `dsCMatrix` miscount), robust per-target
+    `(x - median) / MAD` standardisation, sparse-native $O(\text{nnz})$ sufficient
+    statistics + C99 `noisyr_sparse_perm_null_c` exact conditional target-permutation
+    null (Phipson-Smyth finite-sample p-values, never zero), optional
+    `null.method = "cross_regulator"`, explicit `calibration_status` /
+    `n_null_pairs` / `min_attainable_p`, and `allow.uncalibrated = FALSE`:
+    - `250`-trial sparse binary null (`20 x 100 x 2`, 1 target/TF): **`0/250`**
+      (`0.0000`, 95% CI `[0.0000, 0.0146]`, `0` zero p-values vs Wave 3 `16%` FDR).
+    - `20,000 x 20,000 x 5` sparse regulator QC (`B = 200` permutations):
+      **`6.20s`**, peak RSS **`311.2 MB`** (51x lower than Wave 3's `16 GB` `U.list`).
+    - Matched-decoy scRNA-seq benchmark: **AUROC `1.0000`**, `FPR = 0.000`,
+      `TPR = 0.525` (up from `0.450`).
+  - Fixed unseeded parallel RNG duplication in `infer_grn_replicates()` via
+    independent `L'Ecuyer-CMRG` per-fold streams and implemented Stratified
+    GroupKFold when both `groups` and `strata` are passed to `split_cells_for_grn()`.
+- **Expression Denoising, Containers, C99, BAM/GTF & Shiny Hardening:**
+  - **Expression (`R/calculate_noise_threshold*.R`, `R/calculate_expression_similarity_counts.R`, `R/get_methods_correlation_distance.R`, `R/remove_noise_from_matrix.R`, `R/noisyr_counts.R`, `R/optimise_window_length.R`, `R/s3_methods.R`):**
+    exact `pmax(0, 2^x - 1)` Boxplot/density inverse, raw-scale RPM/Quantile
+    threshold inversion, constant/zero-sample isolation (`NA_real_` for failed
+    samples; `count > 0` at threshold `0`), independent density-only dispatch,
+    corrected `tanimoto` (`d`), `ruzicka` (`s`), and `kulczynski_s` (`s`)
+    classifications verified empirically across all 46 `philentropy` metrics,
+    bounded `distance.transform = c("bounded", "reciprocal", "exp")` default
+    (`1 / (1 + d)`), `output = c("adjust", "filter", "diagnostic")`, condition-aware
+    `within_condition` filtering + `min.replicates`, headless-safe `make.plot =
+    interactive()`, clean `...` routing, and updated S3 methods.
+  - **Containers & Interop (`R/noisyr_containers.R`):** Seurat v5 split-layer
+    `assay`/`layer`/`layer.policy`, strict named `sample.id`/`group.by` alignment,
+    unified sparse `dgCMatrix` `na.policy`, blockwise `DelayedArray` pseudobulk
+    aggregation, `as_noisyr_sce()`, and `export_noisyr_anndata()`.
+  - **C99 & Transcript/BAM/GTF (`src/sliding_cor.c`, `R/calculate_expression_profile.R`, `R/remove_noise_from_bams.R`, `R/filter_genes_transcript.R`, `R/noisyr_transcript.R`, `R/cast_gtf_to_genes.R`):**
+    shift-and-scale + Neumaier compensated `noisyr_sliding_pearson_c`, exact
+    zero-distance associativity in `noisyr_sliding_dist_c`, checked SAMv1 CIGAR
+    parser `cigar_next_op()` with `int64_t` overflow guards, strict op validation,
+    `include.deletions = FALSE` default, $O(B(\log E + \text{hits}))$ sorted-interval
+    exon sweep, `R_CheckUserInterrupt()` across all coverage/CIGAR/permutation C
+    loops, BAM input/output collision rejection + atomic staging + `.sorted.bam`
+    safe indexing + zero-read MAPQ warning + named sample-threshold alignment +
+    `expression.matrix` capture, and chunked `##FASTA`-stopping GTF/GFF3 decoding.
+  - **Shiny & Compatibility (`inst/shiny/noisyR_app/app.R`, `R/run_noisyr_app.R`):**
+    replaced invalid CSV-guard regex with exact first-character prefix check
+    covering data/rownames/headers, added generation-counter stale-state
+    invalidation + valid-domain boundary banners + faithful `fit_noisyr_adjacency()`
+    script export + `shinyOptions()` restoration on exit, and restored historical
+    positional argument order across all updated functions.
+  - **Validation & Docs:** `GENIE3-RF G=400` `F1 = 0.522` (`within_target` `0.526`),
+    `Ridge G=400` `F1 = 0.571` (`18.4x` independent Perturb-seq enrichment),
+    `Ridge G=1500` `F1 = 0.625`, `C1` `F1 = 0.921–0.959`, `C2` `F1 = 0.927–0.971`,
+    executable GRN vignette asserting exact in-memory == streaming parity, removed
+    stale tracked HTML vignette, and **449 / 449 passing `testthat` assertions**
+    (`0` failures, `0` warnings, `0` skips).
+
 ### Fresh-Eyes Audit Remediation & 2027 Modernization (`v2` Wave 3)
 - **Redesigned GRN Adjacency Engine (`src/sliding_cor.c`, `R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`):**
   - Added C99 `noisyr_topset_overlap_c` implementing geometric-$K$ local-shell and

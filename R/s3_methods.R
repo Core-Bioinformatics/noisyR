@@ -1,9 +1,12 @@
 #' S3 print, summary, and plot methods for noisyR v2 result objects
 #' @description Concise console printing, diagnostic summaries, and \pkg{ggplot2}
-#' visualisations for \code{noisyr_adjacency_result}, \code{noisyr_counts_result},
-#' and \code{noisyr_grn_replicates} objects.
+#' visualisations for \code{noisyr_adjacency_result}, \code{noisyr_adjacency_fit},
+#' \code{noisyr_multiomic_result}, \code{noisyr_counts_result}, and
+#' \code{noisyr_grn_replicates} objects.
 #' @param x,object a noisyR result object
-#' @param ... additional arguments (currently unused)
+#' @param group optional group name/index for \code{plot.noisyr_counts_result()}
+#' when \code{x} contains grouped pseudobulk or within-condition fits
+#' @param ... additional arguments forwarded to plotting helpers where applicable
 #' @return Invisibly returns \code{x} (for \code{print}), a diagnostic summary
 #' list (for \code{summary}), or a \code{ggplot} object (for \code{plot}).
 #' @name noisyr_s3_methods
@@ -17,12 +20,17 @@ print.noisyr_adjacency_result <- function(x, ...) {
   base::cat(base::sprintf("  Selected edges:  %s (per-rep: %s)\n",
                           base::format(x$n.edges, big.mark = ","),
                           base::paste(base::as.integer(x$n.ge), collapse = ", ")))
+  if (!base::is.null(x$global.p.value) && base::is.finite(x$global.p.value)) {
+    base::cat(base::sprintf("  Global p-value:  %.3g\n", x$global.p.value))
+  }
   if (!base::is.null(x$edges)) {
-    base::cat(base::sprintf("  Universe (n):    %s | Replicates: %d | Mode: %s (%s)\n",
+    nm <- if (!base::is.null(x$curves$null.model)) x$curves$null.model else "exchangeable"
+    base::cat(base::sprintf("  Universe (n):    %s | Replicates: %d | Mode: %s (%s) | Null: %s\n",
                             base::format(x$edges$n, big.mark = ","),
                             x$edges$n.rep,
                             if (!base::is.null(x$edges$weight.mode)) x$edges$weight.mode else "magnitude",
-                            if (base::isTRUE(x$edges$symmetric)) "undirected" else "directed"))
+                            if (base::isTRUE(x$edges$symmetric)) "undirected" else "directed",
+                            nm))
     base::cat(base::sprintf("  Max top Jaccard: %.3f\n", x$edges$max.top.jaccard))
   }
   if (!base::is.null(x$peak.reproducibility)) {
@@ -41,6 +49,8 @@ summary.noisyr_adjacency_result <- function(object, ...) {
     status = object$status,
     n.edges = object$n.edges,
     n.ge = object$n.ge,
+    k.ci = object$k.ci,
+    global.p.value = object$global.p.value,
     weight.threshold = object$weight.threshold,
     peak.reproducibility = object$peak.reproducibility,
     tau.used = object$tau.used,
@@ -48,6 +58,7 @@ summary.noisyr_adjacency_result <- function(object, ...) {
     universe.n = if (!base::is.null(object$edges)) object$edges$n else NA_real_,
     n.rep = if (!base::is.null(object$edges)) object$edges$n.rep else NA_integer_,
     weight.mode = if (!base::is.null(object$edges)) object$edges$weight.mode else NA_character_,
+    null.model = if (!base::is.null(object$curves$null.model)) object$curves$null.model else NA_character_,
     symmetric = if (!base::is.null(object$edges)) object$edges$symmetric else NA
   )
   base::print(object)
@@ -76,9 +87,10 @@ plot.noisyr_adjacency_result <- function(x, ...) {
       ggplot2::scale_x_log10() +
       ggplot2::theme_minimal() +
       ggplot2::labs(
-        title = base::sprintf("GRN top-set reproducibility (%s, K = %s)",
+        title = base::sprintf("GRN top-set reproducibility (%s, K = %s, null = %s)",
                               if (!base::is.null(x$status)) x$status else "ok",
-                              base::format(x$n.edges, big.mark = ",")),
+                              base::format(x$n.edges, big.mark = ","),
+                              if (!base::is.null(curves$null.model)) curves$null.model else "exchangeable"),
         x = "Top-K edges (log10 scale)",
         y = if (base::isTRUE(curves$null.adjust)) "Excess overlap above null" else "Top-set overlap"
       )
@@ -101,20 +113,57 @@ plot.noisyr_adjacency_result <- function(x, ...) {
 
 #' @rdname noisyr_s3_methods
 #' @export
+print.noisyr_adjacency_fit <- function(x, ...) {
+  base::cat("<noisyr_adjacency_fit>\n")
+  base::cat(base::sprintf("  Schema version:  %s | noisyR %s\n", x$schema_version, x$provenance$package_version))
+  base::cat(base::sprintf("  Universe (n):    %s | Replicates: %d | Measure: %s\n",
+                          base::format(x$edges$n, big.mark = ","), x$edges$n.rep, x$parameters$similarity.measure))
+  base::cat(base::sprintf("  Null model:      %s | Calibration: %s (global p = %.3g)\n",
+                          x$calibration$null_model, x$calibration$method,
+                          if (base::is.finite(x$calibration$global_p_value)) x$calibration$global_p_value else NA_real_))
+  base::cat(base::sprintf("  Valid K domain:  <= %s (%s)\n",
+                          base::format(x$valid_domain$k_max, big.mark = ","),
+                          if (base::isTRUE(x$valid_domain$is_truncated)) "truncated" else "full"))
+  base::invisible(x)
+}
+
+#' @rdname noisyr_s3_methods
+#' @export
+print.noisyr_multiomic_result <- function(x, ...) {
+  base::cat("<noisyr_multiomic_result>\n")
+  base::print(x$summary)
+  base::invisible(x)
+}
+
+#' @rdname noisyr_s3_methods
+#' @export
 print.noisyr_counts_result <- function(x, ...) {
   base::cat("<noisyr_counts_result>\n")
-  base::cat(base::sprintf("  Mode:     %s\n", if (!base::is.null(x$mode)) x$mode else "matrix"))
-  base::cat(base::sprintf("  Features: %s kept / %s input (%s removed)\n",
-                          base::format(x$n_features_kept, big.mark = ","),
+  base::cat(base::sprintf("  Mode:       %s | Status: %s | Adjusted: %s\n",
+                          if (!base::is.null(x$mode)) x$mode else "matrix",
+                          if (!base::is.null(x$status)) x$status else "ok",
+                          if (base::isTRUE(x$adjusted)) "yes" else "no (raw counts)"))
+  n.elig <- if (!base::is.null(x$n_features_eligible)) x$n_features_eligible else x$n_features_kept
+  n.ret <- if (!base::is.null(x$n_features_returned)) x$n_features_returned else base::nrow(x$denoised)
+  base::cat(base::sprintf("  Features:   %s eligible | %s returned / %s input (%s removed)\n",
+                          base::format(n.elig, big.mark = ","),
+                          base::format(n.ret, big.mark = ","),
                           base::format(x$n_features_in, big.mark = ","),
                           base::format(x$n_features_removed, big.mark = ",")))
   if (!base::is.null(x$method.chosen)) {
-    base::cat(base::sprintf("  Method:   %s (similarity.threshold = %s)\n",
-                            x$method.chosen, base::as.character(x$similarity.threshold)))
+    base::cat(base::sprintf("  Method:     %s (similarity.threshold = %s)\n",
+                            base::paste(x$method.chosen, collapse = ", "),
+                            base::as.character(x$similarity.threshold)))
   }
   if (base::is.numeric(x$thresholds)) {
-    base::cat(base::sprintf("  Thresholds: median = %.2f, range = [%.2f, %.2f]\n",
-                            stats::median(x$thresholds), base::min(x$thresholds), base::max(x$thresholds)))
+    fin <- x$thresholds[base::is.finite(x$thresholds)]
+    if (base::length(fin) > 0L) {
+      base::cat(base::sprintf("  Thresholds: median = %.2f, range = [%.2f, %.2f] (%d/%d valid)\n",
+                              stats::median(fin), base::min(fin), base::max(fin),
+                              base::length(fin), base::length(x$thresholds)))
+    } else {
+      base::cat("  Thresholds: all NA (insufficient evidence)\n")
+    }
   }
   base::invisible(x)
 }
@@ -124,7 +173,8 @@ print.noisyr_counts_result <- function(x, ...) {
 summary.noisyr_counts_result <- function(object, ...) {
   base::print(object)
   base::invisible(object[base::intersect(
-    base::c("mode", "n_features_in", "n_features_kept", "n_features_removed",
+    base::c("mode", "status", "adjusted", "n_features_in", "n_features_eligible",
+            "n_features_kept", "n_features_returned", "n_features_removed",
             "method.chosen", "similarity.threshold", "thresholds"),
     base::names(object)
   )])
@@ -132,12 +182,29 @@ summary.noisyr_counts_result <- function(object, ...) {
 
 #' @rdname noisyr_s3_methods
 #' @export
-plot.noisyr_counts_result <- function(x, ...) {
+plot.noisyr_counts_result <- function(x, group = NULL, ...) {
   if (!base::is.null(x$summary)) {
-    return(noisyr::plot_expression_similarity(x$summary, only.boxplot = TRUE)[[1L]])
+    sim.lbl <- if (!base::is.null(x$similarity.measure) && !base::is.na(x$similarity.measure)) {
+      x$similarity.measure
+    } else if (!base::is.null(base::attr(x$summary, "similarity.measure"))) {
+      base::attr(x$summary, "similarity.measure")
+    } else {
+      "Similarity"
+    }
+    return(noisyr::plot_expression_similarity(x$summary, similarity.name = sim.lbl, only.boxplot = TRUE, ...)[[1L]])
   }
   if (!base::is.null(x$by.group) && base::length(x$by.group) > 0L) {
-    return(plot.noisyr_counts_result(x$by.group[[1L]], ...))
+    if (base::is.null(group)) {
+      if (base::length(x$by.group) > 1L) {
+        base::message("Plotting first group ('", base::names(x$by.group)[1L],
+                      "'); supply group = <name> to select another.")
+      }
+      return(plot.noisyr_counts_result(x$by.group[[1L]], ...))
+    }
+    if (base::is.character(group) && !(group %in% base::names(x$by.group))) {
+      base::stop("Group '", group, "' not found; available groups: ", base::paste(base::names(x$by.group), collapse = ", "))
+    }
+    return(plot.noisyr_counts_result(x$by.group[[group]], ...))
   }
   base::stop("No expression summary available to plot")
 }

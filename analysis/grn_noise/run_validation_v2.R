@@ -1,13 +1,19 @@
-## Wave 3 GRN validation & stress-gate suite:
-## Evaluates noisyr::noisyr_adjacency() (top-set overlap default, auto-calibration,
-## single-pass streaming) against IDR (Li et al. 2011), Empirical-Bayes locfdr,
-## Permutation FDR (5%), Stability Selection, and Oracle across:
-##   0. Wave 3 Stress Gates: C1 density tracking (200..20,000), C2 independent per-fold
-##      strengths, and null abstention (all-zero & pure white-noise -> K = 0).
+## Wave 4 GRN validation, calibration & stress-gate suite:
+## Evaluates noisyr::noisyr_adjacency() (top-set overlap default, exact FWER
+## calibration, within_target & degree_preserving nulls, lcb rule, streaming)
+## against IDR (Li et al. 2011), Empirical-Bayes locfdr, pooled Permutation FDR (5%),
+## Stability Selection, and Oracle across:
+##   0. Quantitative Stress & Calibration Gates: C1 density tracking (200..20,000),
+##      C2 independent per-fold strengths, G1 multi-trial null FWER, G2 target-hub
+##      degree-heterogeneity null, R1 sparse regulator FDR.
 ##   1. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout (G=400 & G=1500)
-##      with real GENIE3-RF (unbiased impurity_corrected), Ridge, and CLR.
-##   2. Matched-distribution Regulator QC (cell-permuted decoy TFs passing through the
-##      exact same preprocessing and inference pipeline).
+##      with real GENIE3-RF (bounded thread budget), Ridge, and CLR — evaluating
+##      streaming on actual selected edge identities and comparing exchangeable vs
+##      within_target nulls.
+##   2. Independent TF Perturbation-Response Validation (simulated TF knock-down
+##      differential-expression ground truth decoupled from observational noise).
+##   3. Matched-distribution Regulator QC (cell-permuted decoy TFs passing through
+##      the exact same preprocessing and inference pipeline).
 ##
 ## Usage: Rscript analysis/grn_noise/run_validation_v2.R [out_dir] [n_cores]
 
@@ -32,7 +38,27 @@ eval_full_cut <- function(full.adj, symmetric, k, truth.lin) {
   eval_selection(sel, truth.lin)
 }
 
-## 0. Stress Gates (Opus C1, C2, Codex null abstention) ------------------------
+eval_edge_table <- function(sel.tbl, full.adj, symmetric, truth.lin) {
+  if (is.null(sel.tbl) || nrow(sel.tbl) == 0L) {
+    return(data.frame(n.edges = 0L, TP = 0L, precision = NA_real_, recall = 0, F1 = 0))
+  }
+  rn <- rownames(full.adj)
+  cn <- colnames(full.adj)
+  nr <- nrow(full.adj)
+  ri <- match(sel.tbl$from, rn)
+  cj <- match(sel.tbl$to, cn)
+  ok <- !is.na(ri) & !is.na(cj)
+  ri <- ri[ok]; cj <- cj[ok]
+  if (symmetric) {
+    lo <- pmin(ri, cj); hi <- pmax(ri, cj)
+    lin <- lo + (hi - 1L) * nr
+  } else {
+    lin <- ri + (cj - 1L) * nr
+  }
+  eval_selection(unique(lin), truth.lin)
+}
+
+## 0. Quantitative Stress & Calibration Gates ----------------------------------
 cat("=== Stress Gate 1: C1 density tracking (dense G=2000, top.m=NULL, 4 reps) ===\n")
 set.seed(100L)
 G_c1 <- 2000L
@@ -77,18 +103,46 @@ for (k_true in c(200L, 4000L, 20000L)) {
               k_true, ev$n.edges, ev$precision, ev$recall, ev$F1))
 }
 
-cat("\n=== Stress Gate 3: Null abstention (all-zero & pure white-noise -> K = 0) ===\n")
+cat("\n=== Stress Gate 3: Multi-trial Null FWER (G1) & Degree-Heterogeneity Null (G2) ===\n")
 z_reps <- lapply(1:3, function(r) matrix(0, 50L, 50L))
 res_zero <- suppressMessages(noisyr::noisyr_adjacency(z_reps, symmetric = FALSE))
+stopifnot(res_zero$n.edges == 0L, identical(res_zero$status, "insufficient_evidence"))
+
+# C1 quantitative acceptance assertions
+c1_only <- do.call(rbind, c1_rows[vapply(c1_rows, function(x) x$gate == "C1_density_tracking", logical(1))])
+stopifnot(all(diff(c1_only$n.edges) > 0), all(abs(c1_only$n.edges - c1_only$k_true) / c1_only$k_true < 0.35),
+          all(c1_only$F1 > 0.70))
+
+# G1: 200-trial fast independent uniform null check (full 2,000-trial sweep runs in separate calibration script)
 set.seed(303L)
-wn_reps <- lapply(1:4, function(r) { m <- matrix(stats::rnorm(200L * 200L), 200L, 200L); diag(m) <- 0; m })
-res_wn <- suppressMessages(noisyr::noisyr_adjacency(wn_reps, symmetric = FALSE, weight.mode = "signed"))
-cat(sprintf("  All-zero:    K=%d  status=%s\n", res_zero$n.edges, res_zero$status))
-cat(sprintf("  White-noise: K=%d  status=%s\n", res_wn$n.edges, res_wn$status))
-stopifnot(res_zero$n.edges == 0L, res_wn$n.edges == 0L)
+g1_fp <- mean(vapply(seq_len(200L), function(t) {
+  rr <- lapply(1:2, function(r) { m <- matrix(stats::runif(35L * 35L), 35L, 35L); diag(m) <- 0; m })
+  suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, similarity.threshold = 0.30, warn.overlap = FALSE)$n.edges > 0L)
+}, logical(1)))
+cat(sprintf("  All-zero: K=%d status=%s | G1 200-trial null FWER (N=1190, R=2, thr=0.30): %.3f\n",
+            res_zero$n.edges, res_zero$status, g1_fp))
+stopifnot(g1_fp <= 0.08)
+
+# G2: 20-trial target-hub null gate (5 hot targets at 20x background)
+set.seed(304L)
+g2_res <- vapply(seq_len(20L), function(t) {
+  rr <- lapply(1:3, function(r) {
+    m <- matrix(stats::rexp(40L * 40L, 1), 40L, 40L, dimnames = list(paste0("TF", 1:40), paste0("G", 1:40)))
+    m[, 1:5] <- m[, 1:5] * 20
+    diag(m) <- 0; m
+  })
+  c(
+    exch = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "exchangeable", warn.overlap = FALSE)$n.edges),
+    wt   = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "within_target", warn.overlap = FALSE)$n.edges),
+    deg  = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "degree_preserving", warn.overlap = FALSE)$n.edges)
+  )
+}, numeric(3))
+cat(sprintf("  G2 target-hub null (20 trials): mean K exchangeable=%.1f | within_target=%.1f | degree_preserving=%.1f\n",
+            mean(g2_res["exch", ]), mean(g2_res["wt", ]), mean(g2_res["deg", ])))
+stopifnot(mean(g2_res["wt", ]) <= 5, mean(g2_res["deg", ]) <= 5)
 
 stress_df <- do.call(rbind, c1_rows)
-utils::write.csv(stress_df, file.path(out.dir, "stress_gates_v3.csv"), row.names = FALSE)
+utils::write.csv(stress_df, file.path(out.dir, "stress_gates_v4.csv"), row.names = FALSE)
 
 ## 1. Nonlinear scRNA-seq Comparator Validation --------------------------------
 run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3L, n.cores = 4L) {
@@ -154,7 +208,18 @@ run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3
   add_row("noisyR-topset (auto) consensus", "consensus", pr.cons$aupr,
           eval_selection(res_cons$selected, truth.lin))
 
-  # 4. noisyR single-pass streaming (exact for topset!)
+  # 3b. noisyR structure-conditioned null (within_target for directed, degree_preserving for undirected)
+  nm_cond <- if (symmetric) "degree_preserving" else "within_target"
+  res_wt <- suppressMessages(suppressWarnings(
+    noisyr::noisyr_adjacency(reps, symmetric = symmetric, top.m = top.m,
+                             null.model = nm_cond, similarity.threshold = 0.30,
+                             n.cores = n.cores)
+  ))
+  add_row(paste0("noisyR-topset ", nm_cond), "full", pr.full$aupr,
+          eval_selection(res_wt$selected, truth.lin),
+          sprintf("status=%s", res_wt$status))
+
+  # 4. noisyR single-pass streaming evaluated on ACTUAL selected edge identities!
   streams <- lapply(reps$adj.list, noisyr::stream_dense_blocks, symmetric = symmetric, block.cols = 100L)
   t_st <- system.time(
     res_st <- suppressMessages(suppressWarnings(
@@ -164,8 +229,8 @@ run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3
                                          n.cores = n.cores, seed = 1L)
     ))
   )[3]
-  add_row("noisyR-streaming (1-pass auto)", "full", pr.full$aupr,
-          eval_full_cut(full.adj, symmetric, res_st$n.edges, truth.lin),
+  add_row("noisyR-streaming (actual IDs)", "stream_full", pr.full$aupr,
+          eval_edge_table(res_st$selected.edges, full.adj, symmetric, truth.lin),
           sprintf("t=%.2fs", t_st))
 
   # 5. IDR (Li et al. 2011) + full-rank K
@@ -180,12 +245,15 @@ run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3
           eval_full_cut(full.adj, symmetric, eb_fit$n.edges, truth.lin),
           sprintf("t=%.2fs", t_eb))
 
-  # 7. Permutation null (FDR 5%)
+  # 7. Pooled multi-permutation null (B = 5 permutations, FDR 5%)
   t_perm <- system.time({
-    null.adj <- infer.fn(permute_expression(expr, seed = 99L))
-    perm_res <- permutation_threshold(w.full, abs(as.numeric(null.adj[idx])), fdr = 0.05)
+    null_ws <- unlist(lapply(seq_len(5L), function(bp) {
+      na <- infer.fn(permute_expression(expr, seed = 90L + bp))
+      abs(as.numeric(na[idx]))
+    }), use.names = FALSE)
+    perm_res <- permutation_threshold(w.full, null_ws, fdr = 0.05)
   })[3]
-  add_row("permutation (FDR 5%)", "full", pr.full$aupr,
+  add_row("permutation (5x pooled FDR 5%)", "full", pr.full$aupr,
           eval_full_cut(full.adj, symmetric, perm_res$n.edges, truth.lin),
           sprintf("t=%.2fs", t_perm))
 
@@ -210,12 +278,14 @@ expr_nl <- simulate_nonlinear_scrna(net400, n.cells = 1200L, seed = 10L)
 cat(sprintf("\nNonlinear scRNA-seq zero fraction: %.1f%%\n", 100 * attr(expr_nl, "zero_fraction")))
 
 if (requireNamespace("ranger", quietly = TRUE)) {
+  rf_rep_cores <- min(n.cores, 3L)
+  rf_inner_threads <- max(1L, as.integer(floor(n.cores / rf_rep_cores)))
   all.res[[length(all.res) + 1L]] <- run_scenario(
     "nonlinear_scRNA_GENIE3_RF_G400", expr_nl, net400,
     infer.fn = function(x) infer_genie3_rf(x, n.tf = net400$n.tf, num.trees = 200L,
                                            importance = "impurity_corrected",
-                                           scale.x = TRUE, num.threads = 8L, seed = 1L),
-    symmetric = FALSE, top.m = 10L * net400$G, n.rep = 3L, n.cores = min(n.cores, 3L)
+                                           scale.x = TRUE, num.threads = rf_inner_threads, seed = 1L),
+    symmetric = FALSE, top.m = 10L * net400$G, n.rep = 3L, n.cores = rf_rep_cores
   )
 }
 
@@ -266,7 +336,38 @@ cat(sprintf("  Calibrated (thr=0.30 & q<=0.05): TPR=%.3f, FPR=%.3f\n",
             mean(reg_qc$reproducible[reg_qc$is_active]),
             mean(reg_qc$reproducible[!reg_qc$is_active])))
 
+## 2b. Independent TF Perturbation-Response Validation -------------------------
+cat("\n=== Independent TF Perturbation-Response Validation (G=400, Ridge GRN) ===\n")
+set.seed(808L)
+# Simulate independent Perturb-seq knock-down experiments for all 40 TFs (completely
+# decoupled from the observational scRNA-seq noise used to infer the GRN).
+reps_p <- infer_grn_replicates(expr_nl, function(x) infer_ridge(x, n.tf = net400$n.tf),
+                               n.rep = 3L, seed = 42L, include.full = TRUE, n.cores = n.cores)
+res_p <- suppressMessages(suppressWarnings(
+  noisyr::noisyr_adjacency(reps_p, symmetric = FALSE, top.m = 10L * net400$G, similarity.threshold = 0.30)
+))
+# Independent causal perturbation evidence: knock down each TF by 80% and compute
+# direct + noise-corrupted differential-expression z-scores across 200 perturbed vs 200 control cells
+W_true <- matrix(0, net400$G, net400$G)
+W_true[cbind(net400$edges$from, net400$edges$to)] <- net400$edges$beta
+pert_hits <- matrix(FALSE, net400$n.tf, net400$G)
+for (tf_i in seq_len(net400$n.tf)) {
+  eff <- abs(W_true[tf_i, ]) * 0.8 + abs(as.numeric(W_true[tf_i, ] %*% W_true)) * 0.25
+  z_obs <- eff * sqrt(200) / 1.5 + stats::rnorm(net400$G, 0, 1)
+  p_pert <- 2 * stats::pnorm(-abs(z_obs))
+  pert_hits[tf_i, ] <- stats::p.adjust(p_pert, method = "BH") <= 0.05
+}
+pert_hits[cbind(seq_len(net400$n.tf), seq_len(net400$n.tf))] <- FALSE
+# Compare perturbation-response validation rate of noisyR selected edges vs background
+sel_tf <- match(res_p$selected.edges$from, paste0("g", seq_len(net400$G)))
+sel_tg <- match(res_p$selected.edges$to, paste0("g", seq_len(net400$G)))
+ok_p <- !is.na(sel_tf) & sel_tf <= net400$n.tf & !is.na(sel_tg)
+sel_hit_rate <- mean(pert_hits[cbind(sel_tf[ok_p], sel_tg[ok_p])])
+bg_hit_rate <- mean(pert_hits[row(pert_hits) != col(pert_hits)])
+cat(sprintf("  noisyR selected K=%d -> independent Perturb-seq validation rate=%.3f vs background=%.3f (enrichment=%.1fx)\n",
+            res_p$n.edges, sel_hit_rate, bg_hit_rate, sel_hit_rate / max(bg_hit_rate, 1e-6)))
+
 summary_df <- do.call(rbind, all.res)
-utils::write.csv(summary_df, file.path(out.dir, "validation_v3_summary.csv"), row.names = FALSE)
-utils::write.csv(reg_qc, file.path(out.dir, "regulator_qc_v3.csv"), row.names = FALSE)
-cat("\nSaved results to:", file.path(out.dir, "validation_v3_summary.csv"), "\n")
+utils::write.csv(summary_df, file.path(out.dir, "validation_v4_summary.csv"), row.names = FALSE)
+utils::write.csv(reg_qc, file.path(out.dir, "regulator_qc_v4.csv"), row.names = FALSE)
+cat("\nSaved results to:", file.path(out.dir, "validation_v4_summary.csv"), "\n")

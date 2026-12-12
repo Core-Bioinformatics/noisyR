@@ -5,6 +5,8 @@
 #' denoising workflow (multi-replicate upload or demo, top-set overlap /
 #' concordance curves, signed weight modes, calibrated \code{K = 0} abstention,
 #' overlap warnings, and reproducible R script export).
+#' Restores both \code{options("shiny.maxRequestSize")} and noisyR
+#' \code{shinyOptions()} cleanly on exit.
 #' Requires the optional packages \pkg{shiny}, \pkg{bslib}, and \pkg{plotly}.
 #' @param max.upload.mb maximum upload size in megabytes for \code{fileInput};
 #' default 100
@@ -36,8 +38,13 @@ run_noisyr_app <- function(max.upload.mb = 100, max.cores = NULL, ...) {
   max.upload.mb <- base::max(5, base::as.numeric(max.upload.mb))
 
   old.opt <- base::getOption("shiny.maxRequestSize")
+  old.cores <- shiny::getShinyOption("noisyr_max_cores")
+  old.mb <- shiny::getShinyOption("noisyr_max_upload_mb")
   base::options(shiny.maxRequestSize = max.upload.mb * 1024^2)
-  base::on.exit(base::options(shiny.maxRequestSize = old.opt), add = TRUE)
+  base::on.exit({
+    base::options(shiny.maxRequestSize = old.opt)
+    shiny::shinyOptions(noisyr_max_cores = old.cores, noisyr_max_upload_mb = old.mb)
+  }, add = TRUE)
 
   shiny::shinyOptions(noisyr_max_cores = max.cores, noisyr_max_upload_mb = max.upload.mb)
   shiny::runApp(app.dir, ...)

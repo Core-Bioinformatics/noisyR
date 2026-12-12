@@ -20,75 +20,103 @@ noisyr_adjacency_streaming(
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE,
-  null.adjust = TRUE,
   weight.mode = c("magnitude", "signed", "positive"),
   z.min = 3,
+  alpha = 0.05,
+  null.model = c("exchangeable", "within_target", "within_regulator",
+    "degree_preserving"),
+  selection.rule = c("shell", "lcb"),
+  min.sign.agreement = 0.6,
   tool = "auto",
-  seed = NULL
+  seed = NULL,
+  deduplicate = c("buffer", "exact")
 )
 }
 \arguments{
-\item{sources}{list of \code{>= 2} stream functions or edge-list file paths}
+\item{sources}{list of \code{>= 2} replicate sources (chunk-iterator functions
+or CSV/TSV/gz/Parquet file paths)}
 
-\item{top.m}{positive integer number of top active edges retained per replicate;
-automatically widened (4x) when \code{adaptive = TRUE}}
+\item{top.m}{positive integer number of top active edges retained per
+replicate; default \code{50000L}}
 
-\item{symmetric}{logical; undirected (\code{TRUE}) or directed (\code{FALSE})}
+\item{symmetric}{logical; \code{TRUE} for undirected, \code{FALSE} for directed}
 
-\item{n.total}{optional total candidate edge universe size \eqn{n}}
+\item{n.total}{optional total candidate edge universe size \eqn{n} or
+\code{\link{grn_universe}} object}
 
 \item{full.adj}{optional full-data adjacency network to threshold at \eqn{K}}
 
-\item{sketch.size}{background reservoir quantile-sketch size; default 10000}
+\item{sketch.size}{background reservoir quantile-sketch size (used only when
+\code{two.pass = TRUE}); default \code{10000L}}
 
-\item{two.pass}{logical; default \code{FALSE} (exact for \code{"topset"}; set
-\code{TRUE} if using legacy sliding-window \code{"concordance"})}
+\item{two.pass}{logical; if \code{TRUE}, performs a second pass to score tail
+edges below a replicate's \code{top.m}; default \code{FALSE}}
 
-\item{adaptive}{logical; automatically widen \code{top.m} if the threshold
-approaches the boundary; default \code{TRUE}}
+\item{adaptive}{logical; automatically widen \code{top.m} (requires replayable
+sources) if the threshold approaches the truncation boundary; default \code{TRUE}}
 
 \item{window.frac}{sliding-window fraction (legacy methods only); default 0.02}
 
 \item{n.step.fraction}{step size fraction (legacy methods only); default 0.05}
 
-\item{similarity.measure}{\code{"topset"} (default), \code{"concordance"}, or
-any metric in \code{\link{get_methods_correlation_distance}}}
+\item{similarity.measure}{\code{"topset"} (default), \code{"concordance"}, or any
+metric in \code{\link{get_methods_correlation_distance}}}
 
-\item{method.chosen}{thresholding method (legacy methods only); default \code{"Boxplot-IQR"}}
+\item{method.chosen}{thresholding method for legacy sliding-window measures;
+default \code{"Boxplot-IQR"}}
 
-\item{similarity.threshold}{minimum excess reproducibility threshold (numeric or
-\code{"auto"}); default 0.3}
+\item{similarity.threshold}{minimum excess reproducibility threshold (numeric in
+\code{[0, 1]}, default 0.3; or \code{"auto"} under \code{"topset"})}
 
-\item{binsize}{log2 bin width (legacy Boxplot methods); default 0.1}
+\item{binsize}{log2 bin width for legacy Boxplot methods; default 0.1}
 
-\item{delta}{log2 rank tolerance (\eqn{c = 2^{\delta}}); default 1}
+\item{delta}{log2 rank-tolerance (\eqn{c = 2^{\delta}}); default 1}
+
+\item{null.adjust}{logical; subtract exact null expectation; default \code{TRUE}}
 
 \item{n.cores}{number of cores on unix-alikes; default 1}
 
-\item{warn.overlap}{logical; warn when top-edge Jaccard > 0.98; default \code{TRUE}}
+\item{warn.overlap}{logical; warn when replicate top-edge Jaccard overlap
+exceeds 0.98; default \code{TRUE}}
 
-\item{null.adjust}{logical; subtract exact analytical independence null; default \code{TRUE}}
+\item{weight.mode}{weight ranking and sign handling: \code{"magnitude"}
+(default), \code{"signed"}, or \code{"positive"}}
 
-\item{weight.mode}{\code{"magnitude"} (default), \code{"signed"}, or \code{"positive"}}
+\item{z.min}{minimum analytical Z-score gate alongside exact FWER calibration; default 3.0}
 
-\item{z.min}{minimum analytical Z-score under \code{"topset"}; default 3.0}
+\item{alpha}{global family-wise error rate level under \code{null.adjust = TRUE}; default 0.05}
 
-\item{tool}{optional external tool schema for file paths; default \code{"auto"}}
+\item{null.model}{statistical null model: \code{"exchangeable"} (default),
+\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
 
-\item{seed}{optional integer seed for reservoir sketch sampling}
+\item{selection.rule}{cutoff estimator: \code{"shell"} (default) or \code{"lcb"}}
+
+\item{min.sign.agreement}{minimum sign agreement fraction in signed mode; default 0.6}
+
+\item{tool}{optional external tool schema passed to \code{\link{read_grn_edges}}
+for file paths; default \code{"auto"}}
+
+\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
+
+\item{deduplicate}{duplicate-handling mode across stream chunks: \code{"buffer"}
+(default bounded-memory contract assuming unique edges per stream while still
+deduplicating edges inside or at the top-\code{top.m} buffer) or \code{"exact"}
+(maintains exact per-replicate cross-chunk deduplication for moderate streams)}
 }
 \value{
-A \code{noisyr_adjacency_result} list.
+A \code{noisyr_adjacency_result} list (with \code{n.passes} diagnostic).
 }
 \description{
 Runs the full \code{\link{noisyr_adjacency}} pipeline on streamed
-replicate sources via \code{\link{prepare_adjacency_edges_streaming}}. Under the
-default \code{similarity.measure = "topset"} with \code{two.pass = FALSE},
-single-pass streaming is mathematically identical to full-matrix computation
-for every \eqn{K \le \text{top.m} / 2^{\delta}} while bounding peak memory to
-the union of per-replicate top-\code{top.m} sets.
+replicate sources via \code{\link{prepare_adjacency_edges_streaming}}. Under
+\code{similarity.measure = "topset"} with a shared candidate universe and
+unique-edge stream contract, single-pass streaming evaluates the exact same
+universal geometric \eqn{K} prefix as in-memory evaluation up to
+\eqn{\lfloor \text{top.m} / 2^{\delta} \rfloor}. Set \code{adaptive = FALSE}
+for single-use non-replayable iterators.
 }
 \seealso{
 \code{\link{prepare_adjacency_edges_streaming}},

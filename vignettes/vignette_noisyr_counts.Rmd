@@ -277,8 +277,11 @@ DE_edgeR <- function(expression.matrix, metadata) {
   if (!requireNamespace("edgeR", quietly = TRUE)) {
     stop("Install Bioconductor package 'edgeR' to run this example.")
   }
-  stopifnot(nrow(metadata) == ncol(expression.matrix),
-            "timepoint" %in% names(metadata))
+  stopifnot("id" %in% names(metadata),
+            "timepoint" %in% names(metadata),
+            setequal(metadata$id, colnames(expression.matrix)))
+  # Strictly align metadata rows to expression.matrix sample columns by ID
+  metadata <- metadata[match(colnames(expression.matrix), metadata$id), , drop = FALSE]
 
   keep <- rowSums(expression.matrix) > 0
   counts.for.de <- expression.matrix[keep, , drop = FALSE]
@@ -299,11 +302,15 @@ metadata <- data.frame(
   id = colnames(expression.matrix),
   timepoint = factor(c("0h", "0h", "12h", "12h"))
 )
-# Preserve raw counts for edgeR by filtering noisy genes only
+# Preserve raw counts for edgeR via noisyR filter mode (compare against edgeR::filterByExpr)
 filtered.counts <- remove_noise_from_matrix(
   expression.matrix, noise.thresholds, filter.only = TRUE
 )
+# Reference standard comparator accounting for library sizes and design:
+design <- stats::model.matrix(~ 0 + timepoint, data = metadata)
+edger.keep <- edgeR::filterByExpr(edgeR::DGEList(counts = expression.matrix), design = design)
 results.raw <- DE_edgeR(expression.matrix, metadata)
+results.filterByExpr <- DE_edgeR(expression.matrix[edger.keep, , drop = FALSE], metadata)
 results.denoised <- DE_edgeR(filtered.counts, metadata)
 ```
 

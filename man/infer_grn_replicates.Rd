@@ -10,18 +10,18 @@ infer_grn_replicates(
   n.rep = 5L,
   by = c("rows", "cols"),
   strata = NULL,
-  groups = NULL,
-  preprocess.fn = NULL,
   seed = NULL,
   include.full = TRUE,
   n.cores = 1L,
-  ...
+  ...,
+  groups = NULL,
+  preprocess.fn = NULL
 )
 }
 \arguments{
-\item{expr}{2D numeric expression matrix, \code{data.frame}, or sparse
-\code{Matrix} (cells x genes when \code{by = "rows"}, or genes x cells when
-\code{by = "cols"})}
+\item{expr}{2D numeric expression matrix, \code{data.frame}, sparse
+\code{Matrix}, or \code{DelayedMatrix} (cells x genes when \code{by = "rows"},
+or genes x cells when \code{by = "cols"})}
 
 \item{infer.fn}{function accepting a subset of \code{expr} (after optional
 \code{preprocess.fn}) as its first argument and returning a weighted adjacency
@@ -34,15 +34,8 @@ network (dense matrix, sparse \code{Matrix}, or edge-list \code{data.frame})}
 \item{strata}{optional stratification vector (e.g. cell types) passed to
 \code{\link{split_cells_for_grn}}}
 
-\item{groups}{optional grouping vector (e.g. donor, sample, or spatial tissue
-block) kept strictly intact inside folds via \code{\link{split_cells_for_grn}}}
-
-\item{preprocess.fn}{optional function \code{function(sub.expr)} applied
-independently inside each fold (and on full data when \code{include.full = TRUE})
-to prevent cross-fold preprocessing leakage (e.g. normalisation, scaling, HVG selection)}
-
 \item{seed}{optional integer seed controlling both fold splitting and deterministic
-per-fold RNG streams (restores caller RNG state on exit)}
+L'Ecuyer-CMRG per-fold RNG streams (restores caller RNG state on exit)}
 
 \item{include.full}{logical; if \code{TRUE} (default), also runs \code{infer.fn}
 on the full dataset and stores it in \code{full.adj}}
@@ -51,19 +44,28 @@ on the full dataset and stores it in \code{full.adj}}
 unix-alikes; default 1}
 
 \item{...}{additional arguments forwarded to \code{infer.fn}}
+
+\item{groups}{optional grouping vector (e.g. donor, sample, or spatial tissue
+block) kept strictly intact inside folds via \code{\link{split_cells_for_grn}}}
+
+\item{preprocess.fn}{optional function \code{function(sub.expr)} applied
+independently inside each fold (and on full data when \code{include.full = TRUE})
+to prevent cross-fold preprocessing leakage}
 }
 \value{
 A list of class \code{noisyr_grn_replicates} with \code{adj.list},
-\code{full.adj}, \code{folds}, \code{n.rep}, \code{by}, \code{groups},
-\code{strata}, and \code{seed}.
+\code{full.adj}, \code{folds}, \code{n.rep}, \code{by}, \code{has.groups},
+\code{has.strata}, and \code{seed}.
 }
 \description{
 Partitions an expression matrix into \code{n.rep} disjoint
 observation folds via \code{\link{split_cells_for_grn}} (supporting whole-donor
-or spatial-block \code{groups} as well as cell-type \code{strata}), optionally
-runs a leak-free \code{preprocess.fn} strictly inside each fold, executes
-\code{infer.fn} with deterministic per-fold RNG streams (identical across serial
-and parallel execution), and optionally infers the full-data network.
+or spatial-block \code{groups} and stratified GroupKFold via \code{strata}),
+optionally runs a leak-free \code{preprocess.fn} strictly inside each fold,
+executes \code{infer.fn} with independent L'Ecuyer-CMRG per-fold RNG
+streams (both seeded and unseeded, guaranteeing identical serial/parallel
+results when seeded and distinct streams when unseeded), and optionally infers
+the full-data network.
 }
 \examples{
 set.seed(1)

@@ -9,13 +9,15 @@ noise_thresholds_from_curves(curves, similarity.threshold = 0.25)
 \arguments{
 \item{curves}{the output of \code{\link{calculate_noise_threshold_curves}}}
 
-\item{similarity.threshold}{similarity (correlation or inverse distance) threshold}
+\item{similarity.threshold}{similarity (correlation or transformed distance) threshold}
 }
 \value{
-A vector of noise thresholds, one per sample, or a single value
-for the density based methods, identical to \code{\link{calculate_noise_threshold}}.
+A numeric vector of raw-scale noise thresholds (or scalar for unnormalised
+density estimation), with \code{NA_real_} for failed/unusable samples.
 }
 \description{
-Fast second part of the noise threshold calculation;
-see \code{\link{calculate_noise_threshold_curves}}.
+Fast second part of the noise threshold calculation; returns
+raw-scale thresholds (exact \eqn{2^x - 1} inverse for Boxplot methods) and
+returns \code{NA_real_} for samples whose curves could not be estimated
+(\code{all.na = TRUE}), rather than silently returning \code{0}.
 }

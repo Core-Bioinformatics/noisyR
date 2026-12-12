@@ -18,12 +18,13 @@ filter_genes_transcript(
 
 \item{expression.matrix}{the expression matrix (exon-level or gene-level with gene IDs in rownames)}
 
-\item{noise.thresholds}{a vector of expression thresholds by sample (or scalar fixed threshold)}
+\item{noise.thresholds}{a vector of expression thresholds by sample (or scalar fixed threshold;
+aligned by name when named)}
 
 \item{filter.by}{Either \code{"gene"} (default) or \code{"exon"}; if \code{filter.by = "gene"},
 a gene is retained if at least one of its exons (or its gene-level count) is above the noise
-threshold in at least one sample; if \code{filter.by = "exon"}, each exon is filtered individually
-(requires an exon-level expression matrix aligned 1-to-1 with \code{genes})}
+threshold in at least one valid sample; if \code{filter.by = "exon"}, each exon is filtered
+individually (requires an exon-level expression matrix aligned 1-to-1 with \code{genes})}
 
 \item{...}{arguments passed on to other methods}
 }
@@ -35,7 +36,9 @@ This function is used to filter the gene table (usually created with
 \code{\link{cast_gtf_to_genes}}), only keeping genes or exons above the noise thresholds.
 Supports both exon-level expression matrices (1-to-1 with \code{genes} rows) and
 gene-level expression matrices (matched explicitly by \code{rownames(expression.matrix)}
-against \code{genes$gene_id}).
+against \code{genes$gene_id}). Aligns named \code{noise.thresholds} by sample name
+rather than column position, excludes failed (\code{NA}) sample thresholds from voting,
+and requires strictly positive counts (\code{> 0}) when a threshold equals \code{0}.
 }
 \examples{
 bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)

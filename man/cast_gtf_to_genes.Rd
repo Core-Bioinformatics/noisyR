@@ -4,7 +4,14 @@
 \alias{cast_gtf_to_genes}
 \title{Function to extract exon names and positions from a GTF or GFF3 file}
 \usage{
-cast_gtf_to_genes(filename, feature = "exon", att_of_interest = "gene_id", ...)
+cast_gtf_to_genes(
+  filename,
+  feature = "exon",
+  att_of_interest = "gene_id",
+  chunk.lines = 50000L,
+  keep.strand = FALSE,
+  ...
+)
 }
 \arguments{
 \item{filename}{path to the GTF/GFF3 file (plain or \code{.gz})}
@@ -15,15 +22,23 @@ default is \code{"exon"}}
 \item{att_of_interest}{the attribute key to extract from the 9th column of the GTF/GFF3 file;
 default is \code{"gene_id"}}
 
+\item{chunk.lines}{number of lines parsed per chunk; default \code{50000L}}
+
+\item{keep.strand}{logical; if \code{TRUE}, also return \code{strand} column;
+default \code{FALSE} (returns canonical 4-column table \code{gene_id, seqid, start, end})}
+
 \item{...}{arguments passed on to other methods}
 }
 \value{
-A tibble with columns \code{gene_id}, \code{seqid}, \code{start}, and \code{end}.
+A tibble with columns \code{gene_id}, \code{seqid}, \code{start}, and \code{end}
+(plus \code{strand} when \code{keep.strand = TRUE}).
 }
 \description{
 This function is used to extract all exons (or another specified feature)
-and their genomic positions from an input GTF or GFF3 file. Handles gzipped files,
-comment headers, apostrophes in gene attributes, and GFF3 \code{##FASTA} trailers.
+and their genomic positions from an input GTF or GFF3 file. Reads in bounded chunks
+and stops immediately upon encountering a GFF3 \code{##FASTA} section (avoiding
+loading embedded sequences into RAM), handles gzipped files, apostrophes in gene
+attributes, GFF3 percent-encoding, and validates genomic coordinates.
 }
 \examples{
 fl <- system.file("extdata", "example.gtf.gz", package = "Rsamtools", mustWork = TRUE)

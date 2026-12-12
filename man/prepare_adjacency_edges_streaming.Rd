@@ -14,7 +14,8 @@ prepare_adjacency_edges_streaming(
   chunk.rows = 200000L,
   weight.mode = c("magnitude", "signed", "positive"),
   tool = "auto",
-  seed = NULL
+  seed = NULL,
+  deduplicate = c("buffer", "exact")
 )
 }
 \arguments{
@@ -26,16 +27,16 @@ replicate; default \code{50000L}}
 
 \item{symmetric}{logical; \code{TRUE} for undirected, \code{FALSE} for directed}
 
-\item{n.total}{optional total candidate edge universe size \eqn{n}}
+\item{n.total}{optional total candidate edge universe size \eqn{n} or
+\code{\link{grn_universe}} object}
 
-\item{sketch.size}{background reservoir quantile-sketch size; default \code{10000L}}
+\item{sketch.size}{background reservoir quantile-sketch size (used only when
+\code{two.pass = TRUE}); default \code{10000L}}
 
-\item{two.pass}{logical; if \code{TRUE}, performs a second bounded pass to
-score edges present only in another replicate's top-\code{top.m} (unnecessary
-for \code{similarity.measure = "topset"}, where single-pass \code{FALSE} is
-mathematically exact for all \eqn{K \le \text{top.m} / 2^{\delta}}); default \code{FALSE}}
+\item{two.pass}{logical; if \code{TRUE}, performs a second pass to score tail
+edges below a replicate's \code{top.m}; default \code{FALSE}}
 
-\item{chunk.rows}{lines per chunk for file sources; default \code{200000L}}
+\item{chunk.rows}{lines/rows per chunk for file/Parquet sources; default \code{200000L}}
 
 \item{weight.mode}{weight ranking and sign handling: \code{"magnitude"}
 (default), \code{"signed"}, or \code{"positive"}}
@@ -43,22 +44,26 @@ mathematically exact for all \eqn{K \le \text{top.m} / 2^{\delta}}); default \co
 \item{tool}{optional external tool schema passed to \code{\link{read_grn_edges}}
 for file paths; default \code{"auto"}}
 
-\item{seed}{optional integer seed for reservoir sampling (restores RNG state)}
+\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
+
+\item{deduplicate}{duplicate-handling mode across stream chunks: \code{"buffer"}
+(default bounded-memory contract assuming unique edges per stream while still
+deduplicating edges inside or at the top-\code{top.m} buffer) or \code{"exact"}
+(maintains exact per-replicate cross-chunk deduplication for moderate streams)}
 }
 \value{
-A \code{noisyr_adjacency_edges} object compatible with
-\code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
-\code{\link{adjacency_edges_from_curves}}, and
-\code{\link{noisyr_adjacency_streaming}}.
+A \code{noisyr_adjacency_edges} object.
 }
 \description{
 Bounded-memory alternative to \code{\link{prepare_adjacency_edges}}
-designed for very large networks (e.g. 20k x 20k genes, 40M–400M edges).
-Tracks exact boundary-tie multiplicity across the entire stream so tied
-background weights are never artificially promoted to strong ranks, filters
-inactive/zero weights and self-loops consistently, supports gzipped CSV/TSV
-and Parquet edge-list paths, and preserves exact single-pass parity under
-\code{similarity.measure = "topset"}.
+for very large networks (e.g. 20k x 20k genes, 40M-400M edges). Uses canonical
+undirected edge endpoints, tracks exact boundary-tie multiplicity without
+cross-chunk duplicate inflation for buffered edges, estimates the candidate
+TF-by-target universe consistently with in-memory edge lists (or validates
+an explicit \code{n.total} / \code{\link{grn_universe}}), skips reservoir
+sketching when \code{two.pass = FALSE}, and matches in-memory top-set overlap
+curves, \eqn{K}, consensus rankings, and annotations when both paths share the
+same universe and \code{top.m}.
 }
 \seealso{
 \code{\link{stream_dense_blocks}}, \code{\link{read_grn_edges}},

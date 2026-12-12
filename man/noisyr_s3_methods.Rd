@@ -5,6 +5,8 @@
 \alias{print.noisyr_adjacency_result}
 \alias{summary.noisyr_adjacency_result}
 \alias{plot.noisyr_adjacency_result}
+\alias{print.noisyr_adjacency_fit}
+\alias{print.noisyr_multiomic_result}
 \alias{print.noisyr_counts_result}
 \alias{summary.noisyr_counts_result}
 \alias{plot.noisyr_counts_result}
@@ -17,18 +19,25 @@
 
 \method{plot}{noisyr_adjacency_result}(x, ...)
 
+\method{print}{noisyr_adjacency_fit}(x, ...)
+
+\method{print}{noisyr_multiomic_result}(x, ...)
+
 \method{print}{noisyr_counts_result}(x, ...)
 
 \method{summary}{noisyr_counts_result}(object, ...)
 
-\method{plot}{noisyr_counts_result}(x, ...)
+\method{plot}{noisyr_counts_result}(x, group = NULL, ...)
 
 \method{print}{noisyr_grn_replicates}(x, ...)
 }
 \arguments{
 \item{x, object}{a noisyR result object}
 
-\item{...}{additional arguments (currently unused)}
+\item{...}{additional arguments forwarded to plotting helpers where applicable}
+
+\item{group}{optional group name/index for \code{plot.noisyr_counts_result()}
+when \code{x} contains grouped pseudobulk or within-condition fits}
 }
 \value{
 Invisibly returns \code{x} (for \code{print}), a diagnostic summary
@@ -36,6 +45,7 @@ list (for \code{summary}), or a \code{ggplot} object (for \code{plot}).
 }
 \description{
 Concise console printing, diagnostic summaries, and \pkg{ggplot2}
-visualisations for \code{noisyr_adjacency_result}, \code{noisyr_counts_result},
-and \code{noisyr_grn_replicates} objects.
+visualisations for \code{noisyr_adjacency_result}, \code{noisyr_adjacency_fit},
+\code{noisyr_multiomic_result}, \code{noisyr_counts_result}, and
+\code{noisyr_grn_replicates} objects.
 }

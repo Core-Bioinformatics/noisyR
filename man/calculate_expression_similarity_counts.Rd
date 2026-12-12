@@ -11,6 +11,8 @@ calculate_expression_similarity_counts(
   n.step = NULL,
   n.step.fraction = 0.05,
   n.cores = 1,
+  distance.transform = c("bounded", "reciprocal", "exp"),
+  na.policy = c("preserve", "zero", "error"),
   ...
 )
 }
@@ -34,17 +36,31 @@ the window length; default is 5\% (0.05)}
 \item{n.cores}{number of cores used to process samples in parallel (forked
 processes via \code{parallel::mclapply}, so only used on unix-alikes); default 1}
 
+\item{distance.transform}{conversion applied to dissimilarity (\code{"d"}) metrics:
+\code{"bounded"} (default, \eqn{1 / (1 + d) \in (0, 1]} with exact \code{1.0} for
+identical profiles), \code{"reciprocal"} (historical \eqn{1 / d}), or
+\code{"exp"} (\eqn{\exp(-d)})}
+
+\item{na.policy}{how non-finite entries in sparse/dense inputs are handled:
+\code{"preserve"} (default for direct calls, preserves \code{NA} windows matching
+\code{stats::cor}), \code{"zero"} (replaces non-finite with \code{0}), or
+\code{"error"}}
+
 \item{...}{arguments passed on to other methods}
 }
 \value{
-A list with three elements: the first element is the expression matrix,
-        as supplied; the other two are the expression levels matrix and
-        expression levels similarity matrix.
+A list with slots \code{expression.matrix}, \code{expression.levels},
+and \code{expression.levels.similarity} (plus attributes \code{"similarity.measure"},
+\code{"distance.transform"}, and \code{"unusable.samples"}).
 }
 \description{
-This function generates an average similarity (correlation/inverse distance) coefficient
-for every sliding window, for each sample in the expression matrix.
-That is done by comparing the distribution of genes in each window across samples.
+Generates an average similarity (correlation or transformed distance)
+coefficient for every sliding window, for each sample in the expression matrix.
+Isolates completely unusable (all-zero, constant, or non-finite) libraries so one
+failed sample cannot wipe out similarity estimates for valid samples, canonicalises
+sparse inputs consistently with dense missingness policy, and offers bounded
+distance-to-similarity conversion (\code{distance.transform = "bounded"},
+\eqn{1/(1+d) \in (0, 1]}) alongside historical reciprocal conversion (\code{"reciprocal"}).
 }
 \examples{
 calculate_expression_similarity_counts(

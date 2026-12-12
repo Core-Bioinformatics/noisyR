@@ -9,7 +9,11 @@ adjacency_edges_from_curves(
   edges,
   similarity.threshold = 0.3,
   full.adj = NULL,
-  z.min = 3
+  z.min = 3,
+  alpha = 0.05,
+  selection.rule = c("shell", "lcb"),
+  min.sign.agreement = 0.6,
+  allow.unresolved.sign = FALSE
 )
 }
 \arguments{
@@ -19,28 +23,43 @@ adjacency_edges_from_curves(
 \item{edges}{output of \code{\link{prepare_adjacency_edges}} or
 \code{\link{prepare_adjacency_edges_streaming}}}
 
-\item{similarity.threshold}{reproducibility threshold (numeric, or
-\code{"auto"} for \code{noisyr_topset_curves}); default 0.3}
+\item{similarity.threshold}{reproducibility threshold (numeric in \code{[0, 1]},
+or \code{"auto"} for \code{noisyr_topset_curves}); default 0.3}
 
 \item{full.adj}{optional full-data adjacency network (dense matrix, sparse
 \code{Matrix}, or edge-list \code{data.frame}) to threshold at \eqn{K}}
 
-\item{z.min}{minimum analytical hypergeometric Z-score required when
-\code{curves} is a null-adjusted \code{noisyr_topset_curves} object; default 3.0}
+\item{z.min}{minimum analytical Z-score gate combined with exact discrete FWER
+calibration; default 3.0}
+
+\item{alpha}{global family-wise error rate control level across all grid/replicate
+tests under \code{noisyr_topset_curves} with \code{null.adjust = TRUE}; default 0.05}
+
+\item{selection.rule}{cutoff estimator under \code{noisyr_topset_curves}:
+\code{"shell"} (default) or \code{"lcb"} (lower-confidence-bound crossing)}
+
+\item{min.sign.agreement}{minimum fraction of eligible replicates agreeing on
+edge sign under \code{weight.mode = "signed"}; default 0.6 (for 2 replicates,
+requires 2/2 agreement; rejects unresolved \code{sign == 0} edges)}
+
+\item{allow.unresolved.sign}{logical; if \code{FALSE} (default), signed mode
+never selects edges with unresolved sign (\code{sign == 0}) or sign agreement
+below \code{min.sign.agreement}}
 }
 \value{
-A list containing \code{status}, \code{n.edges}, \code{n.ge},
-\code{tail.threshold}, \code{weight.threshold}, \code{tau.used},
-\code{peak.reproducibility}, \code{selected.edges}, and \code{selected}.
+A list containing \code{status}, \code{n.edges}, \code{n.ge}, \code{k.ci},
+\code{global.p.value}, \code{tail.threshold}, \code{weight.threshold},
+\code{tau.used}, \code{peak.reproducibility}, \code{selected.edges}, and \code{selected}.
 }
 \description{
 Fast second step of \code{\link{noisyr_adjacency}}: reads off
-per-replicate edge counts, raw weight thresholds, status (\code{"ok"},
-\code{"no_crossing"}, or \code{"insufficient_evidence"}), and selected edges
-at any \code{similarity.threshold} (or \code{"auto"} for top-set curves).
-Cleanly abstains (\code{n.edges = 0L}) when no reproducible signal crosses
-the threshold. When \code{full.adj} is supplied, applies the derived edge
-count \eqn{K} to the deduplicated, name-aligned full-data network ranking.
+calibrated per-replicate edge counts, raw weight thresholds, status (\code{"ok"},
+\code{"no_crossing"}, or \code{"insufficient_evidence"}), global p-value,
+uncertainty bounds \code{k.ci}, and selected edges with genuine edge-level
+reproducibility annotations (\code{support_n}, \code{eligible_n},
+\code{replicate_support}, \code{rank_median}, \code{rank_iqr},
+\code{rank_shell_excess}, plus strict \code{sign} and \code{sign_agreement}
+in signed mode).
 }
 \seealso{
 \code{\link{noisyr_adjacency}}, \code{\link{calculate_edge_topset}}

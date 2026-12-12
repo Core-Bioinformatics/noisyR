@@ -26,6 +26,8 @@ comparison heatmap, raw-count or adjusted export) and the GRN adjacency
 denoising workflow (multi-replicate upload or demo, top-set overlap /
 concordance curves, signed weight modes, calibrated \code{K = 0} abstention,
 overlap warnings, and reproducible R script export).
+Restores both \code{options("shiny.maxRequestSize")} and noisyR
+\code{shinyOptions()} cleanly on exit.
 Requires the optional packages \pkg{shiny}, \pkg{bslib}, and \pkg{plotly}.
 }
 \examples{

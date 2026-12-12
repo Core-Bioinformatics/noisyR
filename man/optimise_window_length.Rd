@@ -15,7 +15,8 @@ optimise_window_length(
   minimum.similar.windows = 3,
   save.plot = NULL,
   n.cores = 1,
-  seed = NULL
+  seed = NULL,
+  make.plot = base::interactive()
 )
 }
 \arguments{
@@ -39,11 +40,14 @@ subsampling is needed because shorter windows have fewer points; default is 50}
 in order to be accepted as optimal; default is 3, but can be reduced to 2 if no optimum is found}
 
 \item{save.plot}{name of the pdf in which to print the output plot
-showing the distribution of JSE by window; output to the active device by default}
+showing the distribution of JSE by window; if \code{NULL}, no file is written}
 
 \item{n.cores}{number of cores passed to \code{\link{calculate_expression_similarity_counts}}}
 
 \item{seed}{optional integer seed for reproducible subsampling (restores caller RNG state)}
+
+\item{make.plot}{logical; whether to print the JSE boxplot to the active graphics device
+when \code{save.plot = NULL}; defaults to \code{interactive()}}
 }
 \value{
 A single value of the optimal number of elements per window.

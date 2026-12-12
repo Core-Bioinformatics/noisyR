@@ -9,8 +9,8 @@ stream_dense_blocks(mat, symmetric = NULL, block.cols = 250L)
 \arguments{
 \item{mat}{numeric adjacency matrix (square or rectangular)}
 
-\item{symmetric}{logical; if \code{TRUE}, emit upper-triangle entries only
-(if \code{NULL}, inferred via symmetry check)}
+\item{symmetric}{logical; if \code{TRUE}, emit canonical undirected upper-triangle
+entries only (if \code{NULL}, inferred via symmetry check)}
 
 \item{block.cols}{number of target columns emitted per chunk; default 250}
 }

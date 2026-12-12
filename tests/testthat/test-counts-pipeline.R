@@ -32,16 +32,20 @@ test_that("vectorised correlations match the pairwise loop", {
   }
 })
 
-test_that("vectorised distances match the pairwise loop", {
+test_that("vectorised distances match the pairwise loop (bounded default and reciprocal legacy)", {
   m <- simulate_counts()
-  es <- suppressMessages(calculate_expression_similarity_counts(
-    m, similarity.measure = "distance_euclidean", n.elements.per.window = 200))
   ref <- reference_similarity(m, 200, 10, function(x){
     s <- colSums(x)
     if(any(is.na(s) | s == 0)) return(NA)
     suppressMessages(philentropy::distance(t(x) / s, method = "euclidean", test.na = FALSE))
   })
-  expect_equal(es$expression.levels.similarity, 1 / ref)
+  es_bnd <- suppressMessages(calculate_expression_similarity_counts(
+    m, similarity.measure = "distance_euclidean", n.elements.per.window = 200))
+  expect_equal(es_bnd$expression.levels.similarity, 1 / (1 + ref))
+  es_rec <- suppressMessages(calculate_expression_similarity_counts(
+    m, similarity.measure = "distance_euclidean", n.elements.per.window = 200,
+    distance.transform = "reciprocal"))
+  expect_equal(es_rec$expression.levels.similarity, 1 / ref)
 })
 
 test_that("parallel and serial similarity agree", {
@@ -142,11 +146,22 @@ test_that("remove_noise_from_matrix keeps matrix dimensions when one gene surviv
   expect_equal(rownames(out), "g3")
 })
 
-test_that("get_methods_correlation_distance stays aligned with philentropy", {
+test_that("get_methods_correlation_distance matches actual empirical orientation of every philentropy metric", {
   nms <- get_methods_correlation_distance(names = TRUE)
   tps <- get_methods_correlation_distance(names = FALSE)
   expect_equal(length(nms), length(tps))
-  expect_equal(length(nms), 3L + length(philentropy::getDistMethods()))
+  d_methods <- philentropy::getDistMethods()
+  expect_equal(length(nms), 3L + length(d_methods))
+
+  p <- c(0.1, 0.2, 0.3, 0.4)
+  q <- rev(p)
+  for (dm in d_methods) {
+    val_same <- suppressMessages(philentropy::distance(rbind(p, p), method = dm, p = 3, test.na = FALSE))
+    val_diff <- suppressMessages(philentropy::distance(rbind(p, q), method = dm, p = 3, test.na = FALSE))
+    expected_orient <- if (val_same > val_diff) "s" else "d"
+    got_orient <- tps[match(paste0("distance_", dm), nms)]
+    expect_identical(got_orient, expected_orient, info = paste("metric:", dm))
+  }
 })
 
 test_that("plot_expression_similarity renders without errors under ggplot2", {
@@ -180,11 +195,14 @@ test_that("C sliding-window kernels match pure-R reference on ties, floats, zero
     expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-13)
   }
 
-  # Constant-window edge case (all zeros)
+  # Constant-window edge case (all zeros -> warns & excludes constant columns)
   mz <- matrix(0, nrow = 40, ncol = 3)
-  es_z <- suppressMessages(calculate_expression_similarity_counts(
-    mz, similarity.measure = "correlation_spearman", n.elements.per.window = 10, n.step = 5
-  ))
+  expect_warning(
+    es_z <- suppressMessages(calculate_expression_similarity_counts(
+      mz, similarity.measure = "correlation_spearman", n.elements.per.window = 10, n.step = 5
+    )),
+    "constant, all-zero, or non-finite"
+  )
   expect_true(all(is.na(es_z$expression.levels.similarity)))
 })
 
@@ -203,7 +221,8 @@ test_that("Boxplot noise_thresholds_from_curves picks last bin even with duplica
     ))
   )
   thr <- noise_thresholds_from_curves(curves, similarity.threshold = 0.25)
-  expect_equal(thr, 2^4)
+  # Exact mathematical inverse of log2(c + 1) at x = 4 is 2^4 - 1 = 15 (E1)
+  expect_equal(thr, 2^4 - 1)
 })
 
 test_that("C sliding-window distance kernels match philentropy reference across all 10 accelerated metrics", {
@@ -221,7 +240,8 @@ test_that("C sliding-window distance kernels match philentropy reference across 
   for (dm in hot) {
     full_name <- paste0("distance_", dm)
     es <- suppressMessages(calculate_expression_similarity_counts(
-      m, similarity.measure = full_name, n.elements.per.window = 40, n.step = 10
+      m, similarity.measure = full_name, n.elements.per.window = 40, n.step = 10,
+      distance.transform = "bounded"
     ))
     ref <- reference_similarity(m, 40, 10, function(x) {
       s <- colSums(x)
@@ -229,7 +249,7 @@ test_that("C sliding-window distance kernels match philentropy reference across 
       suppressMessages(philentropy::distance(t(x) / s, method = dm, test.na = FALSE))
     })
     if (method_types[match(full_name, method_names)] == "d") {
-      ref <- 1 / ref
+      ref <- 1 / (1 + pmax(ref, 0))
     }
     expect_equal(es$expression.levels.similarity, ref, tolerance = 1e-12,
                  info = paste("metric:", full_name))
@@ -256,9 +276,12 @@ test_that("incremental C Spearman kernel matches reference across small, large, 
 test_that("C kernels handle non-power-of-two constants, Inf, zero correlations, and identical profiles", {
   # Constant non-power-of-two window (0.1) must return NA, never 1.0 or spurious noise
   mc <- matrix(0.1, nrow = 12, ncol = 3)
-  es_c <- suppressMessages(calculate_expression_similarity_counts(
-    mc, similarity.measure = "correlation_pearson", n.elements.per.window = 12L, n.step = 1L
-  ))
+  expect_warning(
+    es_c <- suppressMessages(calculate_expression_similarity_counts(
+      mc, similarity.measure = "correlation_pearson", n.elements.per.window = 12L, n.step = 1L
+    )),
+    "constant, all-zero, or non-finite"
+  )
   expect_true(all(is.na(es_c$expression.levels.similarity)))
 
   # Inf inside window must produce NA across Pearson, Spearman, and Chebyshev
@@ -280,27 +303,49 @@ test_that("C kernels handle non-power-of-two constants, Inf, zero correlations, 
   ))
   expect_equal(es_z$expression.levels.similarity[1, 1], 0.5, tolerance = 1e-13)
 
-  # Identical positive profiles have 0 Euclidean distance -> Inf inverse similarity (NOT NaN)
+  # Identical positive profiles have exact 0 distance -> bounded similarity == 1.0 (and Inf in reciprocal)
   mid <- cbind(c(1, 2, 3, 4), c(1, 2, 3, 4))
   es_id <- suppressMessages(calculate_expression_similarity_counts(
     mid, similarity.measure = "distance_euclidean", n.elements.per.window = 4L, n.step = 1L
   ))
-  expect_true(all(is.infinite(es_id$expression.levels.similarity)))
+  expect_true(all(es_id$expression.levels.similarity == 1))
+  es_id_rec <- suppressMessages(calculate_expression_similarity_counts(
+    mid, similarity.measure = "distance_euclidean", n.elements.per.window = 4L, n.step = 1L,
+    distance.transform = "reciprocal"
+  ))
+  expect_true(all(is.infinite(es_id_rec$expression.levels.similarity)))
+  # Exact 0 distance across 1:10 sliding windows (identical FP associativity; fixes E6)
+  m10 <- cbind(1:10, 1:10)
+  es10 <- suppressMessages(calculate_expression_similarity_counts(
+    m10, similarity.measure = "distance_euclidean", n.elements.per.window = 5L, n.step = 1L,
+    distance.transform = "bounded"
+  ))
+  expect_true(all(es10$expression.levels.similarity == 1))
 })
 
-test_that("RPM normalisation scales columns (not rows) and NA samples do not zero valid samples", {
-  # Verify column-wise RPM scaling matches manual column scaling identically
+test_that("RPM normalisation maps thresholds back to raw sample scale and failed samples return NA", {
+  # E2: libraries differing by 10x get per-sample raw-count thresholds T_j = T' * L_j / L_median
   set.seed(5)
   base_col <- c(rep(0, 200), round(stats::rlnorm(200, 4, 0.4)))
-  m1 <- cbind(base_col, base_col * 10, base_col * 100)
+  m1 <- cbind(S1 = base_col, S2 = base_col * 10, S3 = base_col * 100)
   cs <- colSums(m1)
-  m1_rpm_ref <- sweep(m1, 2L, cs, "/") * stats::median(cs)
+  med_cs <- stats::median(cs)
+  m1_rpm_ref <- sweep(m1, 2L, cs, "/") * med_cs
   t1 <- suppressMessages(calculate_noise_threshold(m1, method.chosen = "Density_based-RPM_normalisation"))
   t1_ref <- suppressMessages(calculate_noise_threshold(m1_rpm_ref, method.chosen = "Density_based-No_normalisation"))
-  expect_identical(t1, t1_ref)
-  expect_true(t1 > 0)
+  expect_length(t1, 3L)
+  expect_equal(unname(t1 * (med_cs / cs)), rep(t1_ref, 3L), tolerance = 1e-12)
+  expect_true(t1[1] < t1[2] && t1[2] < t1[3])
 
-  # One all-NA similarity column must NOT zero out a valid sample column
+  # Applying raw-scale RPM thresholds keeps (5,0,0) and drops (0,0,50) when T_norm = 23
+  raw_probe <- rbind(g_small_s1 = c(5, 0, 0), g_small_s3 = c(0, 0, 50))
+  colnames(raw_probe) <- c("S1", "S2", "S3")
+  kept_rpm <- suppressMessages(remove_noise_from_matrix(
+    raw_probe, noise.thresholds = c(2.3, 23, 230), filter.only = TRUE
+  ))
+  expect_identical(rownames(kept_rpm), "g_small_s1")
+
+  # E3: One all-NA similarity column returns NA_real_ (NOT 0!) and never zeroes valid samples
   es <- list(
     expression.matrix = matrix(1:20, nrow = 10, ncol = 2),
     expression.levels = cbind(seq(1, 1000, length.out = 10), seq(1, 1000, length.out = 10)),
@@ -308,7 +353,7 @@ test_that("RPM normalisation scales columns (not rows) and NA samples do not zer
   )
   thr_bp <- suppressMessages(calculate_noise_threshold(es, similarity.threshold = 0.5, method.chosen = "Boxplot-IQR"))
   expect_gt(thr_bp[1], 10)
-  expect_equal(thr_bp[2], 0)
+  expect_true(is.na(thr_bp[2]))
 
   # A single NA window in Line_plot must NOT reset threshold to x[1]
   es2 <- es
@@ -320,9 +365,13 @@ test_that("RPM normalisation scales columns (not rows) and NA samples do not zer
 
 test_that("optimise_window_length handles constant matrices safely and preserves RNG state", {
   mc <- matrix(5, nrow = 40, ncol = 3)
-  expect_null(suppressMessages(optimise_window_length(
-    mc, window.length.min = 5, window.length.max = 10, window.length.by = 5, iteration.number = 5, seed = 1
-  )))
+  expect_warning(
+    res_const <- suppressMessages(optimise_window_length(
+      mc, window.length.min = 5, window.length.max = 10, window.length.by = 5, iteration.number = 5, seed = 1
+    )),
+    "constant, all-zero, or non-finite"
+  )
+  expect_null(res_const)
   # Explicit n.step is preserved even when n.elements.per.window is NULL
   m <- simulate_counts(n.genes = 100, n.samples = 3, seed = 2)
   es_s <- suppressMessages(calculate_expression_similarity_counts(m, n.step = 7L))
@@ -398,4 +447,111 @@ test_that("noisyr_counts works natively on SingleCellExperiment and SeuratObject
   ))
   pb_seu <- pseudobulk_aggregate(seu, sample.id = "donor", min.cells = 5L)
   expect_equal(dim(pb_seu), c(100L, 4L))
+})
+
+
+test_that("Wave 4 counts & container fixes: zero-sample isolation (E3), density independence (E4), ... routing (E8), C1 Pearson, B1-B5, P1", {
+  # C1: Shifted/scaled C99 Pearson handles large common offset (1e15) and extreme scale (1e160)
+  x_off <- 1e15 + rep(c(0, 1), each = 500)
+  y_off <- 1e15 + (1 - (x_off - 1e15))
+  r_off <- .Call(noisyr:::.C_noisyr_sliding_pearson_c, cbind(x_off, y_off), 1L, 1L, 1000L)$similarity
+  expect_equal(r_off, -1, tolerance = 1e-12)
+  x_big <- 1e160 * c(1, 2, 3, 4)
+  r_big <- .Call(noisyr:::.C_noisyr_sliding_pearson_c, cbind(x_big, x_big), 1L, 1L, 4L)$similarity
+  expect_equal(r_big, 1, tolerance = 1e-12)
+
+  # E3: One all-zero sample does NOT zero out valid samples; all-zero matrix with c(2,2,0) keeps 0 rows
+  m_zero3 <- cbind(1:100, 1:100, 0)
+  r_z3 <- suppressWarnings(suppressMessages(noisyr_counts(m_zero3, filter.only = TRUE, return.details = TRUE)))
+  expect_true(all(is.finite(r_z3$thresholds[1:2])))
+  expect_true(is.na(r_z3$thresholds[3]))
+  expect_equal(nrow(suppressMessages(remove_noise_from_matrix(matrix(0, 10, 3), c(2, 2, 0), filter.only = TRUE))), 0L)
+
+  # E4: Density_based-RPM_normalisation works inside noisyr_counts() even with an extra all-zero column
+  set.seed(21)
+  bcol <- c(rep(0, 200), round(stats::rlnorm(200, 4, 0.4)))
+  m_dens <- cbind(S1 = bcol, S2 = bcol, S3 = bcol, S4 = 0)
+  r_dens <- suppressMessages(noisyr_counts(
+    m_dens, method.chosen = "Density_based-RPM_normalisation", filter.only = TRUE, return.details = TRUE
+  ))
+  expect_true(all(r_dens$thresholds[1:3] > 0))
+  expect_true(is.na(r_dens$thresholds[4]))
+
+  # E8: optimise.window.length.logical = TRUE combines cleanly with filter.only = TRUE
+  expect_no_error(suppressMessages(noisyr_counts(
+    matrix(1:40, 10, 4), optimise.window.length.logical = TRUE,
+    window.length.min = 3, window.length.max = 5, window.length.by = 1,
+    iteration.number = 3, filter.only = TRUE
+  )))
+
+  # P1: remove_noise_from_matrix positional argument 6 is export.csv
+  csv_tmp <- tempfile(fileext = ".csv")
+  on.exit(unlink(csv_tmp), add = TRUE)
+  suppressMessages(remove_noise_from_matrix(matrix(1:20, 10, 2), c(2, 2), TRUE, TRUE, TRUE, csv_tmp))
+  expect_true(file.exists(csv_tmp))
+
+  # B2: Named sample.id in reverse cell order aligns strictly by cell name
+  m_nm <- matrix(c(1, 2, 3, 4, 10, 20), nrow = 1,
+                 dimnames = list("G1", paste0("c", 1:6)))
+  samp_rev <- stats::setNames(c("X", "X", "Y", "Y", "Y", "Y"), rev(colnames(m_nm)))
+  pb_nm <- pseudobulk_aggregate(m_nm, sample.id = samp_rev, min.cells = 1L)
+  expect_equal(pb_nm["G1", "X"], 30)
+  expect_equal(pb_nm["G1", "Y"], 10)
+  expect_error(pseudobulk_aggregate(m_nm, sample.id = stats::setNames(rep("X", 6), paste0("bad", 1:6))), "do not match")
+
+  # B3: Dense vs sparse (dgCMatrix & symmetric dsCMatrix) NA parity
+  skip_if_not_installed("Matrix")
+  m_na <- matrix(c(5, NA, 1, 2, 3, 4), nrow = 2, ncol = 3, dimnames = list(c("g1", "g2"), c("c1", "c2", "c3")))
+  sp_na <- Matrix::Matrix(m_na, sparse = TRUE)
+  pb_d <- suppressWarnings(pseudobulk_aggregate(m_na, sample.id = c("S1", "S1", "S2"), min.cells = 1L))
+  pb_s <- suppressWarnings(pseudobulk_aggregate(sp_na, sample.id = c("S1", "S1", "S2"), min.cells = 1L))
+  expect_equal(pb_s, pb_d)
+  # Symmetric dsCMatrix retains both rows for off-diagonal counts
+  sym_sp <- Matrix::forceSymmetric(Matrix::Matrix(matrix(c(0, 2, 2, 0), 2, 2), sparse = TRUE))
+  expect_equal(nrow(suppressMessages(remove_noise_from_matrix(sym_sp, c(2, 2), filter.only = TRUE))), 2L)
+
+  # B5 & Wave 4.2: within_condition filtering protects condition-exclusive genes
+  set.seed(41)
+  n_g <- 100L
+  bg <- matrix(stats::rpois(n_g * 6L, 2), n_g, 6L,
+               dimnames = list(paste0("G", 1:n_g), paste0("S", 1:6)))
+  # High shared genes + condition-B-exclusive genes (G91..G100)
+  bg[1:40, ] <- bg[1:40, ] + rep(seq(20, 400, length.out = 40), 6L)
+  bg[91:100, 1:3] <- 0
+  bg[91:100, 4:6] <- 300
+  wc <- suppressMessages(noisyr_counts(
+    bg, n.elements.per.window = 15L, condition = c("A", "A", "A", "B", "B", "B"),
+    threshold.scope = "within_condition", output = "diagnostic"
+  ))
+  expect_equal(wc$mode, "within_condition")
+  expect_true(all(wc$feature_mask[91:100]))
+  expect_error(suppressMessages(noisyr_counts(bg, group.by = rep("T", 6L))), "requires sample.id")
+
+  # B4: Direct DelayedMatrix pseudobulk works blockwise
+  if (requireNamespace("DelayedArray", quietly = TRUE)) {
+    dm <- DelayedArray::DelayedArray(m_nm)
+    pb_da <- pseudobulk_aggregate(dm, sample.id = samp_rev, min.cells = 1L)
+    expect_equal(pb_da, pb_nm)
+  }
+
+  # B1: Seurat v5 split layers refuse silent cell loss by default and join cleanly when layer.policy = "join"
+  if (requireNamespace("SeuratObject", quietly = TRUE)) {
+    ms <- matrix(1:24, 4, dimnames = list(letters[1:4], paste0("cell", 1:6)))
+    seu_split <- suppressWarnings(SeuratObject::CreateSeuratObject(
+      counts = list(x = ms[, 1:3], y = ms[, 4:6])
+    ))
+    expect_error(noisyr:::.extract_counts_matrix(seu_split, layer.policy = "error"), "split layers")
+    mat_j <- noisyr:::.extract_counts_matrix(seu_split, layer.policy = "join")
+    expect_equal(ncol(mat_j), 6L)
+    expect_identical(colnames(mat_j), colnames(seu_split))
+  }
+
+  # Wave 4.4: as_noisyr_sce round-trip
+  if (requireNamespace("SingleCellExperiment", quietly = TRUE)) {
+    sce_rt <- as_noisyr_sce(wc, raw.counts = bg)
+    expect_true(inherits(sce_rt, "SingleCellExperiment"))
+    expect_identical(SummarizedExperiment::assay(sce_rt, "counts"), bg)
+    expect_identical(as.logical(SummarizedExperiment::rowData(sce_rt)$noisyr_pass), unname(wc$feature_mask))
+    expect_equal(S4Vectors::metadata(sce_rt)$noisyr$schema_version, "1.0")
+  }
 })

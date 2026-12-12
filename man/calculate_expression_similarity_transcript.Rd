@@ -21,6 +21,7 @@ calculate_expression_similarity_transcript(
   genes.per.batch = 500,
   use.cigar = TRUE,
   seed = NULL,
+  include.deletions = FALSE,
   ...
 )
 }
@@ -63,6 +64,9 @@ spliced coverage and exon-overlap read counts}
 
 \item{seed}{optional integer seed when \code{subsample.genes = TRUE}}
 
+\item{include.deletions}{logical; if \code{FALSE} (default, matching \code{samtools depth}),
+\code{D} deletions advance reference coordinates without contributing sequenced-base coverage}
+
 \item{...}{arguments passed on to other methods}
 }
 \value{
@@ -73,6 +77,8 @@ A list with \code{expression.matrix}, \code{expression.levels}, and
 Generates an average correlation coefficient for every exon across BAM files
 by comparing SAMv1 CIGAR-aware base coverage profiles across samples. Overlapping exons
 are merged via \code{GenomicRanges::reduce()} so each locus is scanned once per BAM.
+Emits a diagnostic warning with observed MAPQ values when \code{unique.only = TRUE}
+retains zero reads across all queried exons.
 }
 \examples{
 bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)

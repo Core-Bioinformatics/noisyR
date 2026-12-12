@@ -1,7 +1,23 @@
+# Internal helper: route named `...` arguments cleanly to a target function without
+# triggering unused-argument or duplicate-formal collisions (fixes E8 / T3).
+.call_with_matched_args <- function(fn, fixed.args, dots) {
+  if (base::length(dots) == 0L) {
+    return(base::do.call(fn, fixed.args))
+  }
+  fmls <- base::names(base::formals(fn))
+  if (base::is.null(fmls)) {
+    return(base::do.call(fn, fixed.args))
+  }
+  dot.nms <- base::names(dots)
+  keep <- base::nzchar(dot.nms) & (dot.nms %in% fmls) & !(dot.nms %in% base::names(fixed.args))
+  base::do.call(fn, base::c(fixed.args, dots[keep]))
+}
+
 #' Run the noisyR pipeline for the transcript approach
 #' @description Calls the functions to run each of the three steps of the pipeline
 #' (similarity calculation, noise quantification, noise removal), with the specified parameters.
-#' See the individual function documentation for more details and required arguments.
+#' Captures \code{expression.matrix} explicitly and routes optional \code{...} arguments
+#' cleanly to each pipeline step without duplicate-argument collisions.
 #' Required steps: \code{\link{calculate_expression_similarity_transcript}},
 #' \code{\link{calculate_noise_threshold}}, \code{\link{remove_noise_from_bams}}.
 #' Optional steps: \code{\link{calculate_noise_threshold_method_statistics}}.
@@ -18,10 +34,12 @@
 #' @param write.bams logical; if \code{TRUE} (default), write filtered BAM files via
 #' \code{\link{remove_noise_from_bams}}; if \code{FALSE}, skip BAM rewriting and return
 #' the filtered feature table and thresholds cleanly
-#' @param ... arguments passed on to individual pipeline steps
+#' @param expression.matrix optional external expression matrix passed to
+#' \code{\link{calculate_expression_similarity_transcript}}
+#' @param ... additional named arguments routed to the matching pipeline step(s)
 #' @return Invisible \code{NULL} when \code{write.bams = TRUE} (filtered BAMs are written),
-#' or a list containing \code{genes.filtered}, \code{noise.thresholds}, and
-#' \code{expression.summary} when \code{write.bams = FALSE}.
+#' or a list containing \code{genes.filtered}, \code{noise.thresholds},
+#' \code{expression.summary}, and \code{status} when \code{write.bams = FALSE}.
 #' @seealso \code{\link{noisyr}}, \code{\link{noisyr_counts}}
 #' @export
 #' @examples
@@ -35,7 +53,9 @@
 #' noisyr_transcript(
 #'   bams = bams,
 #'   genes = genes,
-#'   destination.files = out.bams
+#'   mapq.unique = 99,
+#'   destination.files = out.bams,
+#'   overwrite = TRUE
 #' )
 noisyr_transcript <- function(
   bams = NULL,
@@ -46,9 +66,11 @@ noisyr_transcript <- function(
   similarity.threshold = 0.25,
   method.chosen = "Boxplot-IQR",
   write.bams = TRUE,
+  expression.matrix = NULL,
   ...
 ) {
   base::message(">>> noisyR transcript approach pipeline <<<")
+  dots <- base::list(...)
 
   if (base::is.null(bams)) {
     bams <- base::list.files(path.bams, pattern = "\\.bam$", full.names = TRUE)
@@ -57,15 +79,23 @@ noisyr_transcript <- function(
 
   if (base::is.null(genes)) {
     base::message("Creating gene table from gtf file...")
-    genes <- noisyr::cast_gtf_to_genes(path.gtf, ...)
+    genes <- .call_with_matched_args(
+      noisyr::cast_gtf_to_genes,
+      base::list(filename = path.gtf),
+      dots
+    )
   }
   if (base::nrow(genes) < 2L) base::stop("Please provide at least 2 genes")
 
-  expression.summary <- noisyr::calculate_expression_similarity_transcript(
-    bams = bams,
-    genes = genes,
-    ncores = ncores,
-    ...
+  expression.summary <- .call_with_matched_args(
+    noisyr::calculate_expression_similarity_transcript,
+    base::list(
+      bams = bams,
+      genes = genes,
+      expression.matrix = expression.matrix,
+      ncores = ncores
+    ),
+    dots
   )
 
   accepted.methods <- noisyr::get_methods_calculate_noise_threshold()[8:10]
@@ -79,14 +109,18 @@ noisyr_transcript <- function(
 
   if (base::length(similarity.threshold) > 1L || base::length(method.chosen) > 1L) {
     base::message("Selecting parameters that minimise the coefficient of variation...")
-    stats.table <- noisyr::calculate_noise_threshold_method_statistics(
-      expression = expression.summary,
-      similarity.threshold.sequence = similarity.threshold,
-      method.chosen.sequence = method.chosen,
-      ...
+    stats.table <- .call_with_matched_args(
+      noisyr::calculate_noise_threshold_method_statistics,
+      base::list(
+        expression = expression.summary,
+        similarity.threshold.sequence = similarity.threshold,
+        method.chosen.sequence = method.chosen
+      ),
+      dots
     )
     cv <- stats.table$noise.threshold.coefficient.of.variation
-    valid.cv <- base::is.finite(cv) & (stats.table$noise.threshold.mean > 0)
+    valid.cv <- base::is.finite(cv) & base::is.finite(stats.table$noise.threshold.mean) &
+      (stats.table$noise.threshold.mean > 0)
     if (base::any(valid.cv)) {
       cand <- base::which(valid.cv)
       row.min.coef.var <- cand[base::which.min(cv[cand])]
@@ -105,35 +139,46 @@ noisyr_transcript <- function(
     )
   }
 
-  noise.thresholds <- noisyr::calculate_noise_threshold(
-    expression = expression.summary,
-    similarity.threshold = similarity.threshold,
-    method.chosen = method.chosen,
-    ...
+  noise.thresholds <- .call_with_matched_args(
+    noisyr::calculate_noise_threshold,
+    base::list(
+      expression = expression.summary,
+      similarity.threshold = similarity.threshold,
+      method.chosen = method.chosen
+    ),
+    dots
   )
 
   if (!base::isTRUE(write.bams)) {
-    genes.filtered <- noisyr::filter_genes_transcript(
-      genes = genes,
-      expression.matrix = expression.summary$expression.matrix,
-      noise.thresholds = noise.thresholds,
-      ...
+    genes.filtered <- .call_with_matched_args(
+      noisyr::filter_genes_transcript,
+      base::list(
+        genes = genes,
+        expression.matrix = expression.summary$expression.matrix,
+        noise.thresholds = noise.thresholds
+      ),
+      dots
     )
+    status <- if (base::all(!base::is.finite(noise.thresholds))) "insufficient_evidence" else "ok"
     base::message(">>> Done! <<<")
     return(base::list(
       genes.filtered = genes.filtered,
       noise.thresholds = noise.thresholds,
-      expression.summary = expression.summary
+      expression.summary = expression.summary,
+      status = status
     ))
   }
 
-  noisyr::remove_noise_from_bams(
-    bams = bams,
-    genes = genes,
-    noise.thresholds = noise.thresholds,
-    expression = expression.summary,
-    ncores = ncores,
-    ...
+  .call_with_matched_args(
+    noisyr::remove_noise_from_bams,
+    base::list(
+      bams = bams,
+      genes = genes,
+      noise.thresholds = noise.thresholds,
+      expression = expression.summary,
+      ncores = ncores
+    ),
+    dots
   )
 
   base::message(">>> Done! <<<")

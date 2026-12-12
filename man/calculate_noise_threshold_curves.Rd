@@ -31,16 +31,16 @@ if a bin has fewer observations, it is merged with the one to its left; default 
 \item{...}{arguments passed on to other methods}
 }
 \value{
-A list of class \code{noisyr_threshold_curves}, holding for each sample the
-expression levels (x) and similarity summary (y) from which thresholds are read off.
+A list of class \code{noisyr_threshold_curves}, holding per-sample curves,
+raw-scale normalisation inverses, and \code{sample.status}.
 }
 \description{
 The noise threshold calculation has two parts: an expensive one that only
 depends on the expression summary and the method (density estimation, loess fits,
 binning for the boxplots), and a cheap one that reads off the threshold for a given
-similarity threshold. This function performs the first part, so that many similarity
-thresholds can be evaluated quickly with \code{\link{noise_thresholds_from_curves}}
-(e.g. in \code{\link{calculate_noise_threshold_method_statistics}} or interactively).
+similarity threshold. Density-based methods are evaluated independently of sliding
+correlation curves and map RPM/quantile-normalised thresholds back to per-sample
+raw-count units.
 }
 \examples{
 expression.summary <- calculate_expression_similarity_counts(

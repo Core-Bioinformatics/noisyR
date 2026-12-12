@@ -10,7 +10,9 @@ calculate_edge_topset(
   null.adjust = TRUE,
   sign.aware = NULL,
   grid.k = NULL,
-  grid.ratio = 1.2
+  grid.ratio = 1.2,
+  null.model = c("exchangeable", "within_target", "within_regulator",
+    "degree_preserving")
 )
 }
 \arguments{
@@ -20,34 +22,36 @@ calculate_edge_topset(
 
 \item{delta}{log2 tolerance factor (\eqn{c = 2^{\delta}}); default 1 (\eqn{c = 2})}
 
-\item{null.adjust}{logical; subtract exact tie-aware hypergeometric null
-expectation \eqn{p_0}; default \code{TRUE}}
+\item{null.adjust}{logical; subtract exact null expectation \eqn{p_0}; default \code{TRUE}}
 
 \item{sign.aware}{logical or \code{NULL}; if \code{NULL}, defaults to
 \code{identical(edges$weight.mode, "signed")}}
 
-\item{grid.k}{optional numeric vector of strictly increasing positive cutoff
-sizes \eqn{K}; auto-constructed geometrically if \code{NULL}}
+\item{grid.k}{optional integer vector of strictly increasing positive cutoff
+sizes \eqn{K}; auto-constructed universally if \code{NULL}}
 
 \item{grid.ratio}{geometric spacing multiplier for automatic grid; default 1.20}
+
+\item{null.model}{statistical null hypothesis: \code{"exchangeable"} (default),
+\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
 }
 \value{
 An object of class \code{noisyr_topset_curves} containing \code{grid.k},
 \code{shell_overlap}, \code{shell_excess}, \code{shell_p0}, \code{shell_z},
-\code{shell_n}, \code{cum_overlap}, \code{cum_excess}, \code{cum_p0},
-\code{cum_z}, \code{cum_n}, and summary matrices for plotting.
+\code{shell_p}, \code{shell_n}, \code{cum_overlap}, \code{cum_excess},
+\code{cum_p0}, \code{cum_z}, \code{cum_p}, \code{cum_n}, \code{global_p_value},
+and when a conditioned null is used, \code{exchangeable_shell_excess} for
+distinguishing total vs structure-conditioned reproducibility.
 }
 \description{
-Evaluates both local-shell and cumulative top-set overlap across
-independent replicate GRNs on a geometric cutoff grid \eqn{K_1 < \dots < K_G}:
-\deqn{\text{shell\_overlap}_{j \to k}(K_g) = \frac{|(S_j(K_g) \setminus S_j(K_{g-1})) \cap S_k(\lfloor c K_g \rfloor)|}{|S_j(K_g) \setminus S_j(K_{g-1})|}}
-with exact tie-aware hypergeometric null expectation \eqn{p_0} (unsigned or
-empirical sign-adjusted when \code{sign.aware = TRUE}) and exact conditional
-null standard error \eqn{\text{SE}_0}. Because evaluation operates directly
-in set-cardinality \eqn{K} space rather than arithmetic-mean sliding windows,
-\eqn{K^*} tracks the true network size across orders of magnitude, tolerates
-intra-signal rank noise, and cleanly abstains (\eqn{K = 0}) when no signal
-rises above the null.
+Evaluates local-shell and cumulative top-set overlap across
+independent replicate GRNs on a universal geometric cutoff grid \eqn{K_1 < \dots < K_G}
+with exact tie-aware hypergeometric null expectations, exact signed
+multivariate-hypergeometric variance, and exact discrete upper-tail p-values
+(\code{shell_p}, \code{cum_p}). Supports a hierarchy of null models via
+\code{null.model}: global \code{"exchangeable"}, target-stratified
+\code{"within_target"}, regulator-stratified \code{"within_regulator"}, and
+joint bipartite \code{"degree_preserving"}.
 }
 \examples{
 set.seed(1)

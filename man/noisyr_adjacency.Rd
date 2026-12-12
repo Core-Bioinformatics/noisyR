@@ -17,11 +17,19 @@ noisyr_adjacency(
   similarity.threshold = 0.3,
   binsize = 0.1,
   delta = 1,
+  null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE,
-  null.adjust = TRUE,
   weight.mode = c("magnitude", "signed", "positive"),
-  z.min = 3
+  z.min = 3,
+  alpha = 0.05,
+  null.model = c("exchangeable", "within_target", "within_regulator",
+    "degree_preserving"),
+  calibration = c("exact", "permutation"),
+  n.perm = 200L,
+  selection.rule = c("shell", "lcb"),
+  min.sign.agreement = 0.6,
+  seed = NULL
 )
 }
 \arguments{
@@ -29,65 +37,77 @@ noisyr_adjacency(
 matrices, sparse \code{Matrix} objects, or edge-list \code{data.frame}s),
 or a \code{noisyr_grn_replicates} object from \code{\link{infer_grn_replicates}}}
 
-\item{symmetric}{logical or \code{NULL} (auto-detected for matrices;
+\item{symmetric}{logical or \code{NULL} (auto-detected across all non-empty matrices;
 \code{FALSE} for edge lists)}
 
 \item{top.m}{optional integer pre-filter keeping the union of each
 replicate's top \code{top.m} active edges; widened automatically (4x) if the
 threshold approaches the boundary}
 
-\item{n.total}{optional total candidate edge count for sparse/edge-list inputs}
+\item{n.total}{optional total candidate edge count or \code{\link{grn_universe}} object}
 
 \item{full.adj}{optional full-data adjacency network to threshold at \eqn{K}}
 
-\item{window.frac}{sliding-window fraction (used only for legacy
-\code{"concordance"} or correlation/distance measures); default 0.02}
+\item{window.frac}{sliding-window fraction (legacy methods only); default 0.02}
 
-\item{n.step.fraction}{step size fraction (legacy sliding-window methods); default 0.05}
+\item{n.step.fraction}{step size fraction (legacy methods only); default 0.05}
 
-\item{similarity.measure}{\code{"topset"} (default, recommended — exact
-geometric-grid top-set overlap with hypergeometric null), \code{"concordance"}
-(sliding-window tail-score concordance), or any metric in
-\code{\link{get_methods_correlation_distance}}}
+\item{similarity.measure}{\code{"topset"} (default), \code{"concordance"}, or any
+metric in \code{\link{get_methods_correlation_distance}}}
 
-\item{method.chosen}{thresholding method for sliding-window measures;
+\item{method.chosen}{thresholding method for legacy sliding-window measures;
 default \code{"Boxplot-IQR"}}
 
-\item{similarity.threshold}{minimum excess reproducibility threshold (numeric,
-default 0.3; or \code{"auto"} for data-driven null-gated calibration under
-\code{"topset"})}
+\item{similarity.threshold}{minimum excess reproducibility threshold (numeric in
+\code{[0, 1]}, default 0.3; or \code{"auto"} under \code{"topset"})}
 
-\item{binsize}{log2 bin width for sliding-window Boxplot methods; default 0.1}
+\item{binsize}{log2 bin width for legacy Boxplot methods; default 0.1}
 
 \item{delta}{log2 rank-tolerance (\eqn{c = 2^{\delta}}); default 1}
+
+\item{null.adjust}{logical; subtract exact null expectation; default \code{TRUE}}
 
 \item{n.cores}{number of cores on unix-alikes; default 1}
 
 \item{warn.overlap}{logical; warn when replicate top-edge Jaccard overlap
 exceeds 0.98; default \code{TRUE}}
 
-\item{null.adjust}{logical; subtract exact analytical independence null
-expectation; default \code{TRUE}}
-
 \item{weight.mode}{how edge weights are ranked: \code{"magnitude"} (default),
-\code{"signed"} (rank by \code{|weight|} and require matching sign across
-replicates), or \code{"positive"}}
+\code{"signed"} (rank by \code{|weight|} and require consistent sign agreement),
+or \code{"positive"}}
 
-\item{z.min}{minimum analytical hypergeometric Z-score under
-\code{similarity.measure = "topset"} with \code{null.adjust = TRUE}; default 3.0}
+\item{z.min}{minimum analytical Z-score gate alongside exact FWER calibration; default 3.0}
+
+\item{alpha}{global family-wise error rate level under \code{null.adjust = TRUE}; default 0.05}
+
+\item{null.model}{statistical null model: \code{"exchangeable"} (default),
+\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
+
+\item{calibration}{global calibration method: \code{"exact"} (default, exact discrete
+hypergeometric FWER) or \code{"permutation"} (max-statistic permutation p-value)}
+
+\item{n.perm}{number of permutations when \code{calibration = "permutation"}; default 200}
+
+\item{selection.rule}{cutoff estimator: \code{"shell"} (default) or \code{"lcb"}}
+
+\item{min.sign.agreement}{minimum sign agreement fraction in signed mode; default 0.6}
+
+\item{seed}{optional integer seed for permutation calibration}
 }
 \value{
 A list of class \code{noisyr_adjacency_result}.
 }
 \description{
-Extends noisyR to weighted gene regulatory network (GRN)
+Extends noisyR to weighted and signed gene regulatory network (GRN)
 adjacency matrices or edge lists inferred across independent replicates
-(disjoint cell folds or donor/block groups from \code{\link{split_cells_for_grn}}).
+(disjoint cell folds or donor/spatial-block groups from \code{\link{split_cells_for_grn}}).
 By default (\code{similarity.measure = "topset"}), evaluates exact tie-aware
-geometric-grid local-shell and cumulative top-set overlap against the
-analytical hypergeometric null (unsigned or sign-aware), returning calibrated
-edge counts (including \code{K = 0} abstention when no signal crosses the
-null) and per-edge reproducibility scores.
+geometric-grid local-shell and cumulative top-set overlap with exact discrete
+upper-tail hypergeometric p-values (and exact signed multivariate-hypergeometric
+variance), family-wise error rate control at level \code{alpha}, majority
+replicate confirmation, and selectable structure-conditioned null models
+(\code{"exchangeable"}, \code{"within_target"}, \code{"within_regulator"},
+\code{"degree_preserving"}).
 }
 \examples{
 set.seed(42)
@@ -102,7 +122,8 @@ res <- noisyr_adjacency(reps, symmetric = FALSE)
 res$n.edges
 }
 \seealso{
-\code{\link{prepare_adjacency_edges}},
-\code{\link{calculate_edge_topset}}, \code{\link{adjacency_edges_from_curves}},
-\code{\link{split_cells_for_grn}}, \code{\link{infer_grn_replicates}}
+\code{\link{fit_noisyr_adjacency}}, \code{\link{select_edges}},
+\code{\link{prepare_adjacency_edges}}, \code{\link{calculate_edge_topset}},
+\code{\link{adjacency_edges_from_curves}}, \code{\link{split_cells_for_grn}},
+\code{\link{infer_grn_replicates}}
 }

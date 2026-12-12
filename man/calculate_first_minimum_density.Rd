@@ -32,7 +32,8 @@ This function is used to estimate the first local minimum of the
 density of a vector.
 It is meant to be used on the distribution of expression of genes in a sample;
 since the distribution tails off, finding the global minimum is not appropriate.
-The plot option can be used to visualise the process.
+When \code{log.transform = TRUE}, applies the exact inverse \eqn{2^x - 1} of
+\eqn{\log_2(c + 1)} (clamped at 0).
 }
 \examples{
 calculate_first_minimum_density(

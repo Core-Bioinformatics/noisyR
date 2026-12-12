@@ -10,7 +10,8 @@ calculate_expression_profile(
   unique.only = TRUE,
   mapq.unique = c(50, 255),
   slack = 200,
-  use.cigar = TRUE
+  use.cigar = TRUE,
+  include.deletions = FALSE
 )
 }
 \arguments{
@@ -33,6 +34,10 @@ whose aligned blocks reach into the exon; default 200}
 \item{use.cigar}{logical; if \code{TRUE} (default), parse BAM \code{cigar} strings for
 exact spliced/indels/clipped base coverage and exon-overlap counting; set \code{FALSE}
 for legacy ungapped \code{qwidth} coverage}
+
+\item{include.deletions}{logical; if \code{FALSE} (default, matching \code{samtools depth}),
+\code{D} deletions advance reference coordinates without emitting sequenced-base
+coverage; set \code{TRUE} to include reference-span deletions}
 }
 \value{
 A list with \code{profile} (base-position x BAM matrix) and \code{expression}
@@ -40,9 +45,11 @@ A list with \code{profile} (base-position x BAM matrix) and \code{expression}
 }
 \description{
 This function calculates the base-by-base expression profile of an exon
-in a selection of BAM files using SAMv1 CIGAR-aware alignment blocks (\code{M/=/X/D}
-contribute coverage; \code{N} intron skips do not) and counts reads with at least one
-aligned block overlapping the exon.
+in a selection of BAM files using SAMv1 CIGAR-aware alignment blocks (\code{M/=/X}
+contribute sequenced-base coverage by default, matching \code{samtools depth};
+\code{N} intron skips do not, and \code{D} deletions contribute only when
+\code{include.deletions = TRUE}) and counts reads with at least one aligned block
+overlapping the exon.
 }
 \examples{
 bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)

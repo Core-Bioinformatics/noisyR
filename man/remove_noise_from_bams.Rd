@@ -16,6 +16,8 @@ remove_noise_from_bams(
   mapq.unique = 255,
   ncores = 1,
   use.cigar = TRUE,
+  include.deletions = FALSE,
+  overwrite = FALSE,
   ...
 )
 }
@@ -48,6 +50,12 @@ default 255 (255 for STAR, 60 for HISAT2, 42 for Bowtie2, 50 for TopHat)}
 
 \item{use.cigar}{logical; if \code{TRUE} (default), test exon overlap using SAMv1 CIGAR blocks}
 
+\item{include.deletions}{logical; if \code{FALSE} (default), \code{D} deletions do not count
+as aligned exon overlap}
+
+\item{overwrite}{logical; if \code{FALSE} (default), refuse to overwrite existing files in
+\code{destination.files}}
+
 \item{...}{arguments passed on to other methods}
 }
 \value{
@@ -55,10 +63,14 @@ Invisible \code{NULL} (filtered BAM files are written to \code{destination.files
 }
 \description{
 Filters BAM files in a single duplicate-free pass, retaining only
-alignments whose SAMv1 CIGAR-aligned blocks (\code{M/=/X/D}) overlap at least one
-retained exon/gene above the noise threshold (and match \code{mapq.unique} when
-\code{unique.only = TRUE}). When no features survive filtering, a valid header-only
-BAM containing zero records is written.
+alignments whose SAMv1 CIGAR-aligned blocks (\code{M/=/X} by default, matching
+\code{samtools depth}; \code{D} included only when \code{include.deletions = TRUE})
+overlap at least one retained exon/gene above the noise threshold (and match
+\code{mapq.unique} when \code{unique.only = TRUE}). Validates that destination
+paths are unique and disjoint from all input BAMs, protects existing destination
+files unless \code{overwrite = TRUE}, and writes via unique temporary staging
+files followed by atomic rename. When no features survive filtering, a valid
+header-only BAM containing zero records is written.
 }
 \examples{
 bams <- rep(system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE), 2)
@@ -80,7 +92,8 @@ remove_noise_from_bams(
     expression = expression.summary,
     noise.thresholds = noise.thresholds,
     destination.files = out.bams,
-    mapq.unique = 99
+    mapq.unique = 99,
+    overwrite = TRUE
 )
 }
 \seealso{

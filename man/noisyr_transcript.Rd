@@ -13,6 +13,7 @@ noisyr_transcript(
   similarity.threshold = 0.25,
   method.chosen = "Boxplot-IQR",
   write.bams = TRUE,
+  expression.matrix = NULL,
   ...
 )
 }
@@ -36,17 +37,21 @@ for the transcript approach}
 \code{\link{remove_noise_from_bams}}; if \code{FALSE}, skip BAM rewriting and return
 the filtered feature table and thresholds cleanly}
 
-\item{...}{arguments passed on to individual pipeline steps}
+\item{expression.matrix}{optional external expression matrix passed to
+\code{\link{calculate_expression_similarity_transcript}}}
+
+\item{...}{additional named arguments routed to the matching pipeline step(s)}
 }
 \value{
 Invisible \code{NULL} when \code{write.bams = TRUE} (filtered BAMs are written),
-or a list containing \code{genes.filtered}, \code{noise.thresholds}, and
-\code{expression.summary} when \code{write.bams = FALSE}.
+or a list containing \code{genes.filtered}, \code{noise.thresholds},
+\code{expression.summary}, and \code{status} when \code{write.bams = FALSE}.
 }
 \description{
 Calls the functions to run each of the three steps of the pipeline
 (similarity calculation, noise quantification, noise removal), with the specified parameters.
-See the individual function documentation for more details and required arguments.
+Captures \code{expression.matrix} explicitly and routes optional \code{...} arguments
+cleanly to each pipeline step without duplicate-argument collisions.
 Required steps: \code{\link{calculate_expression_similarity_transcript}},
 \code{\link{calculate_noise_threshold}}, \code{\link{remove_noise_from_bams}}.
 Optional steps: \code{\link{calculate_noise_threshold_method_statistics}}.
@@ -62,7 +67,9 @@ out.bams <- file.path(tempdir(), paste0(seq_along(bams), "_", basename(bams), ".
 noisyr_transcript(
   bams = bams,
   genes = genes,
-  destination.files = out.bams
+  mapq.unique = 99,
+  destination.files = out.bams,
+  overwrite = TRUE
 )
 }
 \seealso{

@@ -12,7 +12,13 @@ calculate_regulator_reproducibility(
   calibrate.null = TRUE,
   fdr.threshold = 0.05,
   exclude.self = TRUE,
-  min.active.replicates = NULL
+  min.active.replicates = NULL,
+  allow.uncalibrated = FALSE,
+  block.size = 256L,
+  max.null.regs = 250L,
+  null.method = c("permutation", "cross_regulator"),
+  n.perm = 500L,
+  seed = 1L
 )
 }
 \arguments{
@@ -25,42 +31,69 @@ matrices (regulators x targets) or a \code{noisyr_grn_replicates} object}
 \item{similarity.threshold}{minimum mean pairwise similarity required for
 \code{reproducible = TRUE}; default 0.3}
 
-\item{center.targets}{logical; subtract each replicate's per-target mean
-across regulators before measuring similarity so shared target-level scaling
-(e.g. target variance / per-target normalised GENIE3 importances) does not
-create spurious correlation between decoy regulators; default \code{TRUE}}
+\item{center.targets}{logical; robustly standardise each replicate's target
+columns across non-self regulators via \code{(x - median) / MAD} (falling
+back to unit scale when \code{MAD == 0} on sparse columns) before measuring
+similarity so shared target-level location and variance scaling do not create
+spurious correlation between decoy regulators; default \code{TRUE}}
 
-\item{calibrate.null}{logical; compare each regulator's self-reproducibility
-against cross-regulator pairs \eqn{(i \ne i')} across replicates to compute
-empirical \code{p_value} and BH \code{q_value}; default \code{TRUE}}
+\item{calibrate.null}{logical; compute empirical \code{p_value} and BH
+\code{q_value} using \code{null.method}; default \code{TRUE}}
 
 \item{fdr.threshold}{maximum BH \code{q_value} required alongside
 \code{similarity.threshold} when \code{calibrate.null = TRUE}; default 0.05}
 
-\item{exclude.self}{logical; mask regulator self-edges (matching row and
-column names, or diagonal when unnamed square) before computing similarity;
-default \code{TRUE}}
+\item{exclude.self}{logical; genuinely remove regulator self-edge coordinates
+before target centering, ranking, and similarity computation; default \code{TRUE}}
 
 \item{min.active.replicates}{minimum number of replicates in which a
-regulator must have non-constant non-zero targets to be evaluated; default
+regulator must have non-constant eligible targets to be evaluated; default
 \code{ceiling(n.rep / 2)} (at least 2)}
+
+\item{allow.uncalibrated}{logical; if \code{FALSE} (default), regulators whose
+empirical null has insufficient support (\code{calibration_status ==
+"insufficient_null_support"}) are NOT marked \code{reproducible = TRUE}}
+
+\item{block.size}{regulator block size for bounded-memory computation; default \code{256L}}
+
+\item{max.null.regs}{maximum degree-stratified regulators sampled when
+\code{null.method = "cross_regulator"}; default \code{250L}}
+
+\item{null.method}{empirical null family: \code{"permutation"} (default;
+exact conditional target-coordinate permutations per regulator) or
+\code{"cross_regulator"} (degree-matched cross-regulator pairs)}
+
+\item{n.perm}{number of conditional target permutations when
+\code{null.method = "permutation"}; default \code{500L}}
+
+\item{seed}{optional integer seed for deterministic target-permutation nulls
+(caller RNG state is always preserved); default \code{1L}}
 }
 \value{
 A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{regulator}, \code{mean_similarity}, \code{min_similarity},
 \code{max_similarity}, \code{n_active_replicates}, \code{n_valid_pairs},
 \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
-\code{q_value}, and \code{reproducible}.
+\code{q_value}, \code{n_null_pairs}, \code{min_attainable_p},
+\code{calibration_status}, and \code{reproducible}.
 }
 \description{
 Evaluates per-regulator (TF) reproducibility across replicate
-adjacency matrices (regulators x targets). By default, removes shared
-target-level baseline scaling (\code{center.targets = TRUE}) and calibrates
-each regulator against an empirical cross-regulator null distribution
-(\code{calibrate.null = TRUE}, Benjamini-Hochberg \code{q_value}), preventing
-decoy regulators driven solely by shared target variance from being flagged.
-Sparse \code{dgCMatrix} inputs are transposed once for \eqn{O(\text{nnz})}
-access rather than \eqn{O(G \cdot \text{nnz})} row slicing.
+adjacency matrices (regulators x targets). Removes shared target-level median
+baselines (\code{center.targets = TRUE}), genuinely drops self-interaction
+coordinates when \code{exclude.self = TRUE} (never zero-filling them into the
+correlation), canonicalises all sparse classes (\code{dsCMatrix}, \code{dgTMatrix},
+etc.) to general \code{dgCMatrix} with sparse-native \eqn{O(\text{nnz})}
+sufficient statistics (avoiding dense \eqn{R \times nc \times nr} memory blow-up),
+and computes finite-sample empirical tail p-values
+\eqn{p_i = (1 + \#\{S^{\text{null}}_{i,b} \ge S^{\text{obs}}_i\}) / (B_i + 1)}
+(Phipson & Smyth 2010; never zero) with BH \code{q_value} and explicit
+\code{calibration_status}. By default (\code{null.method = "permutation"}),
+uses exact conditional target-coordinate permutations preserving each
+regulator's exact degree, sparsity, weight distribution, and self-exclusion
+(immune to co-regulated TF module contamination and small regulator panels);
+\code{null.method = "cross_regulator"} compares against degree-matched
+cross-regulator pairs.
 }
 \examples{
 set.seed(1)

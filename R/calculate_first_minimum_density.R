@@ -3,7 +3,8 @@
 #' density of a vector.
 #' It is meant to be used on the distribution of expression of genes in a sample;
 #' since the distribution tails off, finding the global minimum is not appropriate.
-#' The plot option can be used to visualise the process.
+#' When \code{log.transform = TRUE}, applies the exact inverse \eqn{2^x - 1} of
+#' \eqn{\log_2(c + 1)} (clamped at 0).
 #' @param mat matrix whose columns will be used; usually an expression matrix; it
 #' can also be a vector
 #' @param log.transform whether to log-transform the data before the density estimation;
@@ -23,11 +24,11 @@
 calculate_first_minimum_density <- function(mat, log.transform = TRUE, adjust = 2, makeplots = FALSE) {
   if (base::is.vector(mat)) {
     mat <- base::matrix(mat, ncol = 1L)
-  } else if (base::inherits(mat, "Matrix")) {
+  } else if (base::inherits(mat, "Matrix") || base::inherits(mat, "DelayedArray")) {
     mat <- base::as.matrix(mat)
   }
   n.cols <- base::ncol(mat)
-  firstmin.vector <- base::numeric(n.cols)
+  firstmin.vector <- base::rep(NA_real_, n.cols)
   for (j in base::seq_len(n.cols)) {
     something.is.wrong <- FALSE
     vec <- base::as.numeric(mat[, j])
@@ -77,19 +78,20 @@ calculate_first_minimum_density <- function(mat, log.transform = TRUE, adjust = 
                         ggplot2::geom_line(mapping = ggplot2::aes(x = x, y = y)) +
                         ggplot2::geom_vline(xintercept = firstmin, color = "blue"))
         }
+        # Exact mathematical inverse of log2(c + 1) is 2^x - 1 (fixes E1)
         if (log.transform) {
-          firstmin <- 2^firstmin
+          firstmin <- base::max(0, 2^firstmin - 1)
         }
         firstmin.vector[j] <- firstmin
       }
     }
   }
-  if (base::sum(firstmin.vector <= 0) > base::length(firstmin.vector) / 2) {
+  valid.min <- firstmin.vector[base::is.finite(firstmin.vector) & (firstmin.vector > 0)]
+  if (base::length(valid.min) < (n.cols / 2)) {
     base::message("Distribution does not appear to have two peaks, returning zero")
     firstmin.vector.median <- 0
   } else {
-    firstmin.vector <- firstmin.vector[firstmin.vector > 0]
-    firstmin.vector.median <- base::floor(stats::median(firstmin.vector))
+    firstmin.vector.median <- base::floor(stats::median(valid.min))
   }
   return(firstmin.vector.median)
 }

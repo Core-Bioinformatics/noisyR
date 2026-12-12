@@ -9,8 +9,8 @@ calculate_edge_concordance(
   n.elements.per.window,
   n.step.fraction = 0.05,
   delta = 1,
-  n.cores = 1L,
-  null.adjust = TRUE
+  null.adjust = TRUE,
+  n.cores = 1L
 )
 }
 \arguments{
@@ -23,10 +23,10 @@ calculate_edge_concordance(
 
 \item{delta}{allowed drop in \eqn{\log_2} tail score; default 1}
 
-\item{n.cores}{number of cores for parallelising across replicates on unix-alikes}
-
 \item{null.adjust}{logical; subtract the independence baseline
 \eqn{p_0 = \min(1, 2^{-(L_j - \delta)})}; default \code{TRUE}}
+
+\item{n.cores}{number of cores for parallelising across replicates on unix-alikes}
 }
 \value{
 A list with slots \code{expression.matrix}, \code{expression.levels},

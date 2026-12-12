@@ -9,8 +9,8 @@ split_cells_for_grn(
   n.rep = 5L,
   by = c("rows", "cols"),
   strata = NULL,
-  groups = NULL,
-  seed = NULL
+  seed = NULL,
+  groups = NULL
 )
 }
 \arguments{
@@ -26,12 +26,12 @@ whose rows or columns are partitioned according to \code{by})}
 observations (e.g. cell types) for stratified splitting; \code{NA} values are
 preserved in their own stratum rather than dropped}
 
+\item{seed}{optional integer seed for reproducible splitting (caller RNG state
+is restored on exit)}
+
 \item{groups}{optional grouping vector (e.g. donor, biological replicate,
 batch, or spatial tissue block) kept strictly intact within each fold
 (GroupKFold); cannot contain \code{NA}}
-
-\item{seed}{optional integer seed for reproducible splitting (caller RNG state
-is restored on exit)}
 }
 \value{
 A list of length \code{n.rep} containing disjoint integer index vectors
@@ -47,8 +47,9 @@ violate noisyR's independence assumption.
 For multi-donor, multi-batch, or spatial datasets, supply \code{groups}
 (e.g. donor ID, sample ID, or tissue section) so whole biological units stay
 intact within a single fold (GroupKFold) instead of leaking across folds.
-Use \code{strata} only for biological subpopulations (e.g. cell types) that
-should be balanced across folds within independent units.
+When both \code{groups} and \code{strata} are supplied, performs Stratified
+GroupKFold: keeps every group strictly intact within one fold while balancing
+stratum composition across folds.
 }
 \examples{
 folds <- split_cells_for_grn(100, n.rep = 5, seed = 42)
@@ -58,5 +59,6 @@ donor_folds <- split_cells_for_grn(length(donors), n.rep = 3, groups = donors, s
 lengths(donor_folds)
 }
 \seealso{
-\code{\link{infer_grn_replicates}}, \code{\link{noisyr_adjacency}}
+\code{\link{infer_grn_replicates}}, \code{\link{split_spatial_blocks}},
+\code{\link{noisyr_adjacency}}
 }

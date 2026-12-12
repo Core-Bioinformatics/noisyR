@@ -2,30 +2,46 @@
 % Please edit documentation in R/noisyr_containers.R
 \name{pseudobulk_aggregate}
 \alias{pseudobulk_aggregate}
-\title{Aggregate single-cell or spatial counts into sparse-native pseudobulk matrices}
+\title{Aggregate single-cell or spatial counts into sparse- and delayed-native pseudobulk matrices}
 \usage{
 pseudobulk_aggregate(
   x,
   sample.id,
   group.by = NULL,
   assay = "counts",
-  min.cells = 10L
+  min.cells = 10L,
+  layer = NULL,
+  layer.policy = c("error", "join"),
+  na.policy = c("zero", "error")
 )
 }
 \arguments{
-\item{x}{genes-by-cells count matrix or Bioconductor/Seurat container}
+\item{x}{genes-by-cells count matrix, \code{DelayedMatrix}, or Bioconductor/Seurat container}
 
 \item{sample.id}{vector of biological sample / donor / section IDs (length
-\code{ncol(x)}), or a column name in \code{colData(x)} / \code{meta.data}}
+\code{ncol(x)}, aligned by name if named), or a column name in \code{colData(x)} / \code{meta.data}}
 
 \item{group.by}{optional vector (or metadata column name) of cell types,
 clusters, or spatial niches; when supplied, returns a named list of
 pseudobulk matrices (one per group)}
 
-\item{assay}{assay/layer name to extract from containers; default \code{"counts"}}
+\item{assay}{assay name to extract from containers; default \code{"counts"}
+(for \code{Seurat} v5 objects, selects either a named assay or, when \code{layer = NULL},
+a layer on \code{DefaultAssay(x)})}
 
 \item{min.cells}{minimum number of cells required for a pseudobulk column to
 be retained; default \code{10L}}
+
+\item{layer}{optional explicit \code{Seurat} v5 layer name (e.g. \code{"counts"});
+keeps assay selection and layer selection cleanly separated}
+
+\item{layer.policy}{how to handle split \code{Seurat} v5 layers matching \code{layer}:
+\code{"error"} (default, refuses silent cell loss and prompts \code{JoinLayers()}) or
+\code{"join"} (joins matching split layers and verifies all cells are preserved)}
+
+\item{na.policy}{missing/non-finite entry handling across dense, sparse, and delayed
+representations: \code{"zero"} (default, treats NA/non-finite as 0 identically across
+all storage classes) or \code{"error"} (raises an error if any non-finite value is present)}
 }
 \value{
 If \code{group.by} is \code{NULL}, a numeric matrix (genes x samples)
@@ -36,10 +52,13 @@ are omitted with a message).
 \description{
 Sums feature counts across cells belonging to each biological
 sample / donor / spatial niche using sparse matrix multiplication
-(\code{counts \%*\% indicator}), avoiding densification of large single-cell
-matrices. Supports dense matrices, sparse \code{Matrix} (\code{dgCMatrix}),
+(\code{counts \%*\% indicator}) or blockwise \code{DelayedArray} reads, avoiding
+densification of large single-cell matrices. Supports dense matrices, sparse
+\code{Matrix} (\code{dgCMatrix}, \code{dsCMatrix}, etc.), \code{DelayedMatrix},
 \code{SummarizedExperiment}, \code{SingleCellExperiment} (including
-\code{SpatialExperiment}), and \code{Seurat} objects.
+\code{SpatialExperiment}), and \code{Seurat} v4/v5 objects.
+Named \code{sample.id} and \code{group.by} vectors are strictly aligned by cell
+name rather than consumed positionally.
 }
 \examples{
 set.seed(1)

@@ -18,9 +18,11 @@
 #' @param minimum.similar.windows number of windows that a window needs to be similar to (including itself)
 #' in order to be accepted as optimal; default is 3, but can be reduced to 2 if no optimum is found
 #' @param save.plot name of the pdf in which to print the output plot
-#' showing the distribution of JSE by window; output to the active device by default
+#' showing the distribution of JSE by window; if \code{NULL}, no file is written
 #' @param n.cores number of cores passed to \code{\link{calculate_expression_similarity_counts}}
 #' @param seed optional integer seed for reproducible subsampling (restores caller RNG state)
+#' @param make.plot logical; whether to print the JSE boxplot to the active graphics device
+#' when \code{save.plot = NULL}; defaults to \code{interactive()}
 #' @return A single value of the optimal number of elements per window.
 #' If no optimal value was found, this function returns \code{NULL}.
 #' @export
@@ -40,7 +42,8 @@ optimise_window_length <- function(
   minimum.similar.windows = 3,
   save.plot = NULL,
   n.cores = 1,
-  seed = NULL
+  seed = NULL,
+  make.plot = base::interactive()
 ) {
   if (!base::is.null(seed)) {
     has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
@@ -125,9 +128,13 @@ optimise_window_length <- function(
   if (!base::is.null(save.plot)) {
     grDevices::pdf(save.plot)
     base::on.exit(grDevices::dev.off(), add = TRUE)
-  }
-  if (base::any(base::is.finite(tbl.jse.all$JSE))) {
-    base::print(p)
+    if (base::any(base::is.finite(tbl.jse.all$JSE))) {
+      base::print(p)
+    }
+  } else if (base::isTRUE(make.plot)) {
+    if (base::any(base::is.finite(tbl.jse.all$JSE))) {
+      base::print(p)
+    }
   }
 
   jse.by.window.list <- base::lapply(tbl.jse.list, function(tb) {
