@@ -6,6 +6,86 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
 
 ## Unreleased (`v2` — `2.0.0.9000`)
 
+### Wave 6 — Public Beta / RC Hardening (Ergodic Coupled Curveball, Saddlepoint Tails, Amplitude-Stratified Regulator QC & H5AD Interop)
+- **Ergodic, Coherent Coupled Fixed-Degree Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Rewrote `noisyr_curveball_null_c` with `int64_t` overflow-safe `burn_in`/`thin`,
+    Berger & Müller-Hannemann (2010) directed 3-cycle reorientations (single-
+    and cross-class, lazy 1/2, exact `MH = 1`), directed and undirected
+    cross-class alternating 4-cycle flips (unlocking signed `2x2` checkerboards
+    and signed undirected `K4`), exact Fosdick et al. (2018) loopy undirected
+    2-edge-swaps (`MH = 1` creation / `1/2` destruction), fresh mutable R
+    allocations (avoiding R 4.5 singleton `ScalarLogical` mutation), and
+    **lockstep coupled `R`-replicate draws**:
+    - Directed 3-cycle (`exp = 1.500`): `mean = 1.5232`, `incompat = 0.0000`, `cor = 1.0000`, `min_ess = 3,916.8`.
+    - Signed `2x2` checkerboard (`exp = 2.000`): `mean = 1.9910`, `incompat = 0.0000`, `cor = 1.0000`, `min_ess = 4,000.0`.
+    - Signed undirected `K4` (`exp = 3.333`): `mean = 3.3660`, `incompat = 0.0000`, `cor = 1.0000`, `min_ess = 4,000.0`.
+    - Loopy undirected 3-vertex (`exp = 1.000`): `mean = 1.0045`, `incompat = 0.0000`, `cor = 1.0000`, `min_ess = 3,966.3`.
+    - `diag(4)` (`B = 10,000`, `exp = 1.000`, `p4 = 0.0417`): `mean = 1.0105`, `p4 = 0.0439`, `incompat = 0.0000`, `cor = 1.0000`, `min_ess = 9,908.2`.
+    - Coupled Rasch hub null (`40` trials): `0.00` global FWER, `0/40` false selections; coupled hot-target null (`40` trials): `0.10` global FWER, `0/40` false selections.
+  - Exposed `min_ess`, `median_ess`, `max_lag1_acf`, `chain_frozen`,
+    `calibration_method = "curveball_maxz"`, and accurate executed
+    `mc_n_perm`/`mc_min_p`; rejected `null.model = "expected_degree"` with
+    `calibration %in% c("joint", "permutation")`.
+- **Exact Complementary DP, Saddlepoint Large-Deviation Tails & Per-Cell Method Provenance (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Added exact complementary DP (`S_miss = S_cap - S_need <= dp_lim`, including
+    `signed_single_upper_lpmf_log`) and Lugannani-Rice CC1 CGF saddlepoint
+    approximation (`hyper_cgf_t`, `signed_cgf_t`, `saddlepoint_cc1_tail_log`,
+    conservative Chernoff fallback) with per-cell `shell_p_method` and
+    `cum_p_method` provenance matrices in `calculate_edge_topset()`:
+    - Unsigned `k = 1025` complement DP: `err = 0.000e+00` (`exact_complement`).
+    - Signed `k = 257` complement DP: `err = 4.547e-13` (`exact_complement`).
+    - Stratified boundary `S = 1024` (exact): `err = 2.842e-14`; `S = 1026`
+      (saddlepoint): `-151.580079` vs exact `-151.580084` (`err = 4.798e-06`).
+- **Amplitude- & Occupancy-Stratified Regulator QC + Exact Besag-Clifford Refinement (`R/noisyr_adjacency_ext.R`, `src/sliding_cor.c`):**
+  - Upgraded `calculate_regulator_reproducibility()` with direct centering of
+    100%-occupied/high-offset sparse columns (`1e8`/`1e12` offset parity
+    `max|sparse - dense| = 2.220e-16`), exact `O(nnz)` `MAD == 0 -> col_rms`
+    target standardization, leave-one-regulator-out 1D occupancy stratification
+    for all `nr >= 3`, and difference/background amplitude stratification:
+    - Weighted hub nulls (`amp = 4`, `amp = 100` centered & uncentered, small
+      `nr = 9` `amp = 10`): `0/30` false discoveries in every regime.
+    - Planted power (`20` trials, 3 true TFs + 97 null amid 20 `amp = 100`
+      hubs): `TP = 3.00/3` (`100%`), `FP = 0.000/97` for both `n.perm = 999`
+      and `adaptive.perm = TRUE` (`n.perm = 199`).
+  - Added C99 `noisyr_sparse_perm_adaptive_c` (`adaptive.perm = TRUE`,
+    `max.perm`) plus `min_bh_rank_attainable`, `bh_resolution_adequate`,
+    `attr("n_perm_for_single_discovery")`, and `attr("n_target_strata")`:
+    `20,000 x 20,000 x 5` sparse resolves `3/3` planted TFs (`0/19,997` FP,
+    `min_q = 0.01667`) in `23.17s`, `VmHWM = 434.6 MB`.
+- **Representation Invariance, Adaptive Empty-Prefix Widening, LSM Streaming & C99 Annotation:**
+  - Replaced `"\r"` composite keys with bijective length-prefixed
+    `.encode_edge_keys()`/`.decode_edge_keys()`; fixed exact 53-bit unbiased
+    `.sample_distinct_ids()` (`256/256` mod-256 classes at `n = 2^40`,
+    `chisq_p = 0.6308`).
+  - Unified dense and sparse pre-truncation `grn_universe` validation,
+    rejected fractional `n.total`, and enforced `full.adj` universe validation
+    across all weight modes.
+  - Added adaptive empty-prefix widening (`max.top.m = NULL`) with explicit
+    `truncation_status = "complete" | "budget_truncated_unresolved"`, power-of-two
+    LSM levelled exact streaming deduplication (`deduplication_mode = "exact" |
+    "buffer_approximate"`), and C99 `noisyr_row_median_iqr_c` replacing the R
+    row loop in `.annotate_selected_edges()` (`1.5M x 2` in `0.069s`).
+- **BAM/GTF, AnnData H5AD Round-Trip, PR Curve, Vignette & Shiny Polish:**
+  - Independently canonicalized `.bam.bai`/`.bai` sidecars (including symlinked
+    sidecars) in `remove_noise_from_bams()`, rejected overlapping output
+    BAM/sidecar paths and directory targets, guarded `Sys.readlink()` `NA`
+    values, enforced full-set sample-name alignment in `noisyr_transcript()` and
+    `remove_noise_from_bams()`, and stripped whitespace-only GTF `gene_id`s
+    before and after `URLdecode()`.
+  - Enforced `"counts"` assay ordering and explicit `x_mapping = "counts"` /
+    `X_name = "counts"` in `export_noisyr_anndata()`, verified by physical R
+    (`anndataR`) <-> Python (`anndata`) H5AD round-trip on both normal and
+    reversed assay order; declared `anndataR` and `rhdf5` in `DESCRIPTION`
+    `Suggests`.
+  - Fixed `pr_curve()` exact tie-averaged AP, Yang et al. (2019) DOI
+    (`10.1016/j.cels.2019.03.012`), and Shiny injective CSV escaping,
+    fit-parameter/empty-upload state invalidation, and explicit seed `42L`.
+- **Quality Gates:** `632/632` `testthat` expectations passing (`0` fail, `0`
+  warn, `0` skip); `-Wall -Wextra -Wpedantic -fsanitize=undefined
+  -fno-sanitize-recover=all` compile clean with zero warnings and `632/632`
+  UBSan passing; full `R CMD check --as-cran --no-manual` with vignette
+  rebuilding: `0 ERRORs, 0 WARNINGs`.
+
 ### Wave 5 — Exact Fixed-Degree & Stratified Nulls, Joint Power, C99 & Integrity Hardening
 - **Exact Stratified Convolution, Fixed-Degree Curveball MCMC & Signed Exact Tails (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
   - Upgraded `noisyr_topset_stratified_c` to strip deterministic strata (`S_det`)

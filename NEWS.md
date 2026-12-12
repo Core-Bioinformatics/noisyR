@@ -1,5 +1,66 @@
 # noisyr 2.0.0.9000
 
+## Wave 6 — Public Beta / RC Hardening (Ergodic Coupled Curveball, Saddlepoint Tails, Amplitude-Stratified Regulator QC & H5AD Round-Trip)
+
+* **Ergodic, Coherent Coupled Fixed-Degree Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Added Berger & Müller-Hannemann (2010) directed 3-cycle reorientations
+    (single- and cross-class, exact `MH = 1`), directed and undirected
+    cross-class alternating 4-cycle flips (unlocking signed `2x2` checkerboards
+    and signed undirected `K4`), exact Fosdick et al. (2018) loopy undirected
+    2-edge-swaps, `int64_t` overflow-safe `burn_in`/`thin`, and lockstep
+    coupled `R`-replicate draws (`0.0000` reciprocal incompatibilities,
+    `cor = 1.0000`, `min_ess >= 3,916` across all five adversarial graph
+    families; coupled Rasch null `0.05` global FWER, `0/40` false selections).
+  - Exposed `min_ess`, `median_ess`, `max_lag1_acf`, `chain_frozen`,
+    `calibration_method = "curveball_maxz"`, and accurate executed
+    `mc_n_perm`/`mc_min_p`; explicitly rejected `null.model = "expected_degree"`
+    with `calibration %in% c("joint", "permutation")`.
+* **Exact Complementary DP, Saddlepoint Large-Deviation Tails & Method Provenance (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Added exact complementary DP (`S_miss = S_cap - S_need <= dp_lim`;
+    `0.000e+00` error at unsigned `k = 1025`, `4.55e-13` at signed `k = 257`)
+    and Lugannani-Rice CC1 CGF saddlepoint approximation (`4.80e-06` error
+    across the `S = 1024 -> 1026` boundary, with conservative Chernoff
+    fallback) plus per-cell `shell_p_method` / `cum_p_method` provenance
+    matrices in `calculate_edge_topset()`.
+* **Amplitude- & Occupancy-Stratified Regulator QC + Adaptive Besag-Clifford Refinement (`R/noisyr_adjacency_ext.R`, `src/sliding_cor.c`):**
+  - Eliminated weighted target-hub (`4x-100x`), small-ensemble (`nr = 9`), and
+    uncentered (`center.targets = FALSE`) null inflation via exact `O(nnz)`
+    `MAD == 0 -> col_rms` target standardization + leave-one-regulator-out 1D
+    occupancy (`nr >= 3`) and difference/background amplitude stratification:
+    `0/30` false discoveries on every null while preserving `3.00/3` (`100%`)
+    planted-TF power (`0.000/97` FP).
+  - Fixed centered sparse `1e8`/`1e12` offset cancellation (`max|sparse - dense|
+    = 2.22e-16`), and added exact C99 Besag-Clifford (1991) sequential
+    permutation refinement (`adaptive.perm = TRUE`, `max.perm`,
+    `noisyr_sparse_perm_adaptive_c`) plus `min_bh_rank_attainable`,
+    `bh_resolution_adequate`, `attr("n_perm_for_single_discovery")`, and
+    `attr("n_target_strata")` (`20,000 x 20,000 x 5` sparse resolves `3/3`
+    planted TFs, `0/19,997` FP, `min_q = 0.0167` in `23.17s`, `VmHWM = 434.6 MB`).
+* **Representation Invariance, Adaptive Widening, LSM Streaming & C99 Annotation:**
+  - Replaced `"\r"` composite keys with bijective length-prefixed
+    `.encode_edge_keys()`/`.decode_edge_keys()`, fixed exact 53-bit unbiased
+    `.sample_distinct_ids()` (`256/256` mod-256 classes at `n = 2^40`,
+    `chisq_p = 0.6308`), unified dense/sparse pre-truncation universe and
+    `full.adj` endpoint validation, rejected fractional `n.total`, added
+    adaptive empty-prefix widening (`max.top.m = NULL`, `truncation_status`),
+    upgraded exact streaming deduplication to true power-of-two LSM levelled
+    merging (`deduplication_mode`), and replaced the R row loop in
+    `.annotate_selected_edges()` with C99 `noisyr_row_median_iqr_c`
+    (`1.5M x 2` in `0.069s`).
+* **BAM/GTF, AnnData H5AD Round-Trip, PR Curve, Docs & Shiny Hardening:**
+  - Hardened `remove_noise_from_bams()` against symlinked `.bai` sidecar
+    overwrites, overlapping output BAM/sidecar paths, directory destinations,
+    and `Sys.readlink()` `NA` handling; enforced exact full-set sample-name
+    alignment in `noisyr_transcript()` and `remove_noise_from_bams()`; dropped
+    whitespace-only GTF `gene_id`s before and after `URLdecode()`.
+  - Enforced `"counts"` assay priority and explicit `x_mapping = "counts"` /
+    `X_name = "counts"` in `export_noisyr_anndata()` (verified via physical
+    R `anndataR` <-> Python `anndata` H5AD round-trip on normal and reversed
+    assay order; added `anndataR` and `rhdf5` to `DESCRIPTION` `Suggests`).
+  - Fixed `pr_curve()` exact tie-averaged AP, Yang et al. (2019) DOI in
+    `vignettes/vignette_noisyr_counts.Rmd`, and Shiny injective CSV escaping,
+    fit-parameter/empty-upload state invalidation, and explicit seed `42L`.
+
 ## Wave 5 — Exact Fixed-Degree & Stratified Nulls, Joint Power, C99 & Integrity Hardening
 
 * **Exact Stratified DP Convolution & Fixed-Degree Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**

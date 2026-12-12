@@ -1065,3 +1065,211 @@ test_that("Wave 5 GRN statistical, structural, replay, Arrow, and regulator QC r
   expect_identical(names(formals(prepare_adjacency_edges_streaming))[8L], "seed")
   expect_identical(names(formals(noisyr_adjacency_streaming))[19L], "seed")
 })
+
+test_that("Wave 6 release-gate: regulator R1/R3/adaptive, exact complement & saddlepoint, Curveball ergodicity & coherence, universe & streaming", {
+  # 1. R3 HIGH: Sparse centered regulator QC with 1e8 / 1e12 offset agrees with dense!
+  set.seed(111)
+  base_m <- matrix(stats::rnorm(20 * 100), 20, 100,
+                   dimnames = list(paste0("TF", 1:20), paste0("G", 1:100)))
+  for (off in c(1e8, 1e12)) {
+    m_off <- base_m + off
+    s_off <- Matrix::Matrix(m_off, sparse = TRUE)
+    qd <- calculate_regulator_reproducibility(list(m_off, m_off), center.targets = TRUE, calibrate.null = FALSE)
+    qs <- calculate_regulator_reproducibility(list(s_off, s_off), center.targets = TRUE, calibrate.null = FALSE)
+    expect_equal(qs$mean_similarity, qd$mean_similarity, tolerance = 1e-6)
+    expect_true(all(qs$mean_similarity > 0.999))
+  }
+
+  # 2. R1 CRITICAL: Weighted target hubs (amp = 100), small nr = 9, and center.targets = FALSE all controlled!
+  set.seed(202)
+  # (a) Weighted target hubs: amplitude 100 on 20 targets at 40% occupancy, 1 elsewhere
+  reps_wh <- replicate(3, {
+    x <- matrix(0, 30, 1000, dimnames = list(paste0("TF", 1:30), paste0("G", 1:1000)))
+    for (j in 1:20) x[sample.int(30, 12), j] <- 100
+    for (j in 21:1000) x[sample.int(30, 12), j] <- 1
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  qc_wh <- calculate_regulator_reproducibility(reps_wh, n.perm = 199L, seed = 1L)
+  expect_lte(sum(qc_wh$reproducible), 2L)
+  qc_wh_nc <- calculate_regulator_reproducibility(reps_wh, center.targets = FALSE, n.perm = 199L, seed = 1L)
+  expect_lte(sum(qc_wh_nc$reproducible), 2L)
+
+  # (b) Small regulator set nr = 9 with sparse target hubs
+  reps_nr9 <- replicate(3, {
+    x <- matrix(0, 9, 500, dimnames = list(paste0("TF", 1:9), paste0("G", 1:500)))
+    for (j in 1:20) x[sample.int(9, 4), j] <- 10
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  qc_nr9 <- calculate_regulator_reproducibility(reps_nr9, n.perm = 199L, seed = 1L)
+  expect_lte(sum(qc_nr9$reproducible), 1L)
+
+  # (c) Adaptive Besag-Clifford sequential permutation discovers planted TFs even when n.perm < nr / alpha
+  set.seed(303)
+  nr_a <- 200L; nc_a <- 400L
+  reps_ad <- replicate(3, {
+    i_idx <- sample.int(nr_a, 2000, replace = TRUE)
+    j_idx <- sample.int(nc_a, 2000, replace = TRUE)
+    Matrix::sparseMatrix(i = i_idx, j = j_idx, x = stats::rexp(2000), dims = c(nr_a, nc_a),
+                         dimnames = list(paste0("TF", seq_len(nr_a)), paste0("G", seq_len(nc_a))))
+  }, simplify = FALSE)
+  # Plant 3 identical sparse TF profiles
+  for (r in 2:3) reps_ad[[r]][1:3, ] <- reps_ad[[1]][1:3, ]
+  qc_ad <- calculate_regulator_reproducibility(reps_ad, n.perm = 99L, adaptive.perm = TRUE,
+                                               max.perm = 10000L, seed = 7L)
+  expect_true(all(qc_ad$reproducible[1:3]))
+  expect_lte(sum(qc_ad$reproducible[4:nr_a]), 1L)
+  expect_true(all(c("min_bh_rank_attainable", "bh_resolution_adequate") %in% names(qc_ad)))
+
+  # 3. Exact complementary DP & Lugannani-Rice saddlepoint continuity + method disclosure (k=1025 & signed k=257)
+  k_u <- 1025L
+  ranks_u <- matrix(as.double(seq_len(k_u)), nrow = k_u, ncol = 3L)
+  signs_u <- matrix(1L, nrow = k_u, ncol = 3L)
+  res_u <- .Call(noisyr:::.C_noisyr_topset_overlap_c, ranks_u, signs_u, as.double(k_u), 1.0, 2000.0, FALSE, TRUE)
+  exact_lp_u <- 2 * stats::dhyper(k_u, k_u, 2000 - k_u, k_u, log = TRUE)
+  expect_equal(res_u$log_cum_p[1, 1], exact_lp_u, tolerance = 1e-10)
+  expect_identical(res_u$cum_p_method[1, 1], 2L) # exact_complement
+
+  # Signed k = 257 identical replicates (a=128, b=129, N=2000): S_miss = 0 -> exact_complement!
+  k_s <- 257L
+  ranks_s <- matrix(as.double(seq_len(k_s)), nrow = k_s, ncol = 3L)
+  signs_s <- matrix(rep(c(rep(1L, 128L), rep(-1L, 129L)), 3L), nrow = k_s, ncol = 3L)
+  res_s <- .Call(noisyr:::.C_noisyr_topset_overlap_c, ranks_s, signs_s, as.double(k_s), 1.0, 2000.0, TRUE, TRUE)
+  expect_identical(res_s$cum_p_method[1, 1], 2L)
+  # Exact probability of matching all 128+ and 129- in 2 independent replicates = (lfactorial(128)+lfactorial(129)+lfactorial(2000-257)-lfactorial(2000)) * 2
+  exact_lp_s <- 2 * (lfactorial(128) + lfactorial(129) + lfactorial(2000 - 257) - lfactorial(2000))
+  expect_equal(res_s$log_cum_p[1, 1], exact_lp_s, tolerance = 1e-8)
+
+  # True interior large sum (S_need = 2200 > 1024 && S_miss = 2800 > 1024): saddlepoint disclosed & accurate!
+  n_rows_i <- 5300L
+  ranks_int <- matrix(Inf, n_rows_i, 3L)
+  ranks_int[1:2500, 1] <- as.double(1:2500)
+  ranks_int[c(1:1100, 2501:3900), 2] <- as.double(1:2500)
+  ranks_int[c(1:1100, 3901:5300), 3] <- as.double(1:2500)
+  signs_int <- matrix(1L, n_rows_i, 3L)
+  res_int <- .Call(noisyr:::.C_noisyr_topset_overlap_c, ranks_int, signs_int, c(1024.0, 2500.0), 1.0, 20000.0, FALSE, TRUE)
+  expect_identical(res_int$cum_p_method[2, 1], 3L) # saddlepoint
+  expect_true(is.finite(res_int$log_cum_p[2, 1]) && res_int$log_cum_p[2, 1] < -500)
+
+  # 4. Fixed-degree Curveball ergodicity & coherent coupled replicate draws!
+  # (a) Loopless directed 3-cycle: expected overlap = 1.5 (50/50 split between 0 and 3)
+  cyc <- matrix(0, 3, 3, dimnames = list(paste0("G", 1:3), paste0("G", 1:3)))
+  cyc[1, 2] <- cyc[2, 3] <- cyc[3, 1] <- 1
+  e_cyc <- prepare_adjacency_edges(list(cyc, cyc), symmetric = FALSE)
+  u_cyc <- calculate_edge_topset(e_cyc, grid.k = 3, delta = 0, null.model = "degree_preserving", n.perm = 400L, seed = 1L)
+  expect_gt(u_cyc$n_accepted_swaps, 0)
+  expect_false(u_cyc$chain_frozen)
+  expect_equal(mean(u_cyc$null_cum_hits[, 1]), 1.5, tolerance = 0.25)
+  expect_identical(u_cyc$null_cum_hits[, 1], u_cyc$null_cum_hits[, 2])
+
+  # (b) Fully occupied 2x2 signed checkerboard: mixes between 0 and 4 (mean = 2.0)
+  chk <- matrix(c(1, -1, -1, 1), 2, 2, dimnames = list(c("TF1", "TF2"), c("G1", "G2")))
+  e_chk <- prepare_adjacency_edges(list(chk, chk), symmetric = FALSE, weight.mode = "signed")
+  u_chk <- calculate_edge_topset(e_chk, grid.k = 4, delta = 0, null.model = "degree_preserving", n.perm = 400L, seed = 2L)
+  expect_gt(u_chk$n_accepted_swaps, 0)
+  expect_equal(mean(u_chk$null_cum_hits[, 1]), 2.0, tolerance = 0.35)
+  expect_identical(u_chk$null_cum_hits[, 1], u_chk$null_cum_hits[, 2])
+
+  # (c) Undirected signed K4 with positive perfect matching: mixes across 3 matchings (mean = 10/3 = 3.333)
+  k4 <- matrix(-1, 4, 4, dimnames = list(paste0("V", 1:4), paste0("V", 1:4)))
+  diag(k4) <- 0; k4[1, 2] <- k4[2, 1] <- k4[3, 4] <- k4[4, 3] <- 1
+  e_k4 <- prepare_adjacency_edges(list(k4, k4), symmetric = TRUE, weight.mode = "signed")
+  u_k4 <- calculate_edge_topset(e_k4, grid.k = 6, delta = 0, null.model = "degree_preserving", n.perm = 400L, seed = 3L)
+  expect_gt(u_k4$n_accepted_swaps, 0)
+  expect_equal(mean(u_k4$null_cum_hits[, 1]), 10 / 3, tolerance = 0.35)
+  expect_identical(u_k4$null_cum_hits[, 1], u_k4$null_cum_hits[, 2])
+
+  # (d) Undirected 3-vertex graph with 1 loop + 1 edge (exclude.self = FALSE): exact MH mixes 50/50 (mean = 1.0)
+  lp3 <- matrix(0, 3, 3, dimnames = list(paste0("V", 1:3), paste0("V", 1:3)))
+  lp3[1, 1] <- 1; lp3[2, 3] <- lp3[3, 2] <- 1
+  u_lp3_univ <- grn_universe(paste0("V", 1:3), symmetric = TRUE, exclude.self = FALSE)
+  e_lp3 <- prepare_adjacency_edges(list(lp3, lp3), symmetric = TRUE, n.total = u_lp3_univ)
+  u_lp3 <- calculate_edge_topset(e_lp3, grid.k = 2, delta = 0, null.model = "degree_preserving", n.perm = 400L, seed = 4L)
+  expect_gt(u_lp3$n_accepted_swaps, 0)
+  expect_equal(mean(u_lp3$null_cum_hits[, 1]), 1.0, tolerance = 0.25)
+  expect_identical(u_lp3$null_cum_hits[, 1], u_lp3$null_cum_hits[, 2])
+
+  # (e) diag(4) coherent coupled reciprocal identity: 0% incompatible, cor == 1.0, mc_n_perm matches actual B!
+  d4 <- diag(4); dimnames(d4) <- list(paste0("TF", 1:4), paste0("G", 1:4))
+  e_d4 <- prepare_adjacency_edges(list(d4, d4), symmetric = FALSE)
+  u_d4 <- calculate_edge_topset(e_d4, grid.k = 4, delta = 0, null.model = "degree_preserving", n.perm = 10L, seed = 1L)
+  expect_identical(u_d4$mc_n_perm, 20L)
+  expect_equal(u_d4$mc_min_p, 1 / 21)
+  expect_identical(u_d4$null_cum_hits[, 1], u_d4$null_cum_hits[, 2])
+  expect_true(all(u_d4$cum_p_method == "mcmc"))
+
+  # 5. expected_degree + joint/permutation cleanly rejected; degree_preserving records calibration_method = "curveball_maxz"
+  expect_error(
+    fit_noisyr_adjacency(list(d4, d4), null.model = "expected_degree", calibration = "joint"),
+    "expected_degree"
+  )
+  expect_error(
+    fit_noisyr_adjacency(list(d4, d4), null.model = "expected_degree", calibration = "permutation"),
+    "expected_degree"
+  )
+  fit_cb <- fit_noisyr_adjacency(list(d4, d4), null.model = "degree_preserving", calibration = "exact", n.perm = 50L, seed = 1L)
+  expect_identical(fit_cb$calibration$method, "curveball_maxz")
+  expect_identical(fit_cb$curves$calibration_method, "curveball_maxz")
+
+  # 6. Exact 53-bit .sample_distinct_ids uniformity at 2^40 (all 256 residue classes populated!)
+  set.seed(5)
+  ids_40 <- noisyr:::.sample_distinct_ids(2^40, 10000L)
+  expect_equal(length(unique(ids_40)), 10000L)
+  expect_gt(length(unique(ids_40 %% 256)), 240L)
+
+  # 7. Adaptive empty-prefix widening recovers delayed signal K = 39 from top.m = 2 and top.m = 10!
+  a_del <- matrix(0, 20, 50, dimnames = list(paste0("TF", 1:20), paste0("G", 1:50)))
+  a_del[1:40] <- 400:361
+  b_del <- a_del
+  b_del[1:5] <- 0
+  b_del[41:45] <- 400:396
+  res_full <- suppressMessages(noisyr_adjacency(list(a_del, b_del), top.m = NULL, warn.overlap = FALSE))
+  res_m2   <- suppressMessages(noisyr_adjacency(list(a_del, b_del), top.m = 2L, warn.overlap = FALSE))
+  res_m10  <- suppressMessages(noisyr_adjacency(list(a_del, b_del), top.m = 10L, warn.overlap = FALSE))
+  expect_equal(res_m2$n.edges, res_full$n.edges)
+  expect_equal(res_m10$n.edges, res_full$n.edges)
+  expect_identical(res_m2$truncation_status, "complete")
+  # Explicit tight budget reports budget_truncated_unresolved honestly
+  res_cap <- suppressMessages(noisyr_adjacency(list(a_del, b_del), top.m = 10L, max.top.m = 10L, warn.overlap = FALSE))
+  expect_identical(res_cap$truncation_status, "budget_truncated_unresolved")
+  expect_identical(res_cap$status, "budget_truncated_unresolved")
+
+  # 8. Representation-invariant universe validation & collision-free keys (embedded \r)
+  m10 <- matrix(0, 10, 10, dimnames = list(paste0("TF", 1:10), paste0("G", 1:10)))
+  m10[1:10, 1:4] <- seq_len(40)
+  s10 <- Matrix::Matrix(m10, sparse = TRUE)
+  expect_error(prepare_adjacency_edges(list(m10, m10), n.total = 60), "smaller")
+  expect_error(prepare_adjacency_edges(list(s10, s10), n.total = 60), "smaller")
+  expect_error(prepare_adjacency_edges(list(m10, m10), n.total = 100.5), "integer")
+  expect_error(grn_universe(paste0("TF", 1:5), paste0("G", 1:5), n.total = 25.5), "integer")
+
+  # Out-of-universe edge below top.m rejected consistently on BOTH dense and sparse!
+  u_sub <- grn_universe(paste0("TF", 1:10), c(paste0("G", 1:3), paste0("Z", 1:10)), symmetric = FALSE)
+  expect_error(prepare_adjacency_edges(list(m10, m10), top.m = 5L, n.total = u_sub), "outside")
+  expect_error(prepare_adjacency_edges(list(s10, s10), top.m = 5L, n.total = u_sub), "outside")
+
+  # full.adj with unrelated endpoints rejected in magnitude AND signed modes!
+  repl_bad <- data.frame(from = paste0("other", 1:20), to = "Q", weight = 20:1, stringsAsFactors = FALSE)
+  expect_error(
+    suppressMessages(noisyr_adjacency(list(a_del, b_del), full.adj = repl_bad, warn.overlap = FALSE)),
+    "outside"
+  )
+
+  # Embedded carriage-return endpoints never collide or fabricate endpoints
+  df_cr <- data.frame(from = c("a\rb", "a"), to = c("c", "b\rc"), weight = c(10, 5), stringsAsFactors = FALSE)
+  e_cr <- prepare_adjacency_edges(list(df_cr, df_cr), symmetric = FALSE)
+  expect_equal(nrow(e_cr$edge.table), 2L)
+  expect_identical(sort(e_cr$edge.table$from), sort(c("a\rb", "a")))
+  expect_identical(sort(e_cr$edge.table$to), sort(c("c", "b\rc")))
+
+  # Streaming buffer_approximate label & exact LSM deduplication over 70 small chunks
+  src_lsm <- function(cb) {
+    for (ci in 1:70) cb(paste0("TF", ci), paste0("G", 1:5), c(5, 4, 3, 2, 1))
+    cb("TF1", "G1", -5)
+  }
+  e_buf <- prepare_adjacency_edges_streaming(list(src_lsm, src_lsm), top.m = 20L, weight.mode = "signed", deduplicate = "buffer")
+  e_ex  <- prepare_adjacency_edges_streaming(list(src_lsm, src_lsm), top.m = 20L, weight.mode = "signed", deduplicate = "exact")
+  expect_identical(e_buf$deduplication_mode, "buffer_approximate")
+  expect_identical(e_ex$deduplication_mode, "exact")
+  idx_tf1 <- which(e_ex$edge.table$from == "TF1" & e_ex$edge.table$to == "G1")
+  expect_identical(e_ex$signs[idx_tf1, 1], 0L)
+})

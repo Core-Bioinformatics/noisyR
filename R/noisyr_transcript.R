@@ -91,11 +91,11 @@ noisyr_transcript <- function(
     expr.cn <- base::colnames(expression.matrix)
     bam.base <- base::basename(bams)
     if (!base::is.null(expr.cn)) {
-      if (base::all(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
-        base::stop("Order of bams does not match colnames(expression.matrix); align inputs before transcript analysis")
+      if (base::any(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
+        base::stop("Order or identity of bams does not match colnames(expression.matrix); align inputs before transcript analysis")
       }
-      if (base::all(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
-        base::stop("Order of basename(bams) does not match colnames(expression.matrix); align inputs before transcript analysis")
+      if (base::any(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
+        base::stop("Order or identity of basename(bams) does not match colnames(expression.matrix); align inputs before transcript analysis")
       }
     }
   }

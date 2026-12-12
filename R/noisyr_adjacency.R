@@ -345,9 +345,10 @@ grn_universe <- function(
     )
   }
   n.use <- if (!base::is.null(n.total)) base::as.double(n.total) else n.calc
-  if (!base::is.finite(n.use) || n.use < 2) {
-    base::stop("Candidate universe must contain at least 2 edges")
+  if (!base::is.finite(n.use) || n.use < 2 || base::abs(n.use - base::round(n.use)) > 1e-8) {
+    base::stop("Candidate universe size n.total must be a finite integer >= 2")
   }
+  n.use <- base::round(n.use)
   res <- base::list(
     regulators = regulators,
     targets = targets,
@@ -375,6 +376,33 @@ grn_universe <- function(
     }
   }
   base::list(from = from, to = to)
+}
+
+# Bijective, collision-free composite edge keys supporting arbitrary endpoint characters (incl. \r, \n, \x1f)
+.encode_edge_keys <- function(from, to) {
+  if (base::length(from) == 0L) return(base::character(0))
+  base::paste0(base::nchar(from, type = "chars"), "\x1f", from, to)
+}
+
+.decode_edge_keys <- function(keys) {
+  if (base::length(keys) == 0L) {
+    return(base::list(from = base::character(0), to = base::character(0)))
+  }
+  pos <- base::regexpr("\x1f", keys, fixed = TRUE)
+  len.f <- base::as.integer(base::substr(keys, 1L, pos - 1L))
+  from <- base::substr(keys, pos + 1L, pos + len.f)
+  to <- base::substr(keys, pos + len.f + 1L, base::nchar(keys, type = "chars"))
+  base::list(from = from, to = to)
+}
+
+# Map integer C tail-probability method codes to human-readable character labels
+.decode_pval_method_matrix <- function(code.mat) {
+  if (base::is.null(code.mat)) return(NULL)
+  lbl <- base::c("exact", "exact_complement", "saddlepoint", "chernoff_bound", "mcmc", "normal_fallback")
+  out <- base::matrix(NA_character_, base::nrow(code.mat), base::ncol(code.mat))
+  ok <- !base::is.na(code.mat) & (code.mat >= 1L) & (code.mat <= base::length(lbl))
+  if (base::any(ok)) out[ok] <- lbl[code.mat[ok]]
+  out
 }
 
 # Detect symmetry for dense or sparse adjacency matrices including dimname compatibility
@@ -681,7 +709,7 @@ grn_universe <- function(
   if (!base::anyDuplicated(keys)) {
     return(base::list(keys = keys, weights = weights, mag = ss$mag, sign = ss$sign))
   }
-  o <- base::order(keys, -ss$mag)
+  o <- base::order(keys, -ss$mag, method = "radix")
   k.s <- keys[o]
   w.s <- weights[o]
   m.s <- ss$mag[o]
@@ -836,9 +864,10 @@ prepare_adjacency_edges <- function(
   exclude.self <- if (!base::is.null(universe.obj)) base::isTRUE(universe.obj$exclude.self) else TRUE
   if (!base::is.null(n.total)) {
     n.total <- base::as.double(n.total)
-    if (!base::is.finite(n.total) || n.total < 2) {
-      base::stop("n.total must be finite and >= 2")
+    if (!base::is.finite(n.total) || n.total < 2 || base::abs(n.total - base::round(n.total)) > 1e-8) {
+      base::stop("n.total must be a finite integer >= 2")
     }
+    n.total <- base::round(n.total)
   }
   top.m.req <- NULL
   if (!base::is.null(top.m)) {
@@ -952,10 +981,25 @@ prepare_adjacency_edges <- function(
     # First compute active counts across all replicates (consistent forced-symmetric extraction)
     active.counts <- base::numeric(n.rep)
     ss.list <- base::vector("list", n.rep)
+    any.act.all <- base::logical(base::length(idx))
     for (r in base::seq_len(n.rep)) {
       ss <- .dense_score_and_sign(adj.list[[r]], idx, symmetric, weight.mode)
       ss.list[[r]] <- ss
-      active.counts[r] <- base::sum(ss$mag > 0)
+      act.r <- ss$mag > 0
+      active.counts[r] <- base::sum(act.r)
+      if (!base::is.null(universe.obj)) any.act.all <- any.act.all | act.r
+    }
+    # Validate ALL active endpoints against explicit grn_universe BEFORE top.m truncation (matches sparse!)
+    if (!base::is.null(universe.obj) && base::any(any.act.all)) {
+      lin.act.all <- idx[any.act.all]
+      nr.v <- dims[1L]
+      ax.v <- .matrix_axis_ids(dims[1L], dims[2L], ref.rn, ref.cn)
+      ep.v <- .canonical_edge_endpoints(
+        ax.v$from[((lin.act.all - 1L) %% nr.v) + 1L],
+        ax.v$to[((lin.act.all - 1L) %/% nr.v) + 1L],
+        symmetric
+      )
+      .validate_endpoints_in_universe(ep.v$from, ep.v$to, universe.obj)
     }
     max.active <- base::max(active.counts)
     is.truncated <- !base::is.null(top.m.req) && (top.m.req < max.active) && (top.m.req < n)
@@ -1050,6 +1094,7 @@ prepare_adjacency_edges <- function(
       dims = dims, rownames = ref.rn, colnames = ref.cn,
       input.type = "dense", edge.table = edge.table,
       universe = univ,
+      universe.explicit = !base::is.null(universe.obj) || !base::is.null(univ),
       consensus.score = cons$score,
       consensus.sign = cons$sign,
       consensus.order = cons$order,
@@ -1108,6 +1153,9 @@ prepare_adjacency_edges <- function(
       }
     }
   } else {
+    if (!base::is.null(n.nat.sparse) && n.total < n.nat.sparse) {
+      base::stop("Supplied n.total (", n.total, ") is smaller than matrix candidate edge count (", n.nat.sparse, ")")
+    }
     n <- n.total
     if (base::is.null(univ) && !base::is.null(dims) && base::abs(n - n.nat.sparse) < 1e-6) {
       univ <- make_matrix_universe(dims[1L], dims[2L], ref.rn, ref.cn, symmetric, exclude.self, n)
@@ -1123,26 +1171,34 @@ prepare_adjacency_edges <- function(
 
   for (r in base::seq_len(n.rep)) {
     tr <- triplets[[r]]
-    if (!base::is.null(universe.obj)) {
-      if (is_sparse) {
-        ax.r <- .matrix_axis_ids(dims[1L], dims[2L], ref.rn, ref.cn)
-        ep.v <- .canonical_edge_endpoints(ax.r$from[tr$i], ax.r$to[tr$j], symmetric)
-        .validate_endpoints_in_universe(ep.v$from, ep.v$to, universe.obj)
-      } else {
-        .validate_endpoints_in_universe(tr$from, tr$to, universe.obj)
-      }
-    }
     kk <- if (is_sparse) {
       base::as.double(tr$i) + (base::as.double(tr$j) - 1) * nr.d
     } else {
-      base::paste(tr$from, tr$to, sep = "\r")
+      .encode_edge_keys(tr$from, tr$to)
     }
     dd <- .dedup_edges_by_magnitude(kk, tr$weight, weight.mode)
     act <- dd$mag > 0
-    rep.keys[[r]] <- dd$keys[act]
+    act.keys <- dd$keys[act]
+    # Validate ALL active endpoints against explicit grn_universe BEFORE top.m truncation (matches dense!)
+    if (!base::is.null(universe.obj) && base::length(act.keys) > 0L) {
+      if (is_sparse) {
+        k0.v <- act.keys - 1
+        ax.r <- .matrix_axis_ids(dims[1L], dims[2L], ref.rn, ref.cn)
+        ep.v <- .canonical_edge_endpoints(
+          ax.r$from[base::as.integer((k0.v %% nr.d) + 1)],
+          ax.r$to[base::as.integer((k0.v %/% nr.d) + 1)],
+          symmetric
+        )
+        .validate_endpoints_in_universe(ep.v$from, ep.v$to, universe.obj)
+      } else {
+        dec.v <- .decode_edge_keys(act.keys)
+        .validate_endpoints_in_universe(dec.v$from, dec.v$to, universe.obj)
+      }
+    }
+    rep.keys[[r]] <- act.keys
     rep.mag[[r]] <- dd$mag[act]
     rep.sgn[[r]] <- dd$sign[act]
-    active.counts[r] <- base::length(rep.keys[[r]])
+    active.counts[r] <- base::length(act.keys)
     if (active.counts[r] > max.nnz) max.nnz <- base::as.integer(active.counts[r])
   }
 
@@ -1234,12 +1290,8 @@ prepare_adjacency_edges <- function(
     ep <- .canonical_edge_endpoints(ax$from[row.i], ax$to[col.j], symmetric)
     edge.table <- tibble::tibble(from = ep$from, to = ep$to)
   } else {
-    parts <- base::strsplit(union.keys, "\r", fixed = TRUE)
-    ep <- .canonical_edge_endpoints(
-      base::vapply(parts, `[[`, base::character(1), 1L),
-      base::vapply(parts, `[[`, base::character(1), 2L),
-      symmetric
-    )
+    dec <- .decode_edge_keys(union.keys)
+    ep <- .canonical_edge_endpoints(dec$from, dec$to, symmetric)
     edge.table <- tibble::tibble(from = ep$from, to = ep$to)
   }
   cons <- .compute_consensus(X, signs, weight.mode, edge.table)
@@ -1254,6 +1306,7 @@ prepare_adjacency_edges <- function(
     input.type = if (is_sparse) "sparse" else "edgelist",
     edge.table = edge.table, edge.keys = union.keys,
     universe = univ,
+    universe.explicit = !base::is.null(universe.obj) || is_sparse,
     consensus.score = cons$score,
     consensus.sign = cons$sign,
     consensus.order = cons$order,
@@ -1584,6 +1637,8 @@ prepare_adjacency_edges <- function(
     cum_excess = cum_ex, cum_p0 = cum_p0, cum_z = cum_z, cum_p = cum_p,
     cum_n = base.out$cum_n,
     log_shell_p = log_shp, log_cum_p = log_cup,
+    shell_p_method = base::ifelse(base::is.finite(shell_p), "normal_poisson_approx", NA_character_),
+    cum_p_method = base::ifelse(base::is.finite(cum_p), "normal_poisson_approx", NA_character_),
     max_marginal_residual = max.marg.resid
   )
 }
@@ -1700,6 +1755,8 @@ calculate_edge_topset <- function(
       cum_overlap = empty.m, cum_excess = empty.m, cum_p0 = empty.m,
       cum_z = empty.m, cum_p = empty.m, cum_n = empty.m,
       log_shell_p = empty.m, log_cum_p = empty.m,
+      shell_p_method = base::matrix(NA_character_, 0L, n.rep),
+      cum_p_method = base::matrix(NA_character_, 0L, n.rep),
       expression.matrix = edges$X,
       expression.levels = empty.m,
       expression.levels.similarity = empty.m
@@ -1746,9 +1803,21 @@ calculate_edge_topset <- function(
     )
   }
 
+  if (base::is.integer(out$shell_p_method)) {
+    out$shell_p_method <- .decode_pval_method_matrix(out$shell_p_method)
+  }
+  if (base::is.integer(out$cum_p_method)) {
+    out$cum_p_method <- .decode_pval_method_matrix(out$cum_p_method)
+  }
+
   all.p <- base::c(out$shell_p[base::is.finite(out$shell_p)], out$cum_p[base::is.finite(out$cum_p)])
   n.tests <- base::length(all.p)
   global.p <- if (n.tests > 0L) base::min(1, base::as.double(n.tests) * base::min(all.p)) else 1
+  mc.n.perm.eff <- if (null.model == "degree_preserving") {
+    if (!base::is.null(out$null_cum_hits)) base::as.integer(base::nrow(out$null_cum_hits)) else base::max(20L, base::as.integer(n.perm))
+  } else {
+    NA_integer_
+  }
 
   rev.idx <- base::rev(base::seq_along(grid.k))
   tail.lvls <- base::matrix(base::rep(n / grid.k[rev.idx] - 1, n.rep), ncol = n.rep)
@@ -1758,8 +1827,9 @@ calculate_edge_topset <- function(
       sign.aware = base::isTRUE(sign.aware), null.adjust = null.adj,
       null.model = null.model, n = n, n.rep = n.rep, all.empty = FALSE,
       global_p_value = global.p, n_tests = n.tests,
-      mc_n_perm = if (null.model == "degree_preserving") base::as.integer(n.perm) else NA_integer_,
-      mc_min_p = if (null.model == "degree_preserving") 1 / (base::as.double(n.perm) + 1) else NA_real_
+      mc_n_perm = mc.n.perm.eff,
+      mc_min_p = if (!base::is.na(mc.n.perm.eff)) 1 / (base::as.double(mc.n.perm.eff) + 1) else NA_real_,
+      joint_coherence = if (null.model == "degree_preserving") "exact_across_replicates_per_grid" else NA_character_
     ),
     out,
     base::list(
@@ -1899,20 +1969,35 @@ calculate_edge_concordance <- function(
 }
 
 # Sample k distinct IDs uniformly without replacement from {1..n_univ} in O(k) RAM/time
+# Uses exact 53-bit integer composition + rejection sampling above 2e7 (zero 32-bit runif quantization!)
 .sample_distinct_ids <- function(n.univ, k.draw) {
   k.draw <- base::as.integer(k.draw)
   if (base::is.na(k.draw) || k.draw <= 0L) return(base::numeric(0))
   n.u <- base::as.double(n.univ)
+  if (!base::is.finite(n.u) || n.u < 1 || n.u > 9007199254740992) {
+    base::stop("n.univ must be a finite integer in [1, 2^53]")
+  }
+  n.u <- base::round(n.u)
   if (k.draw > n.u) k.draw <- base::as.integer(n.u)
   if (n.u <= 2e7) {
     return(base::as.double(base::sample.int(base::as.integer(n.u), k.draw, replace = FALSE)))
   }
+  TWO26 <- 67108864
+  TWO27 <- 134217728
+  TWO53 <- 9007199254740992
+  limit <- base::floor(TWO53 / n.u) * n.u
   out <- base::numeric(0)
   while (base::length(out) < k.draw) {
     need <- k.draw - base::length(out)
-    draw <- base::floor(stats::runif(base::as.integer(base::ceiling(need * 1.15)) + 16L) * n.u) + 1
-    draw <- base::pmin(n.u, base::pmax(1, draw))
-    out <- base::unique(base::c(out, draw))
+    batch <- base::as.integer(base::min(2000000L, base::ceiling(need * 1.25) + 32L))
+    hi <- base::floor(stats::runif(batch) * TWO27)
+    lo <- base::floor(stats::runif(batch) * TWO26)
+    u53 <- hi * TWO26 + lo
+    u53 <- u53[u53 < limit]
+    if (base::length(u53) > 0L) {
+      draw <- (u53 %% n.u) + 1
+      out <- base::unique(base::c(out, draw))
+    }
   }
   out[base::seq_len(k.draw)]
 }
@@ -2003,6 +2088,13 @@ calculate_edge_concordance <- function(
 # (fixes G1/G15 truncation-universe bug and delivers Wave 5C joint power boost at exact FWER!).
 .calibrate_topset_null <- function(edges, curves, delta, sign.aware, null.adjust,
                                    null.model, n.perm = 199L, seed = NULL) {
+  if (null.model == "expected_degree") {
+    base::stop(
+      "null.model = 'expected_degree' is an approximate independent-Bernoulli exploratory baseline ",
+      "and does not support joint/permutation calibration; use calibration = 'exact' or switch to ",
+      "null.model = 'degree_preserving' for calibrated fixed-degree inference."
+    )
+  }
   if (null.model == "degree_preserving") {
     return(.curveball_joint_calibrate(curves))
   }
@@ -2408,8 +2500,8 @@ calculate_edge_concordance <- function(
   if (base::is.null(sel.rows)) {
     if (base::nrow(edges$edge.table) > 0L) {
       ep.ref <- .canonical_edge_endpoints(edges$edge.table$from, edges$edge.table$to, edges$symmetric)
-      k.sel <- base::paste(ep.sel$from, ep.sel$to, sep = "\r")
-      k.ref <- base::paste(ep.ref$from, ep.ref$to, sep = "\r")
+      k.sel <- .encode_edge_keys(ep.sel$from, ep.sel$to)
+      k.ref <- .encode_edge_keys(ep.ref$from, ep.ref$to)
       sel.rows <- base::match(k.sel, k.ref)
     } else {
       sel.rows <- base::rep(NA_integer_, n.sel)
@@ -2442,13 +2534,10 @@ calculate_edge_concordance <- function(
     support[matched] <- s.n / n.rep
 
     m.idx <- base::which(matched)
-    for (ii in base::seq_along(m.idx)) {
-      rv <- rm[ii, fin.m[ii, ]]
-      if (base::length(rv) > 0L) {
-        rank.med[m.idx[ii]] <- stats::median(rv)
-        rank.iqr[m.idx[ii]] <- if (base::length(rv) >= 2L) stats::IQR(rv) else 0
-      }
-    }
+    if (!base::is.double(rm)) base::storage.mode(rm) <- "double"
+    mi <- .Call(.C_noisyr_row_median_iqr_c, rm)
+    rank.med[m.idx] <- mi$median
+    rank.iqr[m.idx] <- mi$iqr
 
     if (!base::is.null(signs)) {
       sm <- signs[sel.rows[matched], , drop = FALSE]
@@ -2711,6 +2800,9 @@ adjacency_edges_from_curves <- function(
       cj <- ((lin.act - 1L) %/% nr) + 1L
       ax <- .matrix_axis_ids(nr, nc, base::rownames(full.adj), base::colnames(full.adj))
       ep.act <- .canonical_edge_endpoints(ax$from[ri], ax$to[cj], edges$symmetric)
+      if (!base::is.null(edges$universe)) {
+        .validate_endpoints_in_universe(ep.act$from, ep.act$to, edges$universe)
+      }
       ord.act <- base::order(-ss$mag[act], ep.act$from, ep.act$to)
       tp <- .apply_tie_policy(ord.act, ss$mag[act], k, tie.policy)
       if (base::length(tp$idx) == 0L) return(make_zero_result("no_crossing", TRUE, b.tied = tp$boundary.tied))
@@ -2762,13 +2854,16 @@ adjacency_edges_from_curves <- function(
       to.all <- tr$to
     }
     ep.all <- .canonical_edge_endpoints(from.all, to.all, edges$symmetric)
-    kk <- base::paste(ep.all$from, ep.all$to, sep = "\r")
+    kk <- .encode_edge_keys(ep.all$from, ep.all$to)
     dd <- .dedup_edges_by_magnitude(kk, tr$weight, weight.mode)
     act <- base::which(dd$mag > 0)
     if (base::length(act) == 0L) return(make_zero_result("insufficient_evidence", TRUE))
-    parts.act <- base::strsplit(dd$keys[act], "\r", fixed = TRUE)
-    f.act <- base::vapply(parts.act, `[[`, base::character(1), 1L)
-    t.act <- base::vapply(parts.act, `[[`, base::character(1), 2L)
+    dec.act <- .decode_edge_keys(dd$keys[act])
+    f.act <- dec.act$from
+    t.act <- dec.act$to
+    if (!base::is.null(edges$universe)) {
+      .validate_endpoints_in_universe(f.act, t.act, edges$universe)
+    }
     ord.act <- base::order(-dd$mag[act], f.act, t.act)
     tp <- .apply_tie_policy(ord.act, dd$mag[act], k, tie.policy)
     if (base::length(tp$idx) == 0L) return(make_zero_result("no_crossing", TRUE, b.tied = tp$boundary.tied))
@@ -2872,6 +2967,13 @@ fit_noisyr_adjacency <- function(
   if (base::identical(weight.mode, "signed") && similarity.measure != "topset") {
     base::stop("weight.mode = 'signed' is supported only with similarity.measure = 'topset'")
   }
+  if (null.model == "expected_degree" && calibration %in% c("joint", "permutation")) {
+    base::stop(
+      "null.model = 'expected_degree' is an approximate independent-Bernoulli exploratory baseline ",
+      "and does not support calibration = '", calibration, "'; use calibration = 'exact' or switch to ",
+      "null.model = 'degree_preserving' for calibrated fixed-degree inference."
+    )
+  }
   if (base::inherits(adj.list, "noisyr_grn_replicates")) {
     adj.list <- adj.list$adj.list
   }
@@ -2923,12 +3025,27 @@ fit_noisyr_adjacency <- function(
   }
 
   cal.null <- NULL
+  cal.method.eff <- calibration
+  cal.n.perm.eff <- NA_integer_
   if (similarity.measure == "topset" && !base::isTRUE(curves$all.empty)) {
-    if (calibration %in% c("joint", "permutation") || null.model == "degree_preserving") {
+    if (null.model == "degree_preserving") {
+      cal.null <- .calibrate_topset_null(
+        edges, curves, delta = delta, sign.aware = (weight.mode == "signed"),
+        null.adjust = null.adjust, null.model = null.model, n.perm = cb.perm, seed = cb.seed
+      )
+      cal.method.eff <- "curveball_maxz"
+      curves$calibration_method <- "curveball_maxz"
+      curves$calibration_null <- cal.null
+      if (!base::is.null(cal.null)) {
+        curves$global_p_value <- cal.null$joint_p_value
+        cal.n.perm.eff <- base::as.integer(cal.null$n_perm)
+      }
+    } else if (calibration %in% c("joint", "permutation")) {
       cal.null <- .calibrate_topset_null(
         edges, curves, delta = delta, sign.aware = (weight.mode == "signed"),
         null.adjust = null.adjust, null.model = null.model, n.perm = n.perm, seed = seed
       )
+      cal.method.eff <- calibration
       curves$calibration_method <- calibration
       curves$calibration_null <- cal.null
       if (!base::is.null(cal.null)) {
@@ -2937,8 +3054,10 @@ fit_noisyr_adjacency <- function(
         } else {
           cal.null$joint_p_value
         }
+        cal.n.perm.eff <- base::as.integer(cal.null$n_perm)
       }
     } else {
+      cal.method.eff <- "exact"
       curves$calibration_method <- "exact"
     }
   }
@@ -2963,8 +3082,10 @@ fit_noisyr_adjacency <- function(
       k_max = valid.k.max
     ),
     calibration = base::list(
-      method = calibration,
+      method = cal.method.eff,
+      requested_method = calibration,
       null_model = null.model,
+      n_perm = cal.n.perm.eff,
       global_p_value = if (!base::is.null(curves$global_p_value)) curves$global_p_value else NA_real_,
       null_draws = cal.null
     ),
@@ -3170,6 +3291,11 @@ apply_edge_selection <- function(selection, full.adj) {
 #' in signed mode; default \code{FALSE}
 #' @param tie.policy tie handling at cutoff \eqn{K}: \code{"exclude"} (default),
 #' \code{"include"}, or \code{"break"}
+#' @param max.top.m optional upper bound on adaptive \code{top.m} expansion;
+#' \code{NULL} (default) allows expansion up to the full active edge domain so
+#' delayed signals beyond an empty prefix are never missed; if expansion stops at
+#' \code{max.top.m} with \eqn{K = 0}, \code{truncation_status} is reported as
+#' \code{"budget_truncated_unresolved"}
 #' @return A list of class \code{noisyr_adjacency_result}.
 #' @seealso \code{\link{fit_noisyr_adjacency}}, \code{\link{select_edges}},
 #' \code{\link{prepare_adjacency_edges}}, \code{\link{calculate_edge_topset}},
@@ -3213,7 +3339,8 @@ noisyr_adjacency <- function(
   min.sign.agreement = 0.6,
   seed = NULL,
   allow.unresolved.sign = FALSE,
-  tie.policy = c("exclude", "include", "break")
+  tie.policy = c("exclude", "include", "break"),
+  max.top.m = NULL
 ) {
   weight.mode <- base::match.arg(weight.mode)
   null.model <- base::match.arg(null.model)
@@ -3222,6 +3349,22 @@ noisyr_adjacency <- function(
   tie.policy <- base::match.arg(tie.policy)
   if (base::identical(weight.mode, "signed") && similarity.measure != "topset") {
     base::stop("weight.mode = 'signed' is supported only with similarity.measure = 'topset'")
+  }
+  if (null.model == "expected_degree" && calibration %in% c("joint", "permutation")) {
+    base::stop(
+      "null.model = 'expected_degree' is an approximate independent-Bernoulli exploratory baseline ",
+      "and does not support calibration = '", calibration, "'; use calibration = 'exact' or switch to ",
+      "null.model = 'degree_preserving' for calibrated fixed-degree inference."
+    )
+  }
+  max.top.m.val <- NULL
+  if (!base::is.null(max.top.m)) {
+    max.top.m.val <- base::as.double(max.top.m)
+    if (!base::is.finite(max.top.m.val) || max.top.m.val < 2 ||
+        base::abs(max.top.m.val - base::round(max.top.m.val)) > 1e-8) {
+      base::stop("max.top.m must be a finite integer >= 2")
+    }
+    max.top.m.val <- base::round(max.top.m.val)
   }
   if (base::inherits(adj.list, "noisyr_grn_replicates")) {
     if (base::is.null(full.adj) && !base::is.null(adj.list$full.adj)) {
@@ -3257,13 +3400,22 @@ noisyr_adjacency <- function(
       edges$top.m / 2
     }
     empty.trunc <- (similarity.measure == "topset") && base::isTRUE(fit$curves$all.empty) && (max.active >= 2)
-    if (base::is.null(cur.top.m) || !base::isTRUE(edges$is.truncated) ||
-        edges$top.m >= edges$n || edges$top.m >= max.active ||
-        (!empty.trunc && (base::max(out$n.ge) == 0 || base::max(out$n.ge) <= safe.bound))) {
-      break
-    }
-    cur.top.m <- base::as.integer(base::min(4 * base::as.double(edges$top.m), edges$n, .Machine$integer.max))
-    base::message("  threshold near top.m boundary, retrying with top.m = ", cur.top.m)
+    cap.m <- if (!base::is.null(max.top.m.val)) base::min(max.top.m.val, edges$n) else edges$n
+    need.widen <- !base::is.null(cur.top.m) && base::isTRUE(edges$is.truncated) &&
+      (edges$top.m < cap.m) && (edges$top.m < max.active) &&
+      (empty.trunc || base::max(out$n.ge) == 0 || base::max(out$n.ge) > safe.bound)
+    if (!need.widen) break
+    next.top.m <- base::min(4 * base::as.double(edges$top.m), base::as.double(max.active), cap.m, .Machine$integer.max)
+    if (next.top.m <= base::as.double(edges$top.m)) break
+    cur.top.m <- base::as.integer(next.top.m)
+    base::message("  threshold near or unresolved at top.m boundary, retrying with top.m = ", cur.top.m)
+  }
+
+  trunc.unresolved <- base::isTRUE(fit$edges$is.truncated) &&
+    (base::max(out$n.ge) == 0 || base::max(out$n.ge) > safe.bound)
+  trunc.status <- if (trunc.unresolved) "budget_truncated_unresolved" else "complete"
+  if (trunc.unresolved && out$status %in% c("no_crossing", "insufficient_evidence")) {
+    out$status <- "budget_truncated_unresolved"
   }
 
   if (warn.overlap && fit$edges$max.top.jaccard > 0.98) {
@@ -3278,6 +3430,7 @@ noisyr_adjacency <- function(
   res <- base::c(
     out,
     base::list(
+      truncation_status = trunc.status,
       summary = fit$summary,
       curves = fit$curves,
       edges = fit$edges,
@@ -3287,7 +3440,8 @@ noisyr_adjacency <- function(
         z.min = z.min, alpha = alpha, selection.rule = selection.rule,
         min.sign.agreement = min.sign.agreement,
         allow.unresolved.sign = base::isTRUE(allow.unresolved.sign),
-        tie.policy = tie.policy
+        tie.policy = tie.policy,
+        max.top.m = max.top.m.val
       ))
     )
   )

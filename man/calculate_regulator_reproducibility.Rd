@@ -18,7 +18,9 @@ calculate_regulator_reproducibility(
   max.null.regs = 250L,
   null.method = c("permutation", "cross_regulator"),
   n.perm = 500L,
-  seed = 1L
+  seed = 1L,
+  adaptive.perm = FALSE,
+  max.perm = NULL
 )
 }
 \arguments{
@@ -68,6 +70,16 @@ exact conditional target-coordinate permutations per regulator) or
 
 \item{seed}{optional integer seed for deterministic target-permutation nulls
 (caller RNG state is always preserved); default \code{1L}}
+
+\item{adaptive.perm}{logical; when \code{TRUE} and \code{null.method = "permutation"}
+on sparse Pearson/Cosine inputs, applies exact Besag-Clifford (1991) sequential
+permutation refinement up to \code{max.perm} for top candidate regulators so
+large regulator ensembles (e.g. 20,000 regulators) can reach BH significance
+without increasing runtime on null regulators; default \code{FALSE}}
+
+\item{max.perm}{optional maximum sequential permutations per candidate regulator
+when \code{adaptive.perm = TRUE}; defaults to
+\code{min(500000L, max(n.perm, ceiling(n_active / fdr.threshold)))}}
 }
 \value{
 A \code{\link[tibble]{tibble}} with one row per regulator containing
@@ -75,7 +87,8 @@ A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{max_similarity}, \code{n_active_replicates}, \code{n_valid_pairs},
 \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
 \code{q_value}, \code{n_null_pairs}, \code{mc_min_p}, \code{exact_min_p},
-\code{min_attainable_p}, \code{calibration_status}, and \code{reproducible}.
+\code{min_attainable_p}, \code{min_bh_rank_attainable},
+\code{bh_resolution_adequate}, \code{calibration_status}, and \code{reproducible}.
 }
 \description{
 Evaluates per-regulator (TF) reproducibility across replicate

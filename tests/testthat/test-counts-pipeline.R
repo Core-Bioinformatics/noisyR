@@ -677,5 +677,30 @@ test_that("Wave 5 counts/container hardening: C1 extremes, E2 quantile Inf, E3 f
     se_out <- suppressMessages(noisyr_counts(se_atom, n.elements.per.window = 12L, output = "filter"))
     expect_true(inherits(se_out, "SummarizedExperiment"))
     expect_true(is.list(S4Vectors::metadata(se_out)$noisyr))
+
+    # B5 Wave 6: Physical AnnData H5AD round-trip enforces X = 'counts' regardless of assay order
+    if (requireNamespace("anndataR", quietly = TRUE) && requireNamespace("rhdf5", quietly = TRUE)) {
+      h5_1 <- tempfile(fileext = ".h5ad")
+      h5_2 <- tempfile(fileext = ".h5ad")
+      on.exit(unlink(c(h5_1, h5_2)), add = TRUE)
+      den_full <- SummarizedExperiment::assay(sce_adj, "denoised")
+      export_noisyr_anndata(res_adj, h5_1)
+      ad_1 <- anndataR::read_h5ad(h5_1)
+      expect_equal(unname(as.matrix(ad_1$X)), unname(t(res_adj$raw_counts)), tolerance = 1e-12)
+      expect_true("denoised" %in% names(ad_1$layers))
+      expect_equal(unname(as.matrix(ad_1$layers[["denoised"]])), unname(t(den_full)), tolerance = 1e-12)
+      expect_true("noisyr_pass" %in% names(ad_1$var))
+      expect_true("noisyr_threshold" %in% names(ad_1$obs))
+      expect_true("noisyr" %in% names(ad_1$uns))
+
+      # Reversed assay order (denoised first, counts second) MUST still map X = counts!
+      sce_rev <- SingleCellExperiment::SingleCellExperiment(
+        assays = list(denoised = den_full, counts = res_adj$raw_counts)
+      )
+      export_noisyr_anndata(sce_rev, h5_2)
+      ad_2 <- anndataR::read_h5ad(h5_2)
+      expect_equal(unname(as.matrix(ad_2$X)), unname(t(res_adj$raw_counts)), tolerance = 1e-12)
+      expect_equal(unname(as.matrix(ad_2$layers[["denoised"]])), unname(t(den_full)), tolerance = 1e-12)
+    }
   }
 })

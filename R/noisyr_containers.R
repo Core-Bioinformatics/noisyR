@@ -500,16 +500,28 @@ export_noisyr_anndata <- function(
   } else {
     base::stop("x must be a SingleCellExperiment or noisyr_counts_result")
   }
+  # Enforce consistent assay ordering ('counts' first) so both anndataR and zellkonverter map X = 'counts'
+  anms <- SummarizedExperiment::assayNames(sce)
+  x.assay <- if ("counts" %in% anms) "counts" else if (base::length(anms) > 0L) anms[1L] else NULL
+  if (!base::is.null(x.assay) && !base::identical(anms[1L], x.assay)) {
+    ord.a <- base::c(x.assay, base::setdiff(anms, x.assay))
+    SummarizedExperiment::assays(sce) <- SummarizedExperiment::assays(sce)[ord.a]
+  }
   use.ar <- (backend == "anndataR") ||
     (backend == "auto" && base::requireNamespace("anndataR", quietly = TRUE))
   if (use.ar) {
     if (!base::requireNamespace("anndataR", quietly = TRUE)) {
       base::stop("Package 'anndataR' is not installed")
     }
-    # Match upstream scverse/anndataR public API: as_AnnData() + write_h5ad()
+    # Match upstream scverse/anndataR public API with explicit x_mapping (fixes B5!)
     as_ad <- base::getExportedValue("anndataR", "as_AnnData")
     write_h5 <- base::getExportedValue("anndataR", "write_h5ad")
-    ad <- as_ad(sce)
+    fmls <- base::names(base::formals(as_ad))
+    ad <- if (!base::is.null(x.assay) && "x_mapping" %in% fmls) {
+      as_ad(sce, x_mapping = x.assay)
+    } else {
+      as_ad(sce)
+    }
     write_h5(ad, path = file)
     return(base::invisible(file))
   }
@@ -517,6 +529,11 @@ export_noisyr_anndata <- function(
     base::stop("Install either 'anndataR' or 'zellkonverter' to export AnnData (.h5ad) files")
   }
   write_h5 <- base::getExportedValue("zellkonverter", "writeH5AD")
-  write_h5(sce, file = file)
+  fmls.zk <- base::names(base::formals(write_h5))
+  if (!base::is.null(x.assay) && "X_name" %in% fmls.zk) {
+    write_h5(sce, file = file, X_name = x.assay)
+  } else {
+    write_h5(sce, file = file)
+  }
   base::invisible(file)
 }

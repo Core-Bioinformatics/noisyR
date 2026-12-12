@@ -15,10 +15,11 @@ max_matrix_entries <- getShinyOption("noisyr_max_matrix_entries", 2e7)
 max_grn_edges_ui <- getShinyOption("noisyr_max_grn_edges", 2e6)
 quiet <- function(expr) suppressMessages(suppressWarnings(expr))
 
-# Spreadsheet formula-injection guard (OWASP) using exact character prefix check
-# (avoids regex character-range pitfalls; protects data, rownames, and headers; fixes S1)
+# Spreadsheet formula-injection guard (OWASP) with injective prefix escaping:
+# Every string starting with a dangerous character OR "'" receives a leading "'"
+# so distinct identifiers (e.g. "=id" -> "'=id" vs "'=id" -> "''=id") never collide (fixes S1!).
 sanitize_csv_strings <- function(df) {
-  dangerous <- c("=", "+", "-", "@", "\t", "\r", "\n")
+  dangerous <- c("=", "+", "-", "@", "\t", "\r", "\n", "'")
   guard <- function(v) {
     if (!is.character(v)) return(v)
     first <- substr(v, 1L, 1L)
@@ -588,9 +589,15 @@ server <- function(input, output, session) {
   grn_full_cleared <- reactiveVal(FALSE)
 
   observeEvent(input$grn_files, {
-    req(input$grn_files)
     grn_gen(grn_gen() + 1L)
     grn_fit(NULL)
+    if (is.null(input$grn_files) || nrow(input$grn_files) == 0L) {
+      cur <- grn_data()
+      if (!is.null(cur) && !isTRUE(cur$is.demo) && !isTRUE(cur$is.demo.replicates)) {
+        grn_data(NULL)
+      }
+      return()
+    }
     if (nrow(input$grn_files) < 2L) {
       showNotification("Please upload at least 2 replicate edge-list files.", type = "warning")
       grn_data(NULL)
@@ -623,7 +630,7 @@ server <- function(input, output, session) {
       NULL
     })
     grn_data(parsed)
-  })
+  }, ignoreNULL = FALSE, ignoreInit = TRUE)
 
   observeEvent(input$grn_full_file, {
     cur <- grn_data()
@@ -694,6 +701,33 @@ server <- function(input, output, session) {
     grn_fit(NULL)
   })
 
+  # Invalidate cached GRN fit whenever any fit-defining parameter changes (fixes S2!)
+  observeEvent(list(
+    input$grn_symmetric, input$grn_top_m, input$grn_n_total,
+    input$grn_measure, input$grn_method, input$grn_delta,
+    input$grn_null_adjust, input$grn_weight_mode,
+    input$grn_null_model, input$grn_calibration
+  ), {
+    gf <- grn_fit()
+    if (is.null(gf)) return()
+    p <- gf$params
+    top.m <- if (is.na(input$grn_top_m)) NULL else as.integer(input$grn_top_m)
+    n.tot <- if (is.na(input$grn_n_total)) NULL else as.numeric(input$grn_n_total)
+    null.mod <- if (!is.null(input$grn_null_model)) input$grn_null_model else "exchangeable"
+    cal.mod <- if (!is.null(input$grn_calibration)) input$grn_calibration else "exact"
+    changed <- !identical(isTRUE(input$grn_symmetric), p$symmetric) ||
+      !identical(top.m, p$top.m) ||
+      !identical(n.tot, p$n.total) ||
+      !identical(input$grn_measure, p$similarity.measure) ||
+      !identical(input$grn_method, p$method.chosen) ||
+      !identical(input$grn_delta, p$delta) ||
+      !identical(isTRUE(input$grn_null_adjust), p$null.adjust) ||
+      !identical(input$grn_weight_mode, p$weight.mode) ||
+      !identical(null.mod, p$null.model) ||
+      !identical(cal.mod, p$calibration)
+    if (isTRUE(changed)) grn_fit(NULL)
+  }, ignoreInit = TRUE)
+
   observeEvent(input$grn_run, {
     req(grn_data())
     # Invalidate prior fit BEFORE attempting refit so failed refits NEVER leave stale state (fixes S2!)
@@ -705,6 +739,7 @@ server <- function(input, output, session) {
     sim.thr <- if (isTRUE(input$grn_auto_thr) && input$grn_measure == "topset") "auto" else input$grn_sim_thr
     null.mod <- if (!is.null(input$grn_null_model)) input$grn_null_model else "exchangeable"
     cal.mod <- if (!is.null(input$grn_calibration)) input$grn_calibration else "exact"
+    fit.seed <- 42L
 
     res <- tryCatch(
       withProgress(message = "Computing GRN reproducibility curves...", {
@@ -723,7 +758,8 @@ server <- function(input, output, session) {
           warn.overlap = FALSE,
           weight.mode = input$grn_weight_mode,
           null.model = null.mod,
-          calibration = cal.mod
+          calibration = cal.mod,
+          seed = fit.seed
         ))
       }),
       error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL }
@@ -756,7 +792,8 @@ server <- function(input, output, session) {
         null.adjust = isTRUE(input$grn_null_adjust),
         weight.mode = input$grn_weight_mode,
         null.model = null.mod,
-        calibration = cal.mod
+        calibration = cal.mod,
+        seed = fit.seed
       )
     ))
   })
@@ -960,7 +997,7 @@ server <- function(input, output, session) {
       export.lines <- if (isTRUE(input$grn_csv_safe)) {
         c(
           "out_df <- as.data.frame(sel$selected.edges, stringsAsFactors = FALSE)",
-          "guard <- function(v) { if (!is.character(v)) return(v); bad <- !is.na(v) & nzchar(v) & substr(v, 1L, 1L) %in% c('=', '+', '-', '@', '\\t', '\\r', '\\n'); v[bad] <- paste0(\"'\", v[bad]); v }",
+          "guard <- function(v) { if (!is.character(v)) return(v); bad <- !is.na(v) & nzchar(v) & substr(v, 1L, 1L) %in% c('=', '+', '-', '@', '\\t', '\\r', '\\n', \"'\"); v[bad] <- paste0(\"'\", v[bad]); v }",
           "for (nm in names(out_df)) out_df[[nm]] <- guard(out_df[[nm]])",
           "utils::write.csv(out_df, 'noisyR_denoised_grn_edges.csv', row.names = FALSE)"
         )
@@ -971,11 +1008,12 @@ server <- function(input, output, session) {
         "library(noisyr)",
         load.lines,
         sprintf(
-          "fit <- fit_noisyr_adjacency(adj_list, symmetric = %s, top.m = %s, n.total = %s, similarity.measure = %s, method.chosen = %s, delta = %s, null.adjust = %s, weight.mode = %s, null.model = %s, calibration = %s)",
+          "fit <- fit_noisyr_adjacency(adj_list, symmetric = %s, top.m = %s, n.total = %s, similarity.measure = %s, method.chosen = %s, delta = %s, null.adjust = %s, weight.mode = %s, null.model = %s, calibration = %s, seed = %s)",
           deparse(p$symmetric), deparse(gf$effective_top_m), deparse(p$n.total),
           deparse(p$similarity.measure), deparse(p$method.chosen),
           deparse(p$delta), deparse(p$null.adjust), deparse(p$weight.mode), deparse(p$null.model),
-          deparse(if (!is.null(p$calibration)) p$calibration else "exact")
+          deparse(if (!is.null(p$calibration)) p$calibration else "exact"),
+          deparse(if (!is.null(p$seed)) p$seed else 42L)
         ),
         sprintf(
           "sel <- select_edges(fit, similarity.threshold = %s, full.adj = full_adj)",

@@ -205,13 +205,15 @@ pr_curve <- function(score, is.true, n.true = sum(is.true)){
   blk_tp_end <- cum_tp[blk_end]
   blk_tp_prev <- c(0, blk_tp_end[-length(blk_tp_end)])
   blk_tp <- blk_tp_end - blk_tp_prev
-  # Expected precision across random tie-breaking within each block
+  # Exact expected Average Precision across all n_b! uniform random tie orderings per score block
   aupr <- 0
   for(b in seq_along(blk_end)) {
     if(blk_tp[b] <= 0) next
     p_blk <- blk_tp[b] / blk_n[b]
     k_seq <- blk_start[b]:blk_end[b]
-    tp_exp <- blk_tp_prev[b] + p_blk * seq_len(blk_n[b])
+    j_seq <- seq_len(blk_n[b])
+    other_exp <- if(blk_n[b] > 1L) (j_seq - 1) * (blk_tp[b] - 1) / (blk_n[b] - 1) else 0
+    tp_exp <- blk_tp_prev[b] + 1 + other_exp
     aupr <- aupr + sum((tp_exp / k_seq) * p_blk)
   }
   aupr <- aupr / n.true

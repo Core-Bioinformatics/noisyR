@@ -331,6 +331,98 @@ test_that("Wave 5 BAM safety, transcript identity, GTF empty IDs, and strict CIG
       bams = c(a_bam, b_bam), genes = genes_t, expression.matrix = expr_swapped,
       mapq.unique = 99, write.bams = FALSE
     )),
-    "Order of"
+    "Order or identity of|Order of"
+  )
+})
+
+test_that("Wave 6 BAM symlink sidecars, overlapping outputs, directory destinations, partial names, and whitespace GTF IDs", {
+  # T5: Whitespace-only gene_id (including URL-encoded %20) dropped cleanly
+  tf_ws <- tempfile(fileext = ".gff3")
+  on.exit(unlink(tf_ws), add = TRUE)
+  writeLines(c(
+    'chr1\tsrc\texon\t1\t100\t.\t+\t.\tgene_id "   ";',
+    'chr1\tsrc\texon\t101\t150\t.\t+\t.\tgene_id=%20%20;',
+    'chr1\tsrc\texon\t200\t300\t.\t+\t.\tgene_id "G_VALID";'
+  ), tf_ws)
+  expect_warning(gt_ws <- suppressMessages(cast_gtf_to_genes(tf_ws)), "lacked attribute")
+  expect_identical(gt_ws$gene_id, "G_VALID")
+
+  skip_if_not_installed("Rsamtools")
+  ex <- system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE)
+  td <- tempfile("noisyr_bam_w6_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  a_bam <- file.path(td, "a.bam")
+  b_bam <- file.path(td, "b.bam")
+  file.copy(ex, a_bam)
+  file.copy(ex, b_bam)
+  file.copy(paste0(ex, ".bai"), paste0(b_bam, ".bai"))
+
+  genes_t <- data.frame(gene_id = c("g1", "g2"), seqid = c("seq1", "seq2"),
+                        start = c(1L, 100L), end = c(500L, 900L))
+  expr_t <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(a_bam, b_bam)))
+
+  # T1 CRITICAL: Symlinked input sidecar a.bam.bai -> out1.bam.bai must survive overwrite = TRUE!
+  if (.Platform$OS.type == "unix") {
+    out1 <- file.path(td, "out1.bam")
+    out2 <- file.path(td, "out2.bam")
+    out1_bai <- paste0(out1, ".bai")
+    file.copy(paste0(ex, ".bai"), out1_bai)
+    md5_bai <- unname(tools::md5sum(out1_bai))
+    file.symlink(out1_bai, paste0(a_bam, ".bai"))
+    expect_error(
+      suppressMessages(remove_noise_from_bams(
+        c(a_bam, b_bam), genes_t, expr_t, 1,
+        destination.files = c(out1, out2), mapq.unique = 99, overwrite = TRUE
+      )),
+      "collide|input BAM"
+    )
+    expect_identical(unname(tools::md5sum(out1_bai)), md5_bai)
+    unlink(paste0(a_bam, ".bai"))
+    file.copy(paste0(ex, ".bai"), paste0(a_bam, ".bai"))
+  } else {
+    file.copy(paste0(ex, ".bai"), paste0(a_bam, ".bai"))
+  }
+
+  # T1 CRITICAL: Overlapping output BAM & sidecar c("u.bam", "u.bam.bai") rejected
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(a_bam, b_bam), genes_t, expr_t, 1,
+      destination.files = file.path(td, c("u.bam", "u.bam.bai")),
+      mapq.unique = 99, overwrite = TRUE
+    )),
+    "overlap|sidecar"
+  )
+
+  # T1: Existing directory as destination rejected cleanly
+  dir_dest <- file.path(td, "dest_dir.bam")
+  dir.create(dir_dest)
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(a_bam, b_bam), genes_t, expr_t, 1,
+      destination.files = c(dir_dest, file.path(td, "ok2.bam")),
+      mapq.unique = 99, overwrite = TRUE
+    )),
+    "director"
+  )
+
+  # T4: Partial sample-name mismatch (c("b.bam", "typo.bam")) rejected in both functions
+  expr_partial <- expr_t
+  colnames(expr_partial) <- c("b.bam", "typo.bam")
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(a_bam, b_bam), genes_t, expr_partial, 1,
+      destination.files = file.path(td, c("p1.bam", "p2.bam")),
+      mapq.unique = 99
+    )),
+    "match|Order of"
+  )
+  expect_error(
+    suppressMessages(noisyr_transcript(
+      bams = c(a_bam, b_bam), genes = genes_t, expression.matrix = expr_partial,
+      mapq.unique = 99, write.bams = FALSE
+    )),
+    "match|Order of"
   )
 })

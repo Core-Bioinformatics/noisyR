@@ -44,12 +44,16 @@
   base::vapply(paths, resolve_one, base::character(1), USE.NAMES = FALSE)
 }
 
-# Return all canonical BAM + sidecar index paths (.bam.bai and .bai) for a vector of BAM paths
+# Return all canonical BAM + sidecar index paths (.bam.bai and .bai) for a vector of BAM paths,
+# resolving BOTH lexical paths and any existing symlink targets independently (fixes T1!).
 .bam_and_sidecar_paths <- function(paths) {
   c.paths <- .resolve_canonical_path(paths)
-  bai1 <- base::paste0(c.paths, ".bai")
-  bai2 <- base::sub("\\.bam$", ".bai", c.paths, ignore.case = TRUE)
-  base::unique(base::c(c.paths, bai1, bai2))
+  all.bams <- base::unique(base::c(paths, c.paths))
+  bai1 <- base::paste0(all.bams, ".bai")
+  bai2 <- base::sub("\\.bam$", ".bai", all.bams, ignore.case = TRUE)
+  cands <- base::unique(base::c(all.bams, bai1, bai2))
+  resolved <- .resolve_canonical_path(cands)
+  base::unique(base::c(cands, resolved))
 }
 
 # Helper: safely sort & index a BAM without clobbering existing .sorted.bam files
@@ -174,14 +178,34 @@ remove_noise_from_bams <- function(
     base::stop("Input BAM file(s) not found: ", base::paste(missing.b, collapse = ", "))
   }
 
-  # Strict canonical path resolution BEFORE creating any directories (prevents alias bypass like missing/../a.bam; fixes T1)
+  # Strict canonical path resolution & complete conflict-graph validation BEFORE touching disk (fixes T1!)
   in.protected <- .bam_and_sidecar_paths(bams)
   out.canon <- .resolve_canonical_path(destination.files)
+  out.bai.raw <- base::paste0(destination.files, ".bai")
   out.bai.canon <- base::paste0(out.canon, ".bai")
+  out.bai.resolved <- .resolve_canonical_path(base::unique(base::c(out.bai.raw, out.bai.canon)))
+  if (base::any(base::dir.exists(destination.files)) || base::any(base::dir.exists(out.canon))) {
+    bad.d <- destination.files[base::dir.exists(destination.files) | base::dir.exists(out.canon)]
+    base::stop("destination.files cannot be existing directories: ", base::paste(bad.d, collapse = ", "))
+  }
+  if (base::any(base::dir.exists(out.bai.canon))) {
+    bad.bd <- out.bai.canon[base::dir.exists(out.bai.canon)]
+    base::stop("destination BAM index sidecar path(s) are existing directories: ", base::paste(bad.bd, collapse = ", "))
+  }
   if (base::anyDuplicated(out.canon)) {
     base::stop("destination.files contains duplicate paths; supply unique output filenames for each BAM")
   }
-  out.all <- base::unique(base::c(out.canon, out.bai.canon))
+  if (base::anyDuplicated(out.bai.canon)) {
+    base::stop("destination.files produce duplicate BAM index sidecar paths")
+  }
+  self.overlap <- base::intersect(out.canon, base::unique(base::c(out.bai.canon, out.bai.resolved)))
+  if (base::length(self.overlap) > 0L) {
+    base::stop(
+      "destination.files collide with another output's BAM index sidecar path(s): ",
+      base::paste(self.overlap, collapse = ", ")
+    )
+  }
+  out.all <- base::unique(base::c(out.canon, out.bai.canon, out.bai.resolved))
   colliding <- base::intersect(out.all, in.protected)
   if (base::length(colliding) > 0L) {
     base::stop(
@@ -197,7 +221,9 @@ remove_noise_from_bams <- function(
         base::paste(existing, collapse = ", ")
       )
     }
-    existing.bai <- out.bai.canon[base::file.exists(out.bai.canon)]
+    rl.bai <- base::Sys.readlink(out.bai.canon)
+    is.bai.link <- !base::is.na(rl.bai) & base::nzchar(rl.bai)
+    existing.bai <- out.bai.canon[base::file.exists(out.bai.canon) | is.bai.link]
     if (base::length(existing.bai) > 0L) {
       base::stop(
         "destination BAM index sidecar(s) already exist (set overwrite = TRUE to replace): ",
@@ -206,15 +232,15 @@ remove_noise_from_bams <- function(
     }
   }
 
-  # Validate BAM vs expression sample names when both are identifiable
+  # Validate BAM vs expression sample names strictly, rejecting partial mismatches (fixes T4)
   expr.cn <- base::colnames(expression.matrix)
   bam.base <- base::basename(bams)
   if (!base::is.null(expr.cn)) {
-    if (base::all(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
-      base::stop("Order of bams does not match colnames(expression.matrix); align inputs before BAM filtering")
+    if (base::any(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
+      base::stop("Order or identity of bams does not match colnames(expression.matrix); align inputs before BAM filtering")
     }
-    if (base::all(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
-      base::stop("Order of basename(bams) does not match colnames(expression.matrix); align inputs before BAM filtering")
+    if (base::any(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
+      base::stop("Order or identity of basename(bams) does not match colnames(expression.matrix); align inputs before BAM filtering")
     }
   }
 
