@@ -2,20 +2,23 @@
 # Real-data biological validation benchmark for noisyR v2
 #
 # Benchmarks:
-#   1. Held-out human CRISPR Perturb-seq (Papalexi et al. 2021, Nature Genetics; THP-1 ECCITE-seq):
+#   1. Disjoint-cohort human CRISPR Perturb-seq (Papalexi et al. 2021, Nature Genetics; THP-1 ECCITE-seq):
 #      - GRN inference (GENIE3-RF, Signed Ridge, Signed CLR) strictly on unperturbed control cells
-#        partitioned by genuine biological replicate (rep1-tx, rep3-tx, rep4-tx).
-#      - Ground-truth causal targets computed strictly on the disjoint perturbed cells (KO_g vs all
-#        other KO != g; zero cell overlap with control cells!) with BH FDR < 0.05 & |log2FC| > 0.25,
-#        plus directional activation/repression sign verification.
-#      - Independent external validation against CollecTRI curated human signed TF-target regulons.
-#      - Regulator-level QC (calculate_regulator_reproducibility) evaluating transcriptionally active
-#        vs silent regulators.
-#   2. Real human scRNA-seq (10x Genomics PBMC 3k) + CollecTRI:
-#      - End-to-end counts denoising (pseudobulk_hierarchy + noisyr_counts + as_noisyr_sce +
-#        export_noisyr_anndata) with canonical immune marker preservation.
-#      - Multi-method GRN denoising + regulator QC vs CollecTRI curated human signed regulons
-#        using explicit technical-replicate provenance (split_hierarchical_folds(split.level="technical")).
+#        partitioned across three independent lentiviral transduction replicates (rep1-tx, rep3-tx, rep4-tx).
+#      - Held-out perturbation-associated expression responses computed strictly on the disjoint perturbed
+#        cells (KO_g vs all other KO != g; zero cell overlap with control cells) using full-transcriptome
+#        library-size log-normalization (plus subset-normalization sensitivity reporting), BH FDR < 0.05 &
+#        |log2FC| > 0.25, and directional sign comparison for signed GRN methods only.
+#      - Independent curated reference comparison against CollecTRI human signed TF-target regulons
+#        (order-invariant conflict-aggregated signs).
+#      - Matched-K comparisons for EVERY distinct noisyR selector budget K (separating sparsity-cutoff
+#        selection from ranking gains).
+#      - Regulator-level QC (calculate_regulator_reproducibility) with Wave 8 S_P^R group null.
+#   2. Real human scRNA-seq (10x Genomics PBMC 3k, single donor) + CollecTRI:
+#      - End-to-end counts denoising (pseudobulk_hierarchy with true single-donor provenance + technical
+#        split batches, noisyr_counts, as_noisyr_sce, export_noisyr_anndata) with canonical marker sanity check.
+#      - Separate multi-method GRN denoising + regulator QC vs CollecTRI using explicit single-donor
+#        technical-replicate provenance (split_hierarchical_folds(split.level = "technical")).
 #
 # Usage:
 #   Rscript analysis/grn_noise/run_biological_benchmark_v2.R \
@@ -60,7 +63,7 @@ set.seed(20261212L)
 
 # --- Shared mathematical helpers ---
 lognorm_in_fold <- function(counts_gc, scale_factor = 1e4) {
-  # counts_gc: genes x cells (dgCMatrix or matrix)
+  # counts_gc: FULL transcriptome genes x cells (dgCMatrix or matrix)
   lib <- Matrix::colSums(counts_gc)
   lib[lib <= 0] <- 1
   if (inherits(counts_gc, "sparseMatrix")) {
@@ -72,7 +75,11 @@ lognorm_in_fold <- function(counts_gc, scale_factor = 1e4) {
   log1p(sweep(as.matrix(counts_gc), 2L, scale_factor / lib, "*"))
 }
 
-# Exact tie-averaged AUPR (Davis & Goadrich / Boyd et al., zero optimistic tie bias)
+# Exact conditional tie-averaged expected AP over all permutations within every tied block
+# Matches analysis/grn_noise/R/adjacency_noise.R::pr_curve() to machine precision:
+# For a tied block with m observations, b positives, and t true positives before the block,
+# conditional expected numerator at position j (given pos j is positive) is:
+#   t + 1 + (j - 1) * (b - 1) / (m - 1)  (for m > 1; t + 1 for m == 1).
 exact_aupr <- function(scores, labels) {
   ok <- is.finite(scores) & !is.na(labels)
   scores <- as.numeric(scores[ok])
@@ -82,7 +89,6 @@ exact_aupr <- function(scores, labels) {
   ord <- order(-scores)
   sc <- scores[ord]
   lb <- labels[ord]
-  # Collapse tied score blocks cleanly
   rle_sc <- rle(sc)
   ends <- cumsum(rle_sc$lengths)
   starts <- c(1L, ends[-length(ends)] + 1L)
@@ -94,11 +100,14 @@ exact_aupr <- function(scores, labels) {
     m_b <- i1 - i0 + 1L
     tp_b <- sum(lb[i0:i1])
     if (tp_b > 0L) {
-      # Exact expected average precision over all permutations within the tie block
-      # equals sum_{j=1}^{m_b} (tp_b / m_b) * (tp_prev + j * tp_b / m_b) / (n_prev + j)
-      j <- seq_len(m_b)
-      prec_j <- (tp_prev + j * (tp_b / m_b)) / (n_prev + j)
-      aupr <- aupr + (tp_b / m_b) * sum(prec_j) / n_pos
+      if (m_b == 1L) {
+        aupr <- aupr + ((tp_prev + 1) / (n_prev + 1)) / n_pos
+      } else {
+        j <- seq_len(m_b)
+        cond_num <- tp_prev + 1 + (j - 1) * ((tp_b - 1) / (m_b - 1))
+        prec_j <- cond_num / (n_prev + j)
+        aupr <- aupr + (tp_b / m_b) * sum(prec_j) / n_pos
+      }
     }
     tp_prev <- tp_prev + tp_b
     n_prev <- n_prev + m_b
@@ -106,16 +115,18 @@ exact_aupr <- function(scores, labels) {
   aupr
 }
 
-# Exact 95% bootstrap CI for precision & fold-enrichment over a selected edge set
-eval_edge_set <- function(sel_from, sel_to, sel_sign, truth_keys, truth_sign_map, univ_n, n_boot = 500L) {
+# Exact Clopper-Pearson binomial 95% CI on precision (conditional on fixed selected set;
+# edge-level independence approximation documented explicitly) + hypergeometric enrichment
+eval_edge_set <- function(sel_from, sel_to, sel_sign, truth_keys, truth_sign_map, univ_n) {
   k <- length(sel_from)
   n_truth <- length(truth_keys)
   bg_rate <- if (univ_n > 0) n_truth / univ_n else NA_real_
   if (k == 0L || n_truth == 0L) {
     return(list(
-      k = k, hits = 0L, precision = NA_real_, precision_lo = NA_real_, precision_hi = NA_real_,
+      k = as.integer(k), hits = 0L, precision = NA_real_,
+      precision_lo = NA_real_, precision_hi = NA_real_,
       recall = 0, fold_enrichment = NA_real_, fisher_p = 1.0,
-      sign_evaluated = 0L, sign_concordance = NA_real_
+      sign_evaluated = 0L, sign_concordance = NA_real_, sign_correct = 0L
     ))
   }
   keys <- paste0(sel_from, "\t", sel_to)
@@ -124,14 +135,11 @@ eval_edge_set <- function(sel_from, sel_to, sel_sign, truth_keys, truth_sign_map
   prec <- hits / k
   rec <- hits / n_truth
   fe <- if (is.finite(bg_rate) && bg_rate > 0) prec / bg_rate else NA_real_
-  # One-sided hypergeometric enrichment p-value
   fp <- stats::phyper(hits - 1L, n_truth, max(0L, as.integer(univ_n) - n_truth), k, lower.tail = FALSE)
-  # Non-parametric bootstrap 95% CI on precision
-  set.seed(701L)
-  boot_p <- stats::rbinom(n_boot, k, prec) / k
-  ci <- stats::quantile(boot_p, c(0.025, 0.975), names = FALSE)
-  # Directional sign concordance on true hits that have a non-zero truth sign and non-zero predicted sign
+  # Exact Clopper-Pearson 95% binomial CI (never degenerates to [1, 1] at 2/2!)
+  ci <- as.numeric(stats::binom.test(hits, k, conf.level = 0.95)$conf.int)
   sign_eval <- 0L
+  sign_corr <- 0L
   sign_conc <- NA_real_
   if (!is.null(sel_sign) && length(sel_sign) == k && !is.null(truth_sign_map)) {
     hit_idx <- which(is_hit)
@@ -140,29 +148,51 @@ eval_edge_set <- function(sel_from, sel_to, sel_sign, truth_keys, truth_sign_map
       ps <- sel_sign[hit_idx]
       ok_s <- !is.na(ts) & ts != 0L & !is.na(ps) & ps != 0L
       sign_eval <- sum(ok_s)
-      if (sign_eval > 0L) sign_conc <- mean(sign(ps[ok_s]) == sign(ts[ok_s]))
+      if (sign_eval > 0L) {
+        sign_corr <- sum(sign(ps[ok_s]) == sign(ts[ok_s]))
+        sign_conc <- sign_corr / sign_eval
+      }
     }
   }
   list(
     k = as.integer(k), hits = as.integer(hits), precision = prec,
     precision_lo = ci[1L], precision_hi = ci[2L],
     recall = rec, fold_enrichment = fe, fisher_p = fp,
-    sign_evaluated = as.integer(sign_eval), sign_concordance = sign_conc
+    sign_evaluated = as.integer(sign_eval),
+    sign_correct = as.integer(sign_corr),
+    sign_concordance = sign_conc
   )
 }
 
 # --- Multi-method GRN inferrers (regulators x targets matrices) ---
+# Exact per-target self-predictor exclusion for overlapping regulator/target genes!
 infer_signed_ridge <- function(expr_cg, reg_names, tgt_names, lambda = 10.0) {
   X <- scale(expr_cg[, reg_names, drop = FALSE])
   Y <- scale(expr_cg[, tgt_names, drop = FALSE])
   X[!is.finite(X)] <- 0
   Y[!is.finite(Y)] <- 0
+  n_reg <- length(reg_names)
+  n_tgt <- length(tgt_names)
   XtX <- crossprod(X)
   diag(XtX) <- diag(XtX) + lambda * nrow(X) / 100
-  W <- solve(XtX, crossprod(X, Y))
-  # Zero self-edges cleanly
-  common <- intersect(reg_names, tgt_names)
-  if (length(common) > 0L) W[cbind(match(common, reg_names), match(common, tgt_names))] <- 0
+  XtY <- crossprod(X, Y)
+
+  self_match <- match(tgt_names, reg_names)
+  non_self_tgt <- which(is.na(self_match))
+  self_tgt <- which(!is.na(self_match))
+
+  W <- matrix(0, nrow = n_reg, ncol = n_tgt)
+  if (length(non_self_tgt) > 0L) {
+    W[, non_self_tgt] <- solve(XtX, XtY[, non_self_tgt, drop = FALSE])
+  }
+  if (length(self_tgt) > 0L && n_reg > 1L) {
+    for (ti in self_tgt) {
+      si <- self_match[ti]
+      keep_r <- seq_len(n_reg)[-si]
+      W[keep_r, ti] <- as.numeric(solve(XtX[keep_r, keep_r, drop = FALSE], XtY[keep_r, ti]))
+      W[si, ti] <- 0
+    }
+  }
   rownames(W) <- reg_names
   colnames(W) <- tgt_names
   W
@@ -171,7 +201,6 @@ infer_signed_ridge <- function(expr_cg, reg_names, tgt_names, lambda = 10.0) {
 infer_signed_clr <- function(expr_cg, reg_names, tgt_names) {
   X <- expr_cg[, reg_names, drop = FALSE]
   Y <- expr_cg[, tgt_names, drop = FALSE]
-  # Fast Pearson correlation + CLR z-score preserving original correlation sign
   C <- suppressWarnings(stats::cor(X, Y, method = "pearson"))
   C[!is.finite(C)] <- 0
   common <- intersect(reg_names, tgt_names)
@@ -234,7 +263,7 @@ infer_genie3_rf <- function(expr_cg, reg_names, tgt_names, n_trees = 120L, threa
   W
 }
 
-# Load CollecTRI human signed regulons
+# Order-invariant CollecTRI loader aggregating duplicate keys cleanly (conflicts -> 0L)
 load_collectri <- function(path) {
   cat("[CollecTRI] Loading curated human regulons from", path, "\n")
   df <- utils::read.delim(path, stringsAsFactors = FALSE, check.names = FALSE)
@@ -245,20 +274,42 @@ load_collectri <- function(path) {
     tolower(as.character(df$is_stimulation)) == "true"
   is_rep <- tolower(as.character(df$consensus_inhibition)) == "true" |
     tolower(as.character(df$is_inhibition)) == "true"
-  sgn <- ifelse(is_act & !is_rep, 1L, ifelse(is_rep & !is_act, -1L, 0L))
   keys <- paste0(df$source_genesymbol, "\t", df$target_genesymbol)
-  # Deduplicate by key; conflicting signs -> 0
-  u_idx <- !duplicated(keys)
+  # Aggregate per key order-invariantly: any stimulation + any inhibition -> 0L (conflict)
+  u_keys <- sort(unique(keys))
+  kid <- match(keys, u_keys)
+  n_uk <- length(u_keys)
+  has_act <- logical(n_uk)
+  has_rep <- logical(n_uk)
+  if (any(is_act)) has_act[unique(kid[is_act])] <- TRUE
+  if (any(is_rep)) has_rep[unique(kid[is_rep])] <- TRUE
+  agg_sgn <- ifelse(has_act & !has_rep, 1L, ifelse(has_rep & !has_act, -1L, 0L))
+  first_pos <- match(u_keys, keys)
   out <- data.frame(
-    from = df$source_genesymbol[u_idx],
-    to = df$target_genesymbol[u_idx],
-    key = keys[u_idx],
-    sign = sgn[u_idx],
+    from = df$source_genesymbol[first_pos],
+    to = df$target_genesymbol[first_pos],
+    key = u_keys,
+    sign = as.integer(agg_sgn),
     stringsAsFactors = FALSE
   )
-  cat(sprintf("[CollecTRI] Loaded %d unique directed human TF-target edges (%d activating, %d repressing)\n",
-              nrow(out), sum(out$sign > 0L), sum(out$sign < 0L)))
+  cat(sprintf("[CollecTRI] Loaded %d unique directed human TF-target edges (%d activating, %d repressing, %d conflicting/unsigned)\n",
+              nrow(out), sum(out$sign > 0L), sum(out$sign < 0L), sum(out$sign == 0L)))
   out
+}
+
+# Extract exact log global p-value preserving underflow below 2.2e-308
+extract_log_global_p <- function(res) {
+  gp <- res$global.p.value
+  if (is.finite(gp) && gp > 0) return(log(gp))
+  lcp <- res$curves$log_cum_p
+  if (!is.null(lcp)) {
+    fin <- lcp[is.finite(lcp)]
+    if (length(fin) > 0L) {
+      # Bonferroni-adjusted upper bound in log space matches exact calibration global.p.value
+      return(min(0, min(fin) + log(length(fin))))
+    }
+  }
+  NA_real_
 }
 
 collectri <- load_collectri(cfg$collectri)
@@ -266,7 +317,10 @@ results_all <- list(
   meta = list(
     timestamp = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
     noisyr_version = as.character(utils::packageVersion("noisyr")),
-    collectri_total_edges = nrow(collectri)
+    collectri_total_edges = nrow(collectri),
+    precision_ci_method = "clopper_pearson_binomial_exact_conditional_on_selected_set",
+    aupr_method = "exact_conditional_tie_averaged_ap",
+    normalization_method = "full_transcriptome_library_log1p_1e4"
   )
 )
 
@@ -287,16 +341,16 @@ pert_raw <- as.character(obs_pap$perturbation)
 pert_gene <- ifelse(pert_raw == "control", "control", sub("g[0-9]+$", "", pert_raw))
 hto_vec <- as.character(obs_pap$hto)
 
-# Genuine biological replicates with substantial control cells: rep1-tx, rep3-tx, rep4-tx
+# Independent THP-1 transduction replicates with substantial control cells: rep1-tx, rep3-tx, rep4-tx
 main_reps <- c("rep1-tx", "rep3-tx", "rep4-tx")
 ctrl_mask <- (pert_gene == "control") & (hto_vec %in% main_reps)
 ctrl_idx <- which(ctrl_mask)
 ctrl_reps <- hto_vec[ctrl_idx]
-cat(sprintf("[Papalexi] Total cells=%d, genes=%d | Control cells across 3 biological reps=%d (%s)\n",
+cat(sprintf("[Papalexi] Total cells=%d, genes=%d | Control cells across 3 transduction reps=%d (%s)\n",
             nrow(obs_pap), ncol(X_pap_cg), length(ctrl_idx),
             paste(names(table(ctrl_reps)), as.integer(table(ctrl_reps)), sep = "=", collapse = ", ")))
 
-# Unsupervised feature selection STRICTLY on the 2,375 control cells (zero perturbation leakage!)
+# Control-only feature selection (pooled across control cells; zero perturbation expression leakage)
 X_ctrl_gc <- X_pap_gc[, ctrl_idx, drop = FALSE]
 X_ctrl_ln <- lognorm_in_fold(X_ctrl_gc)
 det_rate <- Matrix::rowMeans(X_ctrl_gc > 0)
@@ -304,96 +358,113 @@ gene_mean <- Matrix::rowMeans(X_ctrl_ln)
 gene_var <- Matrix::rowMeans(X_ctrl_ln^2) - gene_mean^2
 
 ko_genes <- sort(intersect(setdiff(unique(pert_gene), "control"), genes_pap))
-# Candidate targets: top 1,500 most variable expressed genes in control cells (det_rate >= 0.02) union ko_genes
 cand_tgt_pool <- which(det_rate >= 0.02)
 ord_var <- cand_tgt_pool[order(-gene_var[cand_tgt_pool])]
 tgt_genes <- unique(c(ko_genes, genes_pap[ord_var[seq_len(min(1500L, length(ord_var)))]]))
 
-# Candidate regulators: all 25 CRISPR-KO regulators + top 125 expressed CollecTRI TFs in control cells
 collectri_tfs <- intersect(unique(collectri$from), genes_pap[det_rate >= 0.03])
 ct_ord <- collectri_tfs[order(-gene_var[match(collectri_tfs, genes_pap)])]
 reg_genes <- unique(c(ko_genes, setdiff(ct_ord, ko_genes)[seq_len(min(125L, length(setdiff(ct_ord, ko_genes))))]))
 cat(sprintf("[Papalexi] Regulators=%d (%d CRISPR-KO + %d CollecTRI TFs), Targets=%d\n",
             length(reg_genes), length(ko_genes), length(reg_genes) - length(ko_genes), length(tgt_genes)))
 
-# --- Strictly disjoint held-out CRISPR-KO ground truth on the 18,343 perturbed cells ONLY ---
-# Comparing KO(g) vs all other KO(!= g) cells leaves the 2,375 control cells 100% disjoint!
+# --- Strictly disjoint held-out perturbation-associated expression responses ---
+# Computed strictly on the 18,277 perturbed cells (KO(g) vs all other KO != g; 0% overlap with 2,375 controls!)
 pert_only_idx <- which((pert_gene != "control") & (hto_vec %in% main_reps))
-X_pert_ln <- lognorm_in_fold(X_pap_gc[tgt_genes, pert_only_idx, drop = FALSE])
 pert_g_sub <- pert_gene[pert_only_idx]
-X_pert_dense <- as.matrix(X_pert_ln) # targets x perturbed_cells (~1500 x 18276)
 
-ko_truth_rows <- list()
-ko_active_summary <- list()
-all_sum <- rowSums(X_pert_dense)
-all_ssq <- rowSums(X_pert_dense * X_pert_dense)
-n_pert_tot <- ncol(X_pert_dense)
-
-for (g in ko_genes) {
-  idx_g <- which(pert_g_sub == g)
-  n1 <- length(idx_g)
-  n0 <- n_pert_tot - n1
-  if (n1 < 30L) next
-  sub1 <- X_pert_dense[, idx_g, drop = FALSE]
-  m1 <- rowMeans(sub1)
-  s1 <- rowSums(sub1)
-  ss1 <- rowSums(sub1 * sub1)
-  v1 <- pmax(0, (ss1 - n1 * m1 * m1) / max(1, n1 - 1))
-  s0 <- all_sum - s1
-  ss0 <- all_ssq - ss1
-  m0 <- s0 / n0
-  v0 <- pmax(0, (ss0 - n0 * m0 * m0) / max(1, n0 - 1))
-  se <- sqrt(v1 / n1 + v0 / n0)
-  tstat <- ifelse(se > 1e-12, (m1 - m0) / se, 0)
-  df_w <- ifelse(se > 1e-12, (v1 / n1 + v0 / n0)^2 / ((v1 / n1)^2 / max(1, n1 - 1) + (v0 / n0)^2 / max(1, n0 - 1)), 1)
-  pval <- 2 * stats::pt(-abs(tstat), df = pmax(1, df_w))
-  lfc <- (m1 - m0) / log(2)
-  # Exclude self-knockout target from downstream target set
-  keep_t <- tgt_genes != g
-  qval <- rep(NA_real_, length(tgt_genes))
-  qval[keep_t] <- stats::p.adjust(pval[keep_t], method = "BH")
-  sig <- keep_t & !is.na(qval) & (qval < 0.05) & (abs(lfc) > 0.25)
-  ko_active_summary[[g]] <- data.frame(
-    regulator = g, n_ko_cells = n1, n_de_targets = sum(sig),
-    max_abs_lfc = if (any(keep_t)) max(abs(lfc[keep_t])) else 0,
-    stringsAsFactors = FALSE
-  )
-  if (any(sig)) {
-    # Biological sign convention: if KO(g) DOWN-regulates target (lfc < 0), g ACTIVATES target (+1)!
-    ko_truth_rows[[g]] <- data.frame(
-      from = g, to = tgt_genes[sig],
-      lfc = lfc[sig], qval = qval[sig],
-      sign = ifelse(lfc[sig] < 0, 1L, -1L),
+build_ko_response_ref <- function(X_dense_tg, label) {
+  ko_rows <- list()
+  ko_act <- list()
+  all_sum <- rowSums(X_dense_tg)
+  all_ssq <- rowSums(X_dense_tg * X_dense_tg)
+  n_pert_tot <- ncol(X_dense_tg)
+  for (g in ko_genes) {
+    idx_g <- which(pert_g_sub == g)
+    n1 <- length(idx_g)
+    n0 <- n_pert_tot - n1
+    if (n1 < 30L) next
+    sub1 <- X_dense_tg[, idx_g, drop = FALSE]
+    m1 <- rowMeans(sub1)
+    s1 <- rowSums(sub1)
+    ss1 <- rowSums(sub1 * sub1)
+    v1 <- pmax(0, (ss1 - n1 * m1 * m1) / max(1, n1 - 1))
+    s0 <- all_sum - s1
+    ss0 <- all_ssq - ss1
+    m0 <- s0 / n0
+    v0 <- pmax(0, (ss0 - n0 * m0 * m0) / max(1, n0 - 1))
+    se <- sqrt(v1 / n1 + v0 / n0)
+    tstat <- ifelse(se > 1e-12, (m1 - m0) / se, 0)
+    df_w <- ifelse(se > 1e-12, (v1 / n1 + v0 / n0)^2 / ((v1 / n1)^2 / max(1, n1 - 1) + (v0 / n0)^2 / max(1, n0 - 1)), 1)
+    pval <- 2 * stats::pt(-abs(tstat), df = pmax(1, df_w))
+    lfc <- (m1 - m0) / log(2)
+    keep_t <- tgt_genes != g
+    qval <- rep(NA_real_, length(tgt_genes))
+    qval[keep_t] <- stats::p.adjust(pval[keep_t], method = "BH")
+    sig <- keep_t & !is.na(qval) & (qval < 0.05) & (abs(lfc) > 0.25)
+    ko_act[[g]] <- data.frame(
+      regulator = g, n_ko_cells = n1, n_de_targets = sum(sig),
+      max_abs_lfc = if (any(keep_t)) max(abs(lfc[keep_t])) else 0,
       stringsAsFactors = FALSE
     )
+    if (any(sig)) {
+      # If KO(g) lowers expression (lfc < 0), g is positively associated with target (+1)
+      ko_rows[[g]] <- data.frame(
+        from = g, to = tgt_genes[sig],
+        lfc = lfc[sig], qval = qval[sig],
+        sign = ifelse(lfc[sig] < 0, 1L, -1L),
+        stringsAsFactors = FALSE
+      )
+    }
   }
+  df_t <- do.call(rbind, ko_rows)
+  df_a <- do.call(rbind, ko_act)
+  df_t$key <- paste0(df_t$from, "\t", df_t$to)
+  list(truth = df_t, active = df_a, sign_map = setNames(df_t$sign, df_t$key), label = label)
 }
-ko_truth_df <- do.call(rbind, ko_truth_rows)
-ko_active_df <- do.call(rbind, ko_active_summary)
-ko_truth_df$key <- paste0(ko_truth_df$from, "\t", ko_truth_df$to)
-ko_sign_map <- setNames(ko_truth_df$sign, ko_truth_df$key)
-ko_univ_n <- length(ko_genes) * length(tgt_genes) - length(intersect(ko_genes, tgt_genes))
-cat(sprintf("[Papalexi] Disjoint CRISPR-KO ground truth: %d causal TF-target pairs across %d active regulators (out of %d KO regulators; universe=%d, base rate=%.3f%%)\n",
-            nrow(ko_truth_df), sum(ko_active_df$n_de_targets >= 5L), nrow(ko_active_df),
-            ko_univ_n, 100 * nrow(ko_truth_df) / ko_univ_n))
 
-# CollecTRI subset over Papalexi (reg_genes x tgt_genes)
+# Primary reference: FULL-TRANSCRIPTOME library normalization across all 18,649 genes before slicing targets!
+X_pert_full_ln <- lognorm_in_fold(X_pap_gc[, pert_only_idx, drop = FALSE])
+X_pert_dense <- as.matrix(X_pert_full_ln[tgt_genes, , drop = FALSE])
+ko_ref <- build_ko_response_ref(X_pert_dense, "full_transcriptome_norm")
+ko_truth_df <- ko_ref$truth
+ko_active_df <- ko_ref$active
+ko_sign_map <- ko_ref$sign_map
+
+# Sensitivity reference: target-subset normalization (to document normalization sensitivity transparently)
+X_pert_sub_dense <- as.matrix(lognorm_in_fold(X_pap_gc[tgt_genes, pert_only_idx, drop = FALSE]))
+ko_ref_sub <- build_ko_response_ref(X_pert_sub_dense, "target_subset_norm")
+ko_norm_sensitivity <- list(
+  n_full_transcriptome_norm = nrow(ko_truth_df),
+  n_target_subset_norm = nrow(ko_ref_sub$truth),
+  n_shared = length(intersect(ko_truth_df$key, ko_ref_sub$truth$key)),
+  jaccard = length(intersect(ko_truth_df$key, ko_ref_sub$truth$key)) /
+    length(union(ko_truth_df$key, ko_ref_sub$truth$key))
+)
+
+ko_univ_n <- length(ko_genes) * length(tgt_genes) - length(intersect(ko_genes, tgt_genes))
+cat(sprintf("[Papalexi] Disjoint perturbation-associated responses (%d perturbed cells, full-transcriptome norm): %d pairs across %d/%d KO regulators (universe=%d, base rate=%.3f%%; subset-norm sensitivity: %d pairs, %d shared)\n",
+            length(pert_only_idx), nrow(ko_truth_df), sum(ko_active_df$n_de_targets > 0L), nrow(ko_active_df),
+            ko_univ_n, 100 * nrow(ko_truth_df) / ko_univ_n,
+            ko_norm_sensitivity$n_target_subset_norm, ko_norm_sensitivity$n_shared))
+
 ct_pap <- collectri[collectri$from %in% reg_genes & collectri$to %in% tgt_genes, , drop = FALSE]
 ct_pap_sign <- setNames(ct_pap$sign, ct_pap$key)
 pap_univ_n <- length(reg_genes) * length(tgt_genes) - length(intersect(reg_genes, tgt_genes))
 cat(sprintf("[Papalexi] CollecTRI overlap in universe (%d edges): %d curated edges (base rate=%.3f%%)\n",
             pap_univ_n, nrow(ct_pap), 100 * nrow(ct_pap) / pap_univ_n))
 
-# --- Strictly in-replicate preprocessing & multi-method GRN inference on control cells ---
+# --- Strictly in-replicate full-transcriptome normalization & multi-method GRN inference on controls ---
 all_feat <- union(reg_genes, tgt_genes)
 rep_expr_list <- lapply(main_reps, function(rp) {
   idx_r <- ctrl_idx[ctrl_reps == rp]
-  t(as.matrix(lognorm_in_fold(X_pap_gc[all_feat, idx_r, drop = FALSE])))
+  ln_r <- lognorm_in_fold(X_pap_gc[, idx_r, drop = FALSE])
+  t(as.matrix(ln_r[all_feat, , drop = FALSE]))
 })
 names(rep_expr_list) <- main_reps
-full_ctrl_expr <- t(as.matrix(lognorm_in_fold(X_pap_gc[all_feat, ctrl_idx, drop = FALSE])))
+full_ctrl_expr <- t(as.matrix(X_ctrl_ln[all_feat, , drop = FALSE]))
 
-cat("[Papalexi] Inferring Signed Ridge, Signed CLR, and GENIE3-RF across 3 biological replicates + full control...\n")
+cat("[Papalexi] Inferring Signed Ridge (exact self-predictor exclusion), Signed CLR, and GENIE3-RF...\n")
 t_ridge <- system.time({
   ridge_reps <- lapply(rep_expr_list, infer_signed_ridge, reg_names = reg_genes, tgt_names = tgt_genes)
   ridge_full <- infer_signed_ridge(full_ctrl_expr, reg_genes, tgt_genes)
@@ -410,10 +481,9 @@ t_rf <- system.time({
 })[["elapsed"]]
 cat(sprintf("[Papalexi] Inference times: Ridge=%.1fs, CLR=%.1fs, GENIE3-RF=%.1fs\n", t_ridge, t_clr, t_rf))
 
-# Evaluate full-matrix AUPR + noisyR v2 & baseline selection methods
+# Evaluate full-matrix AUPR + noisyR v2 & matched-K baselines for EVERY selector K
 eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko_df, truth_ko_sign,
                            ko_regs, ct_df, ct_sign, univ_full_n, univ_ko_n) {
-  # Flatten full matrix scores for AUPR & baseline top-K extraction
   rg <- rownames(full_mat); tg <- colnames(full_mat)
   nr <- nrow(full_mat); nc <- ncol(full_mat)
   eg <- expand.grid(i = seq_len(nr), j = seq_len(nc))
@@ -421,42 +491,45 @@ eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko
   eg <- eg[keep_ns, , drop = FALSE]
   f_all <- rg[eg$i]; t_all <- tg[eg$j]
   w_all <- as.numeric(full_mat[cbind(eg$i, eg$j)])
-  m_all <- abs(w_all); s_all <- as.integer(sign(w_all))
+  m_all <- abs(w_all)
+  # Unsigned methods NEVER receive directional sign vectors!
+  s_all <- if (isTRUE(is_signed)) as.integer(sign(w_all)) else NULL
   k_all <- paste0(f_all, "\t", t_all)
 
-  # Full AUPR on CRISPR-KO subset and CollecTRI universe
   is_ko_reg <- f_all %in% ko_regs
-  aupr_ko_full <- exact_aupr(m_all[is_ko_reg], k_all[is_ko_reg] %in% truth_ko_df$key)
+  aupr_ko_full <- if (nrow(truth_ko_df) > 0L) exact_aupr(m_all[is_ko_reg], k_all[is_ko_reg] %in% truth_ko_df$key) else NA_real_
   aupr_ct_full <- exact_aupr(m_all, k_all %in% ct_df$key)
 
   ord_full <- order(-m_all, f_all, t_all)
-  # Stability selection rank-product across replicates
   rk_mat <- do.call(cbind, lapply(reps_list, function(rm) {
     v <- abs(as.numeric(rm[cbind(eg$i, eg$j)]))
     rank(-v, ties.method = "average")
   }))
   stab_max_rank <- apply(rk_mat, 1L, max)
   ord_stab <- order(stab_max_rank, -m_all)
-  # IDR-like geometric mean rank product across replicates (preserve matrix dims!)
   rp_score <- exp(base::rowMeans(log(pmax(rk_mat, 1))))
   ord_rp <- order(rp_score, -m_all)
 
   rows_out <- list()
-  record_sel <- function(label, sel_f, sel_t, sel_s, runtime_s = NA_real_, global_p = NA_real_, status = "ok") {
-    # Evaluate on CollecTRI (all regulators)
-    ev_ct <- eval_edge_set(sel_f, sel_t, sel_s, ct_df$key, ct_sign, univ_full_n)
-    # Evaluate on CRISPR-KO (subset to the 25 knocked-out regulators)
+  record_sel <- function(label, sel_f, sel_t, sel_s, runtime_s = NA_real_,
+                         global_p = NA_real_, log_global_p = NA_real_, status = "ok",
+                         matched_to = NA_character_) {
+    eff_s <- if (isTRUE(is_signed)) sel_s else NULL
+    ev_ct <- eval_edge_set(sel_f, sel_t, eff_s, ct_df$key, ct_sign, univ_full_n)
     in_ko <- sel_f %in% ko_regs
-    ev_ko <- eval_edge_set(sel_f[in_ko], sel_t[in_ko], if (!is.null(sel_s)) sel_s[in_ko] else NULL,
+    ev_ko <- eval_edge_set(sel_f[in_ko], sel_t[in_ko],
+                           if (!is.null(eff_s)) eff_s[in_ko] else NULL,
                            truth_ko_df$key, truth_ko_sign, univ_ko_n)
     rows_out[[length(rows_out) + 1L]] <<- data.frame(
       grn_method = method_name,
       selector = label,
+      matched_to = matched_to,
       status = status,
       k_total = ev_ct$k,
       k_ko_subset = ev_ko$k,
       runtime_sec = runtime_s,
       global_p = global_p,
+      log_global_p = log_global_p,
       aupr_ko_full = aupr_ko_full,
       aupr_ct_full = aupr_ct_full,
       ko_hits = ev_ko$hits,
@@ -467,6 +540,7 @@ eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko
       ko_fold_enrich = ev_ko$fold_enrichment,
       ko_fisher_p = ev_ko$fisher_p,
       ko_sign_n = ev_ko$sign_evaluated,
+      ko_sign_correct = ev_ko$sign_correct,
       ko_sign_concordance = ev_ko$sign_concordance,
       ct_hits = ev_ct$hits,
       ct_precision = ev_ct$precision,
@@ -476,19 +550,19 @@ eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko
       ct_fold_enrich = ev_ct$fold_enrichment,
       ct_fisher_p = ev_ct$fisher_p,
       ct_sign_n = ev_ct$sign_evaluated,
+      ct_sign_correct = ev_ct$sign_correct,
       ct_sign_concordance = ev_ct$sign_concordance,
       stringsAsFactors = FALSE
     )
   }
 
-  # 1. noisyR v2 configs
   configs <- list(
     list(lbl = "noisyr_v2_exchangeable", wm = "magnitude", nm = "exchangeable", cal = "exact", thr = 0.30),
     list(lbl = "noisyr_v2_within_target", wm = "magnitude", nm = "within_target", cal = "exact", thr = 0.30),
     list(lbl = "noisyr_v2_joint_cal", wm = "magnitude", nm = "exchangeable", cal = "joint", thr = 0.30),
     list(lbl = "noisyr_v2_auto_thr", wm = "magnitude", nm = "exchangeable", cal = "exact", thr = "auto")
   )
-  if (is_signed) {
+  if (isTRUE(is_signed)) {
     configs[[length(configs) + 1L]] <- list(
       lbl = "noisyr_v2_signed", wm = "signed", nm = "exchangeable", cal = "exact", thr = 0.30
     )
@@ -496,13 +570,12 @@ eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko
       lbl = "noisyr_v2_signed_within_target", wm = "signed", nm = "within_target", cal = "exact", thr = 0.30
     )
   }
-  # Curveball degree_preserving on top.m = 5000 (fast fixed-degree ensemble!)
   configs[[length(configs) + 1L]] <- list(
-    lbl = "noisyr_v2_degree_preserving", wm = if (is_signed) "signed" else "magnitude",
+    lbl = "noisyr_v2_degree_preserving", wm = if (isTRUE(is_signed)) "signed" else "magnitude",
     nm = "degree_preserving", cal = "exact", thr = 0.30, top.m = 5000L
   )
 
-  ref_k <- NA_integer_
+  sel_k_map <- list()
   for (cf in configs) {
     t_el <- system.time({
       res <- suppressMessages(noisyr_adjacency(
@@ -513,46 +586,56 @@ eval_grn_suite <- function(method_name, reps_list, full_mat, is_signed, truth_ko
       ))
     })[["elapsed"]]
     se <- res$selected.edges
-    sel_s <- if ("sign" %in% names(se)) se$sign else as.integer(sign(se$score))
-    if (cf$lbl == "noisyr_v2_exchangeable") ref_k <- nrow(se)
+    sel_s <- if (!isTRUE(is_signed)) NULL else if ("sign" %in% names(se)) se$sign else as.integer(sign(se$score))
+    if (nrow(se) > 0L) sel_k_map[[cf$lbl]] <- nrow(se)
     record_sel(cf$lbl, se$from, se$to, sel_s, runtime_s = t_el,
-               global_p = res$global.p.value, status = res$status)
+               global_p = res$global.p.value, log_global_p = extract_log_global_p(res),
+               status = res$status)
   }
 
-  # 2. Unfiltered (all positive-magnitude edges)
+  # Unfiltered baseline
   pos_idx <- which(m_all > 0)
-  record_sel("unfiltered_all", f_all[pos_idx], t_all[pos_idx], s_all[pos_idx])
+  record_sel("unfiltered_all", f_all[pos_idx], t_all[pos_idx], if (!is.null(s_all)) s_all[pos_idx] else NULL)
 
-  # 3. Fixed quantile baselines (top 1%, 5%, 10%)
+  # Fixed quantile baselines (top 1%, 5%, 10%)
   for (q_frac in c(0.01, 0.05, 0.10)) {
     kq <- max(1L, as.integer(round(q_frac * length(ord_full))))
     idx_q <- ord_full[seq_len(kq)]
     record_sel(sprintf("fixed_top_%dpct", as.integer(round(100 * q_frac))),
-               f_all[idx_q], t_all[idx_q], s_all[idx_q])
+               f_all[idx_q], t_all[idx_q], if (!is.null(s_all)) s_all[idx_q] else NULL)
   }
 
-  # 4. Matched-K Stability Selection (min-max replicate rank) & Rank-Product (IDR proxy)
-  k_match <- if (!is.na(ref_k) && ref_k > 0L) ref_k else max(1L, as.integer(round(0.02 * length(ord_full))))
-  idx_st <- ord_stab[seq_len(min(k_match, length(ord_stab)))]
-  record_sel("stability_matched_K", f_all[idx_st], t_all[idx_st], s_all[idx_st])
-  idx_rp <- ord_rp[seq_len(min(k_match, length(ord_rp)))]
-  record_sel("rank_product_matched_K", f_all[idx_rp], t_all[idx_rp], s_all[idx_rp])
-  # Matched-K full-data top-K (without noisyR cutoff estimation, using noisyR's K!)
-  idx_fm <- ord_full[seq_len(min(k_match, length(ord_full)))]
-  record_sel("full_top_matched_K", f_all[idx_fm], t_all[idx_fm], s_all[idx_fm])
+  # Matched-K baselines for EVERY distinct K produced by noisyR selectors!
+  # Separates sparsity-cutoff estimation from ranking gains transparently.
+  seen_k <- integer(0)
+  for (nm_cf in names(sel_k_map)) {
+    k_val <- as.integer(sel_k_map[[nm_cf]])
+    if (k_val <= 0L || k_val %in% seen_k) next
+    seen_k <- c(seen_k, k_val)
+    suf <- paste0("_K", k_val)
+    idx_fm <- ord_full[seq_len(min(k_val, length(ord_full)))]
+    record_sel(paste0("full_top_matched", suf), f_all[idx_fm], t_all[idx_fm],
+               if (!is.null(s_all)) s_all[idx_fm] else NULL, matched_to = nm_cf)
+    idx_st <- ord_stab[seq_len(min(k_val, length(ord_stab)))]
+    record_sel(paste0("stability_matched", suf), f_all[idx_st], t_all[idx_st],
+               if (!is.null(s_all)) s_all[idx_st] else NULL, matched_to = nm_cf)
+    idx_rp <- ord_rp[seq_len(min(k_val, length(ord_rp)))]
+    record_sel(paste0("rank_product_matched", suf), f_all[idx_rp], t_all[idx_rp],
+               if (!is.null(s_all)) s_all[idx_rp] else NULL, matched_to = nm_cf)
+  }
 
   do.call(rbind, rows_out)
 }
 
-cat("[Papalexi] Running noisyR v2 + baselines across Signed Ridge, Signed CLR, GENIE3-RF...\n")
+cat("[Papalexi] Running noisyR v2 + matched-K baselines across Signed Ridge, Signed CLR, GENIE3-RF...\n")
 pap_grn_df <- do.call(rbind, list(
-  eval_grn_suite("Signed_Ridge", ridge_reps, ridge_full, TRUE, ko_truth_df, ko_sign_map, ko_genes, ct_pap, ct_pap_sign, pap_univ_n, ko_univ_n),
-  eval_grn_suite("Signed_CLR",   clr_reps,   clr_full,   TRUE, ko_truth_df, ko_sign_map, ko_genes, ct_pap, ct_pap_sign, pap_univ_n, ko_univ_n),
+  eval_grn_suite("Signed_Ridge", ridge_reps, ridge_full, TRUE,  ko_truth_df, ko_sign_map, ko_genes, ct_pap, ct_pap_sign, pap_univ_n, ko_univ_n),
+  eval_grn_suite("Signed_CLR",   clr_reps,   clr_full,   TRUE,  ko_truth_df, ko_sign_map, ko_genes, ct_pap, ct_pap_sign, pap_univ_n, ko_univ_n),
   eval_grn_suite("GENIE3_RF",    rf_reps,    rf_full,    FALSE, ko_truth_df, ko_sign_map, ko_genes, ct_pap, ct_pap_sign, pap_univ_n, ko_univ_n)
 ))
 
-# Regulator-level QC across the 3 biological replicates (Ridge, CLR, RF)
-cat("[Papalexi] Running calculate_regulator_reproducibility() across 3 biological replicates...\n")
+# Regulator-level QC across the 3 transduction replicates (Wave 8 S_P^R group null!)
+cat("[Papalexi] Running calculate_regulator_reproducibility() across 3 transduction replicates...\n")
 pap_reg_list <- list()
 for (nm_pair in list(list("Signed_Ridge", ridge_reps), list("Signed_CLR", clr_reps), list("GENIE3_RF", rf_reps))) {
   m_lbl <- nm_pair[[1L]]; r_list <- nm_pair[[2L]]
@@ -574,13 +657,15 @@ rownames(pap_reg_df) <- NULL
 utils::write.csv(pap_grn_df, file.path(cfg$outdir, "papalexi_grn_summary.csv"), row.names = FALSE)
 utils::write.csv(pap_reg_df, file.path(cfg$outdir, "papalexi_regulators.csv"), row.names = FALSE)
 
-cat("[Papalexi] Highlight summary (CRISPR-KO & CollecTRI enrichment):\n")
-print(pap_grn_df[, c("grn_method", "selector", "k_total", "ko_hits", "ko_precision", "ko_fold_enrich", "ko_sign_concordance", "ct_hits", "ct_fold_enrich")])
+cat("[Papalexi] Highlight summary (Perturbation-associated responses & CollecTRI):\n")
+print(pap_grn_df[is.na(pap_grn_df$matched_to),
+      c("grn_method", "selector", "k_total", "ko_hits", "ko_precision", "ko_fold_enrich",
+        "ko_sign_correct", "ko_sign_n", "ct_hits", "ct_fold_enrich")])
 
 # ==============================================================================
-# BENCHMARK 2: 10x Human PBMC 3k End-to-End (Counts + Pseudobulk + GRN + CollecTRI)
+# BENCHMARK 2: 10x Human PBMC 3k (Single-Donor Counts + Technical GRN + CollecTRI)
 # ==============================================================================
-cat("\n=== BENCHMARK 2: 10x Human PBMC 3k + CollecTRI ===\n")
+cat("\n=== BENCHMARK 2: 10x Human PBMC 3k + CollecTRI (Single-Donor Technical Replicates) ===\n")
 mtx_pbmc <- Matrix::readMM(file.path(cfg$pbmc3k, "matrix.mtx"))
 genes_pbmc_tbl <- utils::read.delim(file.path(cfg$pbmc3k, "genes.tsv"), header = FALSE, stringsAsFactors = FALSE)
 barcodes_pbmc <- readLines(file.path(cfg$pbmc3k, "barcodes.tsv"))
@@ -589,7 +674,8 @@ X_pbmc_gc <- as(mtx_pbmc, "CsparseMatrix")
 rownames(X_pbmc_gc) <- g_sym
 colnames(X_pbmc_gc) <- barcodes_pbmc
 
-# QC filter: >= 200 genes/cell, >= 3 cells/gene
+# Cell QC filter: >= 200 detected genes/cell; all 32,738 genes retained unfiltered so
+# noisyr_counts() operates directly on the raw full-transcriptome gene set.
 keep_cells <- Matrix::colSums(X_pbmc_gc > 0) >= 200L
 X_pbmc_gc <- X_pbmc_gc[, keep_cells, drop = FALSE]
 X_pbmc_ln <- lognorm_in_fold(X_pbmc_gc)
@@ -602,7 +688,6 @@ hvg_idx <- order(-g_va)[seq_len(min(1000L, nrow(X_pbmc_gc)))]
 pca_pbmc <- stats::prcomp(t(as.matrix(X_pbmc_ln[hvg_idx, , drop = FALSE])), rank. = 15L)
 set.seed(123L)
 cl_pbmc <- stats::kmeans(pca_pbmc$x[, 1:10], centers = 4L, nstart = 20L)$cluster
-# Label clusters by canonical PBMC lineage markers
 marker_sets <- list(
   T_cells   = c("CD3D", "CD3E", "IL7R"),
   Monocytes = c("LYZ", "S100A8", "CD14"),
@@ -610,7 +695,6 @@ marker_sets <- list(
   NK_cells  = c("GNLY", "NKG7", "PRF1")
 )
 cl_names <- character(4L)
-used_lbl <- character(0)
 score_mat <- sapply(names(marker_sets), function(nm) {
   ms <- intersect(marker_sets[[nm]], rownames(X_pbmc_ln))
   vapply(1:4, function(k) mean(X_pbmc_ln[ms, cl_pbmc == k, drop = FALSE]), numeric(1))
@@ -621,7 +705,8 @@ for (nm in names(marker_sets)) {
   cl_names[best_k] <- nm
 }
 cell_type_pbmc <- cl_names[cl_pbmc]
-# Explicit single-donor technical pseudo-replicates (documented transparently as technical!)
+
+# Explicit single-donor technical pseudo-replicates (never mislabelled as biological donors!)
 tech_meta <- data.frame(
   cell_id = colnames(X_pbmc_gc),
   donor = rep("PBMC3k_single_donor", ncol(X_pbmc_gc)),
@@ -635,12 +720,12 @@ tech_folds <- split_hierarchical_folds(
 tech_rep_id <- character(ncol(X_pbmc_gc))
 for (f in seq_along(tech_folds)) tech_rep_id[tech_folds[[f]]] <- paste0("TechRep", f)
 
-# 2A. End-to-end counts pipeline: pseudobulk_hierarchy + noisyr_counts + as_noisyr_sce + H5AD round-trip
+# 2A. End-to-end counts workflow: TRUE single-donor provenance (donor.id = tech_meta$donor, batch = tech_rep_id)
 t_pb <- system.time({
   pb_h <- pseudobulk_hierarchy(
-    X_pbmc_gc, donor.id = tech_rep_id, cell.type = cell_type_pbmc, min.cells = 20L
+    X_pbmc_gc, donor.id = tech_meta$donor, cell.type = cell_type_pbmc,
+    batch = tech_rep_id, min.cells = 20L
   )
-  # Denoise per-cell-type pseudobulks + unified pseudobulk matrix
   cnt_res <- suppressMessages(noisyr_counts(
     pb_h$counts, output = "filter", return.details = TRUE
   ))
@@ -660,6 +745,10 @@ pbmc_counts_summary <- data.frame(
   n_cells = ncol(X_pbmc_gc),
   n_genes_total = nrow(pb_h$counts),
   n_genes_nonzero = nonzero_genes,
+  n_donors = pb_h$n_donors,
+  replication_level = pb_h$replication_level,
+  n_strata_replicated = pb_h$n_strata_replicated,
+  n_strata_total = pb_h$n_strata_total,
   n_pseudobulk_units = ncol(pb_h$counts),
   n_genes_retained = cnt_res$n_features_kept,
   n_genes_removed = cnt_res$n_features_removed,
@@ -672,11 +761,11 @@ pbmc_counts_summary <- data.frame(
   stringsAsFactors = FALSE
 )
 utils::write.csv(pbmc_counts_summary, file.path(cfg$outdir, "pbmc3k_counts_summary.csv"), row.names = FALSE)
-cat(sprintf("[PBMC 3k Counts] Retained %d/%d nonzero genes (median thr=%.1f); canonical markers retained: %d/%d; H5AD round-trip=%s (%.1fs)\n",
-            cnt_res$n_features_kept, nonzero_genes, pbmc_counts_summary$median_threshold,
-            markers_retained, length(canon_markers), h5_roundtrip_ok, t_pb))
+cat(sprintf("[PBMC 3k Counts] n_donors=%d (%s); retained %d/%d nonzero genes (median thr=%.1f); markers=%d/%d; H5AD=%s (%.1fs)\n",
+            pb_h$n_donors, pb_h$replication_level, cnt_res$n_features_kept, nonzero_genes,
+            pbmc_counts_summary$median_threshold, markers_retained, length(canon_markers), h5_roundtrip_ok, t_pb))
 
-# 2B. PBMC 3k Multi-method GRN denoising + regulator QC vs CollecTRI
+# 2B. Separate cell-level GRN technical-stability workflow vs CollecTRI (full-transcriptome in-fold norm)
 pbmc_cand_tfs <- intersect(unique(collectri$from), rownames(X_pbmc_gc)[g_det >= 0.03])
 pbmc_reg <- pbmc_cand_tfs[order(-g_va[match(pbmc_cand_tfs, rownames(X_pbmc_gc))])][seq_len(min(150L, length(pbmc_cand_tfs)))]
 pbmc_tgt_pool <- which(g_det >= 0.03)
@@ -688,11 +777,12 @@ ct_pbmc_sign <- setNames(ct_pbmc$sign, ct_pbmc$key)
 pbmc_univ_n <- length(pbmc_reg) * length(pbmc_tgt) - length(intersect(pbmc_reg, pbmc_tgt))
 
 pbmc_fold_expr <- lapply(tech_folds, function(idx) {
-  t(as.matrix(lognorm_in_fold(X_pbmc_gc[pbmc_feat, idx, drop = FALSE])))
+  ln_f <- lognorm_in_fold(X_pbmc_gc[, idx, drop = FALSE])
+  t(as.matrix(ln_f[pbmc_feat, , drop = FALSE]))
 })
-pbmc_full_expr <- t(as.matrix(lognorm_in_fold(X_pbmc_gc[pbmc_feat, , drop = FALSE])))
+pbmc_full_expr <- t(as.matrix(X_pbmc_ln[pbmc_feat, , drop = FALSE]))
 
-cat("[PBMC 3k GRN] Inferring Signed Ridge, Signed CLR, GENIE3-RF across 4 stratified technical folds...\n")
+cat("[PBMC 3k GRN] Inferring Signed Ridge (self-excluded), Signed CLR, GENIE3-RF across 4 stratified technical folds...\n")
 pbmc_ridge_reps <- lapply(pbmc_fold_expr, infer_signed_ridge, reg_names = pbmc_reg, tgt_names = pbmc_tgt)
 pbmc_ridge_full <- infer_signed_ridge(pbmc_full_expr, pbmc_reg, pbmc_tgt)
 pbmc_clr_reps   <- lapply(pbmc_fold_expr, infer_signed_clr,   reg_names = pbmc_reg, tgt_names = pbmc_tgt)
@@ -702,7 +792,6 @@ pbmc_rf_reps    <- lapply(seq_along(pbmc_fold_expr), function(i) {
 })
 pbmc_rf_full <- infer_genie3_rf(pbmc_full_expr, pbmc_reg, pbmc_tgt, n_trees = 120L, threads = cfg$threads, seed = 950L)
 
-# Dummy empty KO truth for PBMC (evaluated against CollecTRI)
 empty_ko_df <- data.frame(from = character(0), to = character(0), key = character(0), sign = integer(0), stringsAsFactors = FALSE)
 pbmc_grn_df <- do.call(rbind, list(
   eval_grn_suite("Signed_Ridge", pbmc_ridge_reps, pbmc_ridge_full, TRUE,  empty_ko_df, setNames(integer(0), character(0)), character(0), ct_pbmc, ct_pbmc_sign, pbmc_univ_n, 0L),
@@ -718,7 +807,9 @@ pbmc_reg_df$n_collectri_targets[is.na(pbmc_reg_df$n_collectri_targets)] <- 0L
 utils::write.csv(pbmc_reg_df, file.path(cfg$outdir, "pbmc3k_regulators.csv"), row.names = FALSE)
 
 cat("[PBMC 3k GRN] Highlight summary (CollecTRI enrichment):\n")
-print(pbmc_grn_df[, c("grn_method", "selector", "k_total", "ct_hits", "ct_precision", "ct_fold_enrich", "ct_sign_concordance")])
+print(pbmc_grn_df[is.na(pbmc_grn_df$matched_to),
+      c("grn_method", "selector", "k_total", "ct_hits", "ct_precision", "ct_fold_enrich",
+        "ct_sign_correct", "ct_sign_n")])
 
 # Save consolidated JSON for programmatic report generation
 results_all$papalexi <- list(
@@ -731,9 +822,14 @@ results_all$papalexi <- list(
   n_ko_regulators = length(ko_genes),
   n_targets = length(tgt_genes),
   n_ko_truth_edges = nrow(ko_truth_df),
+  ko_norm_sensitivity = ko_norm_sensitivity,
   n_collectri_edges = nrow(ct_pap),
   ko_active_regulators = ko_active_df,
   grn_benchmarks = pap_grn_df,
+  regulator_qc_summary = list(
+    n_reproducible_by_method = as.list(tapply(pap_reg_df$reproducible, pap_reg_df$grn_method, sum)),
+    n_q_le_005_by_method = as.list(tapply(!is.na(pap_reg_df$q_value) & pap_reg_df$q_value <= 0.05, pap_reg_df$grn_method, sum))
+  ),
   regulator_qc_top = utils::head(pap_reg_df[order(-pap_reg_df$mean_similarity), ], 40L),
   inference_times_sec = list(Signed_Ridge = t_ridge, Signed_CLR = t_clr, GENIE3_RF = t_rf)
 )
@@ -744,6 +840,11 @@ results_all$pbmc3k <- list(
   n_targets = length(pbmc_tgt),
   n_collectri_edges = nrow(ct_pbmc),
   grn_benchmarks = pbmc_grn_df,
+  regulator_qc_summary = list(
+    n_reproducible = sum(pbmc_reg_df$reproducible),
+    n_q_le_005 = sum(!is.na(pbmc_reg_df$q_value) & pbmc_reg_df$q_value <= 0.05),
+    reproducible_regulators = pbmc_reg_df$regulator[pbmc_reg_df$reproducible]
+  ),
   regulator_qc_top = utils::head(pbmc_reg_df[order(-pbmc_reg_df$mean_similarity), ], 30L)
 )
 jsonlite::write_json(results_all, file.path(cfg$outdir, "bio_bench_results.json"),

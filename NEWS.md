@@ -1,6 +1,128 @@
 # noisyr 2.0.0.9000
 
+## Wave 8 — Statistical Calibration Closure, Complete Curveball Ergodicity, Mixed-Lattice Exactness, Transaction Safety & Verified Biological Benchmarks
+
+* **Group-Invariant Regulator-Identity Permutation Null & Exact Representation/Order/Name Parity (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
+  - Replaced distinct-$R$-tuple sampling with the exact finite relabelling group
+    $S_P^R$ (all $m^R$ ordered $R$-tuples with replacement; Hemerik & Goeman 2018),
+    exact group enumeration (`p = exc / m^R`, identity included) when
+    $m^R \le \min(B_{\max}, 10000)$, and exact Besag-Clifford (1991) sequential
+    stopping (`h_stop = 10`) on i.i.d. group draws: reduces `nr = 6` complete
+    Gaussian null 10,000-trial FWER from `6.66%` (`666/10,000`) to **`1.45%`
+    (`145/10,000 <= 5%`)**.
+  - Replaced name-sorted sliding windows with name-invariant, gap-aware
+    (`log1p` gap `> 0.5`), span-bounded (`log1p` span `> 0.7`), tie-preserving
+    disjoint degree strata (`attr("n_degree_strata")`), testing regulator-specific
+    target-profile reproducibility conditional on regulator degree: eliminates
+    heterogeneous-degree null inflation from **`500/500 (100%)` to `0/500 (0.00%)`**
+    and removes name-reversal divergence (`R001..R500` vs `R500..R001`: `0` vs `0`,
+    bit-identical `p_value`s; previously `203` vs `0`).
+  - Added exact $O(1)$ common-support self-coordinate exclusion in
+    `sparse_pair_sim_uv()` and vectorized dense `adjust_common_support_C()`
+    (`1 - diag(30)` cosine: **`0/30`** discoveries vs `30/30` previously), exact
+    6-hash + zero-collision lexicographic replicate ordering (`diag(10)` and
+    `3,000 x 15` dense == sparse exact `max|p diff| = 0.000e+00`), per-regulator
+    `perm_method` provenance (`"exact_enumeration"`, `"fixed_mc"`,
+    `"adaptive_stopped"`, `"adaptive_max_budget"`, `"insufficient_null_support"`),
+    and honest `adaptive_perm_applied` / `adaptive_perm_reason` reporting;
+    `20,000 x 20,000 x 5` sparse adaptive QC resolves `3/3` TP, `0/19,997` FP
+    (`q = 0.01667`) in `22.0s`.
+* **Complete Fixed-Degree Curveball Move Set & Widened Tier Capacity (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Widened internal tier-class storage from `uint8_t` (`250`) to `uint16_t`
+    (`4096` classes) and replaced fixed `cyc_e[24]` with dynamic `n_cls + 2`
+    scratch buffers (eliminating both the `250`-class ceiling and the `24`-cycle
+    ceiling; `25`-cycle `ESS = 499/499` and `252+`-class grids succeed cleanly).
+  - Added exact reversible directed column-pair `H_core` (`MH = 1`), directed
+    single/dual-class 3-edge column rotation (`MH = 1`), undirected vertex-pair
+    `H_core` (`MH = 1`), undirected cross-class loopy 2-edge swap & cross-class
+    Nishimura 3-loop <-> triangle moves (exact MH), and undirected single/cross-class
+    alternating 6-cycle flips (`MH = 1`), plus named `n_accepted_by_move`,
+    `n_attempted_moves`, `n_populated_cells`, and `n_tier_classes` diagnostics.
+  - Exhaustive small-state connectivity verified at **`0` disconnected groups**
+    across all `3,874` directed 3x3 signed, `84` undirected 3-vertex loopy signed,
+    and `12,573` undirected 5-vertex simple signed multi-state margin classes
+    (down from `175`, `28`, and `1,035`); directed signed 3x3 `D` visits all 12
+    realizations with exact `{0: 0.2585, 2: 0.4920, 3: 0.1667, 6: 0.0829}` vs
+    exact `{0.2500, 0.5000, 0.1667, 0.0833}` (`B = 19,999`, `chi2_p = 0.0397`);
+    directed `A` (`{0, 4}`), loopy `U` (`{0, 4}`), and simple 5-vertex `F`
+    (`{1, 5}`) all mix cleanly at exact 50/50 (`ESS = 9,999/9,999`).
+* **Mixed-Lattice Signed Stratified Saddlepoint & Large-Universe Unsigned Exact Tails (`src/sliding_cor.c`):**
+  - Added exact odd-stratum DP convolution against parity-aligned pure `h = 2`
+    Butler CC1 saddlepoint for mixed-lattice signed stratified sums
+    (`S_cap_odd <= 128`): errors across `1,472`, `1,940`, and `2,420`-stratum
+    mixed-lattice fixtures drop to **`2.5e-7 - 5.0e-7`** (eliminating false
+    `0.05` crossings).
+  - Extended cancellation-resistant `dhyper_log_safe()` / `phyper_upper_log_safe()`
+    via exact `(M, n_draw)` symmetry up to `small_draw <= 65536`: `k = 4,096`
+    and `k = 4,097` at `N = 5e15` both achieve **`0.00e+00`** log-p error.
+* **BAM Transactions, Deterministic Shiny Domain Sync, Typed Multi-Omic & Ecosystem Polish (`R/`, `inst/shiny/noisyR_app/app.R`):**
+  - Hardened `remove_noise_from_bams()` to validate `dir.exists()` and
+    `!overwrite` across both `<dst>.bam.bai` and `<dst_stem>.bai` sidecar
+    conventions before touching disk and installed unconditional `on.exit()`
+    rollback BEFORE the first backup rename.
+  - Synchronized Shiny visible `grn_top_m` control (`updateNumericInput`),
+    `truncation_status` / `auto_widened` status banners, and refit error handling
+    so visible settings, cached state, exported script, and fresh execution
+    agree identically.
+  - Added optional `exclude.self` override to `prepare_adjacency_edges()`,
+    `fit_noisyr_adjacency()`, and `noisyr_adjacency()`; enforced `exclude.self = FALSE`
+    and `entity_types` metadata on heterogeneous bipartite multi-omic layers
+    (`tf_region`, `region_gene`, `tf_region_gene`) in `noisyr_adjacency_multiomic()`,
+    strict numeric/factor label parsing, and edge-level `score_provenance_counts`.
+  - Upgraded `pseudobulk_hierarchy()` with explicit cell-exclusion accounting
+    (`n_cells_input`, `n_cells_dropped_metadata`, `n_cells_dropped_min_cells`,
+    `n_cells_retained`, `n_strata_replicated`, `n_strata_total`) and 5-state
+    `replication_level` (`"unreplicated_strata"` / `"partial_biological_replication"`),
+    clarified cell-count heuristic weights and physical AnnData `X` mapping in docs,
+    rejected fractional `n.rep` in `split_hierarchical_folds()` /
+    `split_spatial_blocks()`, rejected blank slide IDs, and origin-shifted
+    `split_spatial_blocks()` cross-fold distance calculation (`offset = 1e9 -> 1.0`).
+* **Corrected Real-Data Biological Benchmarks (`analysis/grn_noise/run_biological_benchmark_v2.R`):**
+  - Fixed PBMC 3k donor provenance (`donor.id = tech_meta$donor, batch = tech_rep_id`
+    -> `n_donors = 1`, `replication_level = "single_donor_only"`, `0/4` biologically
+    replicated strata), exact per-target self-predictor exclusion in Ridge, `NA`
+    directional sign metrics for unsigned `GENIE3_RF`, exact conditional
+    tie-averaged AP (`exact_aupr()`), order-invariant CollecTRI sign-conflict
+    aggregation, full-transcriptome library normalization (with target-subset
+    normalization sensitivity: `2,609` vs `3,638` pairs, `2,586` shared, Jaccard
+    `0.706`), exact Clopper-Pearson binomial 95% CIs, `log_global_p`, and
+    matched-`K` baselines for every distinct selector `K` (transparently
+    separating calibrated cutoff estimation from ranking).
+  - **Papalexi et al. (2021) THP-1 CRISPR Perturb-seq** (`2,375` control cells
+    across 3 transduction replicates vs `18,277` disjoint perturbed cells;
+    `2,609` perturbation-associated expression responses [`6.91%` base rate] +
+    `1,833` CollecTRI edges [`0.81%` base rate]): `Signed_Ridge`
+    `degree_preserving` (`K = 62`, `2.22s`) reaches **`17.95x` CollecTRI**
+    (`9/62`, `9/9` signs) and `14.48x` KO (`1/1`); `Signed_Ridge` `exchangeable`
+    (`K = 124`, `1.13s`) reaches **`16.95x` CollecTRI** (`17/124`, `14/15` signs);
+    `Signed_CLR` `within_target` (`K = 778`) reaches `6.18x` KO (`35/82 = 42.7%`)
+    and `degree_preserving` (`K = 443`, `1.94s`) reaches `8.65x` CollecTRI
+    (`31/443`, `25/26` signs); unsigned `GENIE3_RF` moves from hub-inflated
+    `exchangeable` (`K = 36,452`, `2.33x` KO / `2.34x` CollecTRI) to
+    `within_target` (`K = 1,065`, **`5.87x` KO [`58/143 = 40.6%`], `9.41x`
+    CollecTRI [`81` hits]**) and `degree_preserving` (`K = 97`, `1.64s`,
+    **`11.38x` KO [`11/14 = 78.6%`], `17.85x` CollecTRI [`14/97`]**) vs
+    `fixed_top_1pct` (`4.77x` KO, `7.15x` CollecTRI).
+  - **10x Human PBMC 3k** (`2,700` cells x `32,738` genes, single-donor technical
+    replicates): counts workflow (`6.8s`) retains `6,728/16,634` nonzero genes
+    (`59.55%` removed, `12/12` canonical markers, H5AD round-trip `TRUE`);
+    separate cell-level GRN technical-stability workflow reaches **`18.39x`
+    CollecTRI** (`14/136`, `10/12` signs) on self-excluded `Signed_Ridge`,
+    **`15.53x` CollecTRI** (`24/276`, `19/21` signs) on `Signed_CLR`
+    `within_target`, and **`11.75x` CollecTRI** (`29/441`, `2.37s`) on unsigned
+    `GENIE3_RF` `degree_preserving` (vs `1.76x` `exchangeable`, `7.62x`
+    `fixed_top_1pct`); regulator QC flags `40/150` TFs at `q <= 0.05` (`q = 0.0065`)
+    and `6/150` (`SPI1`, `CEBPD`, `NPM1`, `CEBPB`, `HOPX`, `IRF8`) also exceeding
+    `mean_similarity >= 0.30` (`JUNB` `0.253` and `KLF4` `0.252` pass `q` but stay
+    below the `0.30` similarity cutoff).
+* **Quality Gates:** **`775/775`** `testthat` expectations passing under UBSan
+  (`-O1 -g -Wall -Wextra -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all`,
+  `0` non-`DL_FUNC` compiler warnings, `0` fail, `0` warn, `0` skip, `0` UBSan
+  aborts); full `R CMD check --as-cran --no-manual` with vignette rebuild:
+  `0 ERRORs, 0 WARNINGs, 2 NOTEs` (`2.0.0.9000` dev version & `-march=nocona`).
+
 ## Wave 7 — Release Candidate Closure, Nested Multi-Shell Curveball, Regulator-Identity Null, 2027 Ecosystem & Real Biological Validation
+*(Errata corrected in Wave 8: Wave 7 loopy `diag(3)` exact stationary split is `1/2 : 1/2` across its 2 realizations [not `2/3 : 1/3`]; signed `3x3` has 12 realizations `{0: 1/4, 2: 1/2, 3: 1/6, 6: 1/12}` rather than 6; and the included Papalexi perturbed cohort across `rep1-tx`/`rep3-tx`/`rep4-tx` is `18,277` cells [excluding 66 `rep2-tx` cells], not `18,343`.)*
 
 * **Nested Multi-Shell Coupled Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
   - Replaced independent per-cutoff Curveball runs with a single nested

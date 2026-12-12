@@ -260,10 +260,11 @@ split_hierarchical_folds <- function(
     }
   }
   n.donors <- base::length(base::unique(donors))
-  n.rep <- base::as.integer(n.rep)
-  if (base::is.na(n.rep) || n.rep < 2L) {
-    base::stop("n.rep must be an integer >= 2")
+  if (!base::is.numeric(n.rep) || base::length(n.rep) != 1L || !base::is.finite(n.rep) ||
+      n.rep < 2 || n.rep != base::floor(n.rep)) {
+    base::stop("n.rep must be a strict integer >= 2 (got ", base::paste(n.rep, collapse = ","), ")")
   }
+  n.rep <- base::as.integer(n.rep)
 
   if (split.level == "donor") {
     if (n.donors < n.rep) {
@@ -285,6 +286,8 @@ split_hierarchical_folds <- function(
   }
 
   donors.per.fold <- base::lapply(folds, function(idx) base::sort(base::unique(donors[idx])))
+  donor.fold.counts <- base::table(base::unlist(donors.per.fold, use.names = FALSE))
+  n.donors.shared <- base::as.integer(base::sum(donor.fold.counts >= 2L))
   fold.summ <- tibble::tibble(
     fold = base::seq_len(n.rep),
     n_cells = base::lengths(folds),
@@ -295,11 +298,21 @@ split_hierarchical_folds <- function(
   base::attr(folds, "donor_col") <- donor.col
   base::attr(folds, "strata_col") <- strata.col
   base::attr(folds, "n_donors") <- n.donors
+  base::attr(folds, "n_donors_shared_across_folds") <- n.donors.shared
   base::attr(folds, "donors_per_fold") <- donors.per.fold
   base::attr(folds, "fold_summary") <- fold.summ
   if (split.level == "technical") {
-    base::attr(folds, "provenance_note") <-
-      "Technical cell-level folds share donors; reproducibility reflects technical stability rather than cross-donor biological generalization."
+    base::attr(folds, "provenance_note") <- if (n.donors.shared > 0L) {
+      base::sprintf(
+        "Technical cell-level folds (%d/%d donors observed across >=2 folds); reproducibility reflects technical stability rather than cross-donor biological generalization.",
+        n.donors.shared, n.donors
+      )
+    } else {
+      base::sprintf(
+        "Technical cell-level split requested (0/%d donors observed in >=2 folds, e.g. single observation per donor); treat as technical subsampling design rather than validated cross-donor biological replication.",
+        n.donors
+      )
+    }
   }
   folds
 }
@@ -371,6 +384,9 @@ split_spatial_blocks <- function(
       base::stop("groups must have length nrow(coords) with no NA values")
     }
     grp.chr.s <- base::as.character(groups)
+    if (base::any(!base::nzchar(base::trimws(grp.chr.s)))) {
+      base::stop("groups cannot contain empty or whitespace-only slide/section IDs")
+    }
     slide.names <- base::sort(base::unique(grp.chr.s))
     if (base::length(slide.names) < 2L) {
       base::stop("leave.one.slide.out = TRUE requires at least 2 distinct slides/sections in groups")
@@ -379,12 +395,16 @@ split_spatial_blocks <- function(
     folds <- base::unname(base::lapply(slide.names, function(sl) base::which(grp.chr.s == sl)))
     group.scope <- "independent_slides"
   } else {
-    n.rep <- base::as.integer(n.rep)
-    if (base::is.na(n.rep) || n.rep < 2L || n.obs < n.rep) {
-      base::stop("n.rep must be an integer between 2 and nrow(coords)")
+    if (!base::is.numeric(n.rep) || base::length(n.rep) != 1L || !base::is.finite(n.rep) ||
+        n.rep < 2 || n.rep > n.obs || n.rep != base::floor(n.rep)) {
+      base::stop("n.rep must be a strict integer between 2 and nrow(coords)")
     }
+    n.rep <- base::as.integer(n.rep)
     if (!base::is.null(groups)) {
       groups <- .align_named_obs_vector(groups, base::rownames(coords), "groups")
+      if (base::anyNA(groups) || base::any(!base::nzchar(base::trimws(base::as.character(groups))))) {
+        base::stop("groups cannot contain NA or blank identifiers")
+      }
       folds <- split_cells_for_grn(n.obs, n.rep = n.rep, groups = groups, seed = seed)
     } else {
       if (!base::is.null(seed)) {
@@ -435,8 +455,9 @@ split_spatial_blocks <- function(
     }
   }
 
-  # Spatial boundary separation diagnostic: exact minimum cross-fold Euclidean distance
+  # Spatial boundary separation diagnostic: exact translation-invariant minimum cross-fold Euclidean distance
   min.cross.dist <- Inf
+  any.spatial.cmp <- FALSE
   ret.idx <- base::unlist(folds, use.names = FALSE)
   if (base::length(ret.idx) >= 2L) {
     fold.ret <- base::integer(n.obs)
@@ -445,13 +466,16 @@ split_spatial_blocks <- function(
       g.idx <- ret.idx[grp.chr[ret.idx] == g.lbl]
       u.f <- base::unique(fold.ret[g.idx])
       if (base::length(u.f) < 2L) next
+      any.spatial.cmp <- TRUE
+      # Subtract shared local origin before squaring to prevent catastrophic cancellation at large offsets (e.g. 1e9)
       sub.c <- coords[g.idx, , drop = FALSE]
+      origin <- base::colMeans(sub.c)
+      sub.c <- base::sweep(sub.c, 2L, origin, "-")
       sub.f <- fold.ret[g.idx]
       for (fi in base::seq_len(base::length(u.f) - 1L)) {
         A <- sub.c[sub.f == u.f[fi], , drop = FALSE]
         for (fj in (fi + 1L):base::length(u.f)) {
           B <- sub.c[sub.f == u.f[fj], , drop = FALSE]
-          # Blockwise exact squared distance without materialising huge dense matrices
           blk <- 512L
           for (s in base::seq.int(1L, base::nrow(A), by = blk)) {
             e <- base::min(base::nrow(A), s + blk - 1L)
@@ -471,6 +495,7 @@ split_spatial_blocks <- function(
   base::attr(folds, "n_excluded") <- base::length(excluded)
   base::attr(folds, "excluded_fraction") <- base::length(excluded) / n.obs
   base::attr(folds, "min_cross_fold_dist") <- min.cross.dist
+  base::attr(folds, "min_cross_fold_dist_note") <- if (any.spatial.cmp) "computed_shared_frame" else "undefined_disjoint_coordinate_frames"
   base::attr(folds, "group_scope") <- group.scope
   base::attr(folds, "leave_one_slide_out") <- base::isTRUE(leave.one.slide.out)
   if (!base::is.null(slide.names)) base::attr(folds, "slide_names") <- slide.names
@@ -1012,6 +1037,11 @@ grn_universe <- function(
 #' \code{"signed"} (rank by \code{|weight|} and require sign agreement during
 #' reproducibility assessment), or \code{"positive"} (positive weights only;
 #' \code{<= 0} treated as inactive)
+#' @param weight.mode weight convention: \code{"magnitude"} (default),
+#' \code{"signed"}, or \code{"positive"}
+#' @param exclude.self optional logical override controlling whether \code{from == to}
+#' self-edges are excluded; \code{NULL} (default) honours \code{n.total$exclude.self}
+#' when a \code{\link{grn_universe}} is supplied and otherwise defaults to \code{TRUE}
 #' @return A list of class \code{noisyr_adjacency_edges}.
 #' @seealso \code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
 #' \code{\link{noisyr_adjacency}}, \code{\link{grn_universe}}
@@ -1031,7 +1061,8 @@ prepare_adjacency_edges <- function(
   symmetric = NULL,
   top.m = NULL,
   n.total = NULL,
-  weight.mode = c("magnitude", "signed", "positive")
+  weight.mode = c("magnitude", "signed", "positive"),
+  exclude.self = NULL
 ) {
   weight.mode <- base::match.arg(weight.mode)
   if (!base::is.list(adj.list) || base::length(adj.list) < 2L) {
@@ -1046,7 +1077,13 @@ prepare_adjacency_edges <- function(
   } else if (!base::is.null(n.total)) {
     scalar.n.supplied <- TRUE
   }
-  exclude.self <- if (!base::is.null(universe.obj)) base::isTRUE(universe.obj$exclude.self) else TRUE
+  exclude.self <- if (!base::is.null(exclude.self)) {
+    base::isTRUE(exclude.self)
+  } else if (!base::is.null(universe.obj)) {
+    base::isTRUE(universe.obj$exclude.self)
+  } else {
+    TRUE
+  }
   if (!base::is.null(n.total)) {
     n.total <- base::as.double(n.total)
     if (!base::is.finite(n.total) || n.total < 2 || base::abs(n.total - base::round(n.total)) > 1e-8) {
@@ -1999,6 +2036,13 @@ calculate_edge_topset <- function(
   }
   if (base::is.integer(out$cum_p_method)) {
     out$cum_p_method <- .decode_pval_method_matrix(out$cum_p_method)
+  }
+  if (!base::is.null(out$n_accepted_by_move) && base::length(out$n_accepted_by_move) == 6L) {
+    base::names(out$n_accepted_by_move) <- if (base::isTRUE(edges$symmetric)) {
+      c("fosdick_2swap", "xclass_2swap", "nishimura_3loop", "vert_hcore", "alt_6cycle", "reserved")
+    } else {
+      c("curveball", "dir_3cycle", "xclass_4cycle", "row_hcore", "col_hcore", "dir_3rot")
+    }
   }
 
   all.p <- base::c(out$shell_p[base::is.finite(out$shell_p)], out$cum_p[base::is.finite(out$cum_p)])
@@ -3150,7 +3194,8 @@ fit_noisyr_adjacency <- function(
   null.model = c("exchangeable", "within_target", "within_regulator", "degree_preserving", "expected_degree"),
   calibration = c("exact", "joint", "permutation"),
   n.perm = 199L,
-  seed = NULL
+  seed = NULL,
+  exclude.self = NULL
 ) {
   weight.mode <- base::match.arg(weight.mode)
   null.model <- base::match.arg(null.model)
@@ -3171,7 +3216,8 @@ fit_noisyr_adjacency <- function(
 
   edges <- prepare_adjacency_edges(
     adj.list, symmetric = symmetric, top.m = top.m,
-    n.total = n.total, weight.mode = weight.mode
+    n.total = n.total, weight.mode = weight.mode,
+    exclude.self = exclude.self
   )
   X <- edges$X
   if (similarity.measure == "topset") {
@@ -3491,6 +3537,10 @@ apply_edge_selection <- function(selection, full.adj) {
 #' truncated \code{top.m} after finding an interior positive selection, and
 #' \code{"budget_truncated_unresolved"} when expansion stops truncated with
 #' \eqn{K = 0} or near the truncation boundary.
+#' @param exclude.self optional logical override controlling whether \code{from == to}
+#' self-edges are excluded (\code{NULL} honours \code{n.total$exclude.self} or
+#' defaults to \code{TRUE}; set \code{FALSE} for heterogeneous bipartite networks
+#' where distinct entity types may share identifiers)
 #' @return A list of class \code{noisyr_adjacency_result}.
 #' @seealso \code{\link{fit_noisyr_adjacency}}, \code{\link{select_edges}},
 #' \code{\link{prepare_adjacency_edges}}, \code{\link{calculate_edge_topset}},
@@ -3535,7 +3585,8 @@ noisyr_adjacency <- function(
   seed = NULL,
   allow.unresolved.sign = FALSE,
   tie.policy = c("exclude", "include", "break"),
-  max.top.m = NULL
+  max.top.m = NULL,
+  exclude.self = NULL
 ) {
   weight.mode <- base::match.arg(weight.mode)
   null.model <- base::match.arg(null.model)
@@ -3587,7 +3638,8 @@ noisyr_adjacency <- function(
       similarity.measure = similarity.measure, method.chosen = method.chosen,
       binsize = binsize, delta = delta, null.adjust = null.adjust,
       n.cores = n.cores, weight.mode = weight.mode, null.model = null.model,
-      calibration = calibration, n.perm = n.perm, seed = seed
+      calibration = calibration, n.perm = n.perm, seed = seed,
+      exclude.self = exclude.self
     )
     out <- base::suppressWarnings(adjacency_edges_from_curves(
       fit$curves, fit$edges,

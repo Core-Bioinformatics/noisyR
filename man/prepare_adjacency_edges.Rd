@@ -9,7 +9,8 @@ prepare_adjacency_edges(
   symmetric = NULL,
   top.m = NULL,
   n.total = NULL,
-  weight.mode = c("magnitude", "signed", "positive")
+  weight.mode = c("magnitude", "signed", "positive"),
+  exclude.self = NULL
 )
 }
 \arguments{
@@ -26,11 +27,12 @@ identically to single-pass streaming); \code{NULL} keeps all active edges}
 \item{n.total}{optional total number of candidate edges in the full network,
 or a \code{\link{grn_universe}} object}
 
-\item{weight.mode}{how edge weights are ranked and signed:
-\code{"magnitude"} (default, rank by \code{|weight|}, preserves signs),
-\code{"signed"} (rank by \code{|weight|} and require sign agreement during
-reproducibility assessment), or \code{"positive"} (positive weights only;
-\code{<= 0} treated as inactive)}
+\item{weight.mode}{weight convention: \code{"magnitude"} (default),
+\code{"signed"}, or \code{"positive"}}
+
+\item{exclude.self}{optional logical override controlling whether \code{from == to}
+self-edges are excluded; \code{NULL} (default) honours \code{n.total$exclude.self}
+when a \code{\link{grn_universe}} is supplied and otherwise defaults to \code{TRUE}}
 }
 \value{
 A list of class \code{noisyr_adjacency_edges}.

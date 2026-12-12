@@ -42,21 +42,28 @@ by name if named) or column name in \code{colData(x)} / \code{meta.data}}
 \value{
 An object of class \code{noisyr_pseudobulk_hierarchy} with slots
 \code{counts}, \code{sample_meta}, \code{by_cell_type}, \code{strata_summary},
-\code{replication_level}, \code{n_donors}, \code{n_units_retained},
-\code{n_units_dropped}, and \code{min_cells}.
+\code{replication_level} (\code{"biological_donor"},
+\code{"partial_biological_replication"}, \code{"unreplicated_strata"},
+\code{"single_donor_only"}, or \code{"empty"}), \code{n_donors},
+\code{n_strata_total}, \code{n_strata_replicated}, \code{n_cells_input},
+\code{n_cells_dropped_metadata}, \code{n_cells_dropped_min_cells},
+\code{n_cells_retained}, \code{n_units_retained}, \code{n_units_dropped},
+and \code{min_cells}.
 }
 \description{
 Aggregates single-cell or spatial counts into donor-aware
 pseudobulk units preserving \code{donor.id}, optional \code{condition},
 \code{cell.type}, and \code{batch} metadata, per-unit cell counts
-(\code{n_cells}), library sizes (\code{library_size}), inverse-variance
-precision weights (\code{precision_weight = n_cells / mean(n_cells)},
-\code{variance_factor = 1 / n_cells}), and explicit stratum-level biological
-replication diagnostics distinguishing multi-donor biological replication from
-single-donor technical profiling. Supports dense matrices, sparse
-\code{Matrix}, \code{DelayedMatrix}, \code{SummarizedExperiment},
-\code{SingleCellExperiment}, and \code{Seurat} v4/v5 objects via
-\code{\link{pseudobulk_aggregate}}.
+(\code{n_cells}), library sizes (\code{library_size}), cell-count-based
+heuristic weights (\code{precision_weight = n_cells / mean(n_cells)},
+\code{variance_factor = 1 / n_cells}; note these reflect relative cell counts
+rather than empirically estimated gene-wise dispersion or donor variance),
+explicit cell-exclusion accounting, and stratum-level biological replication
+diagnostics distinguishing multi-donor biological replication from
+partial-replication, unreplicated-strata, or single-donor technical profiling.
+Supports dense matrices, sparse \code{Matrix}, \code{DelayedMatrix},
+\code{SummarizedExperiment}, \code{SingleCellExperiment}, and \code{Seurat}
+v4/v5 objects via \code{\link{pseudobulk_aggregate}}.
 }
 \examples{
 set.seed(1)

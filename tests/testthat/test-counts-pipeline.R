@@ -740,4 +740,26 @@ test_that("Wave 7B pseudobulk_hierarchy preserves donor/condition/cell-type meta
   h1 <- pseudobulk_hierarchy(sc, donor.id = rep("D1", 120), cell.type = ctype, min.cells = 10L)
   expect_identical(h1$replication_level, "single_donor_only")
   expect_false(any(h1$strata_summary$biological_replication_ok))
+
+  # Wave 8: explicit cell-exclusion accounting & unreplicated_strata detection
+  h_ex <- pseudobulk_hierarchy(
+    matrix(1, 3, 30, dimnames = list(paste0("G", 1:3), paste0("C", 1:30))),
+    donor.id = c(rep("D", 26), NA, "", "Z", "Z"), min.cells = 3L
+  )
+  expect_equal(h_ex$n_cells_input, 30L)
+  expect_equal(h_ex$n_cells_dropped_metadata, 2L)
+  expect_equal(h_ex$n_cells_dropped_min_cells, 2L)
+  expect_equal(h_ex$n_cells_retained, 26L)
+  expect_equal(h_ex$n_units_dropped, 1L)
+
+  h_unrep <- pseudobulk_hierarchy(
+    matrix(1, 3, 30, dimnames = list(paste0("G", 1:3), paste0("C", 1:30))),
+    donor.id = rep(c("D1", "D2", "D3"), each = 10),
+    condition = rep(c("C1", "C2", "C3"), each = 10),
+    min.cells = 5L
+  )
+  expect_equal(h_unrep$n_donors, 3L)
+  expect_identical(h_unrep$replication_level, "unreplicated_strata")
+  expect_equal(h_unrep$n_strata_replicated, 0L)
+  expect_equal(h_unrep$n_strata_total, 3L)
 })

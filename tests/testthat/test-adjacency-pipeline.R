@@ -1320,12 +1320,14 @@ test_that("Wave 7 release-gate: regulator permutation R1/R3, nested Curveball G2
   expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = TRUE, n.perm = 500L, seed = 1L)$reproducible), 0L)
   expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = FALSE, n.perm = 500L, seed = 1L)$reproducible), 0L)
 
-  # 1d. Co-regulated 10-TF module power + adaptive_perm attributes + exact replicate-order invariance
+  # 1d. Co-regulated 10-TF module power (degree-matched background) + adaptive_perm + replicate-order invariance
   set.seed(704)
   reps_mod <- replicate(3, {
     x <- matrix(0, 100, 300)
     for (j in 1:20) x[sample.int(100, 40), j] <- if (j <= 5) 100 else 1
     x[1:10, 21:50] <- matrix(runif(300, 0.9, 1.1), 10, 30)
+    # Give null background TFs (11..100) comparable random degree (~30) so module is tested against degree-matched peers
+    for (i in 11:100) x[i, sample(51:300, 30L)] <- runif(30, 0.9, 1.1)
     Matrix::Matrix(x, sparse = TRUE)
   }, simplify = FALSE)
   qc_mod <- calculate_regulator_reproducibility(reps_mod, n.perm = 199L, adaptive.perm = TRUE, max.perm = 3000L, seed = 7L)
@@ -1352,15 +1354,18 @@ test_that("Wave 7 release-gate: regulator permutation R1/R3, nested Curveball G2
   qc_s12 <- calculate_regulator_reproducibility(rep(list(Matrix::Matrix(m_big, sparse = TRUE)), 3), n.perm = 500L, seed = 1L)
   expect_lt(max(abs(qc_d12$mean_similarity - qc_s12$mean_similarity), na.rm = TRUE), 1e-12)
 
-  # 3. G2: Nested Multi-Shell Curveball — 3-color signed 3x3, loopy diag(3), zero grid inversions
+  # 3. G2: Nested Multi-Shell Curveball — exact 12-state signed 3x3 stationary distribution ({0, 2, 3, 6})
   m_s3 <- diag(3) - matrix(c(0, 1, 0, 0, 0, 1, 1, 0, 0), 3, 3, byrow = TRUE)
   dimnames(m_s3) <- list(paste0("R", 1:3), paste0("T", 1:3))
   e_s3 <- prepare_adjacency_edges(list(m_s3, m_s3), symmetric = FALSE, weight.mode = "signed",
                                   n.total = grn_universe(paste0("R", 1:3), paste0("T", 1:3), exclude.self = FALSE))
-  cb_s3 <- calculate_edge_topset(e_s3, delta = 0, grid.k = 6, null.model = "degree_preserving", n.perm = 399L, seed = 1L)
+  cb_s3 <- calculate_edge_topset(e_s3, delta = 0, grid.k = 6, null.model = "degree_preserving", n.perm = 1999L, seed = 1L)
   expect_false(isTRUE(cb_s3$chain_frozen))
   expect_gt(cb_s3$post_burnin_swaps, 0)
-  expect_equal(sort(unique(as.numeric(cb_s3$null_cum_hits[, 1]))), c(0, 2, 6))
+  h_s3 <- as.numeric(cb_s3$null_cum_hits[, 1])
+  expect_equal(sort(unique(h_s3)), c(0, 2, 3, 6))
+  prop_s3 <- as.numeric(table(factor(h_s3, levels = c(0, 2, 3, 6)))) / length(h_s3)
+  expect_lt(max(abs(prop_s3 - c(3, 6, 2, 1) / 12)), 0.04)
   expect_identical(cb_s3$joint_coherence, "exact_across_replicates_and_grid")
 
   m_l3 <- diag(3)
@@ -1475,4 +1480,202 @@ test_that("Wave 7 release-gate: regulator permutation R1/R3, nested Curveball G2
   expect_equal(nrow(mo_mres$tf_gene$edges$edge.table), 3L)
   expect_equal(nrow(mo_mres$tf_region_gene$edges$edge.table), 2L)
   expect_true(is.data.frame(mo_mres$modality_availability))
+})
+
+test_that("Wave 8 release-gate hardening: S_P^R regulator null, complete Curveball, mixed-lattice exactness, large-N unsigned, typed multiomic, spatial offset", {
+  # 1. Regulator QC: common-support self-exclusion (1 - diag(30) cosine -> p = 1.0, 0/30 discoveries!)
+  m_self <- 1 - diag(30)
+  dimnames(m_self) <- list(paste0("G", 1:30), paste0("G", 1:30))
+  qc_self <- calculate_regulator_reproducibility(
+    rep(list(m_self), 3), method = "cosine", center.targets = FALSE, exclude.self = TRUE, seed = 1L
+  )
+  expect_equal(sum(qc_self$reproducible), 0L)
+  expect_true(all(abs(qc_self$mean_similarity - 1) < 1e-12))
+  expect_true(all(qc_self$p_value == 1))
+
+  # 2. Regulator QC: name-reversal invariance (R001..R500 vs R500..R001)
+  set.seed(417)
+  mu_m <- stats::rnorm(40)
+  ad_nm <- replicate(3, rbind(matrix(stats::rnorm(300 * 40), 300), matrix(mu_m, 200, 40, byrow = TRUE)), simplify = FALSE)
+  ids_fwd <- sprintf("R%03d", 1:500)
+  ad_fwd <- lapply(ad_nm, function(x) { rownames(x) <- ids_fwd; colnames(x) <- paste0("T", 1:40); x })
+  ad_rev <- lapply(ad_nm, function(x) { rownames(x) <- rev(ids_fwd); colnames(x) <- paste0("T", 1:40); x })
+  qc_fwd <- calculate_regulator_reproducibility(ad_fwd, n.perm = 199L, seed = 1L)
+  qc_rev <- calculate_regulator_reproducibility(ad_rev, n.perm = 199L, seed = 1L)
+  expect_equal(qc_fwd$mean_similarity, qc_rev$mean_similarity, tolerance = 1e-12)
+  expect_identical(qc_fwd$p_value, qc_rev$p_value)
+  expect_identical(qc_fwd$q_value, qc_rev$q_value)
+  expect_identical(qc_fwd$reproducible, qc_rev$reproducible)
+
+  # 3. Regulator QC: diag(10) replicate-order & dense==sparse invariance + exact S_P^R enumeration
+  d10 <- diag(10)
+  reps_d10 <- list(d10, d10[c(2:10, 1), ], d10[c(3:10, 1, 2), ])
+  reps_s10 <- lapply(reps_d10, Matrix::Matrix, sparse = TRUE)
+  q_d10 <- calculate_regulator_reproducibility(reps_d10, n.perm = 1000L, seed = 1L)
+  q_d10_rev <- calculate_regulator_reproducibility(rev(reps_d10), n.perm = 1000L, seed = 1L)
+  q_s10 <- calculate_regulator_reproducibility(reps_s10, n.perm = 1000L, seed = 1L)
+  expect_equal(q_d10$mean_similarity, q_d10_rev$mean_similarity, tolerance = 1e-12)
+  expect_identical(q_d10$p_value, q_d10_rev$p_value)
+  expect_equal(q_d10$mean_similarity, q_s10$mean_similarity, tolerance = 1e-12)
+  expect_identical(q_d10$p_value, q_s10$p_value)
+  expect_identical(q_d10$perm_method, rep("exact_enumeration", 10L))
+  # Also verify fixed_mc (n.perm = 500 < 10^3) is strictly replicate-order & dense==sparse invariant!
+  q_d10_mc <- calculate_regulator_reproducibility(reps_d10, n.perm = 500L, seed = 1L)
+  q_d10_mc_rev <- calculate_regulator_reproducibility(rev(reps_d10), n.perm = 500L, seed = 1L)
+  q_s10_mc <- calculate_regulator_reproducibility(reps_s10, n.perm = 500L, seed = 1L)
+  expect_identical(q_d10_mc$p_value, q_d10_mc_rev$p_value)
+  expect_identical(q_d10_mc$p_value, q_s10_mc$p_value)
+
+  # Exact S_P^R group enumeration on nr = 6, R = 3 (6^3 = 216 ordered triples with replacement)
+  set.seed(801)
+  r6 <- replicate(3, matrix(stats::rnorm(6 * 30), 6, 30,
+                            dimnames = list(paste0("R", 1:6), paste0("T", 1:30))), simplify = FALSE)
+  q6 <- calculate_regulator_reproducibility(r6, center.targets = FALSE, adaptive.perm = TRUE, max.perm = 5000L, seed = 1L)
+  expect_true(all(q6$perm_method == "exact_enumeration"))
+  expect_true(all(q6$n_null_pairs == 216L))
+  expect_equal(q6$exact_min_p, rep(1 / 216, 6), tolerance = 1e-12)
+  expect_false(isTRUE(attr(q6, "adaptive_perm_applied")))
+  expect_identical(attr(q6, "adaptive_perm_reason"), "exact_enumeration_used")
+  # Verify exact p-values match brute-force 216-triple enumeration in R
+  U6 <- lapply(r6, function(m) {
+    mc <- sweep(m, 1L, rowMeans(m), "-")
+    sweep(mc, 1L, sqrt(rowSums(mc^2)), "/")
+  })
+  C12 <- tcrossprod(U6[[1]], U6[[2]])
+  C13 <- tcrossprod(U6[[1]], U6[[3]])
+  C23 <- tcrossprod(U6[[2]], U6[[3]])
+  grid3 <- expand.grid(i = 1:6, j = 1:6, k = 1:6)
+  null_s <- (C12[cbind(grid3$i, grid3$j)] + C13[cbind(grid3$i, grid3$k)] + C23[cbind(grid3$j, grid3$k)]) / 3
+  obs_s <- (diag(C12) + diag(C13) + diag(C23)) / 3
+  p_ref6 <- vapply(obs_s, function(o) mean(null_s >= o - 1e-12), numeric(1))
+  expect_equal(q6$p_value, unname(p_ref6), tolerance = 1e-12)
+
+  # Gap-aware disjoint degree strata: 5 high-degree (25/30 hot targets in 1000) + 95 low-degree (2/30) -> 0 hub FPs
+  set.seed(802)
+  reps_het <- replicate(3, {
+    x <- matrix(0, 100, 1000, dimnames = list(paste0("TF", 1:100), paste0("G", 1:1000)))
+    for (i in 1:5) x[i, sample.int(30, 25)] <- 1
+    for (i in 6:100) x[i, sample.int(30, 2)] <- 1
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  q_het <- calculate_regulator_reproducibility(reps_het, n.perm = 500L, seed = 1L)
+  expect_gte(attr(q_het, "n_degree_strata"), 2L)
+  expect_equal(sum(q_het$reproducible[1:5]), 0L)
+
+  # 4. Complete Curveball moves: A (col-pair H_core), U (loopy signed), F (5-vertex simple signed),
+  #    25-cycle (> 24 ceiling removed), and > 250 classes (uint16_t ceiling raised to 4096)
+  run_cb <- function(x, k = sum(x != 0), sy = FALSE, ex = TRUE, B = 599L) {
+    dimnames(x) <- list(
+      paste0("r", seq_len(nrow(x))),
+      if (sy) paste0("r", seq_len(ncol(x))) else paste0("c", seq_len(ncol(x)))
+    )
+    u <- grn_universe(rownames(x), colnames(x), symmetric = sy, exclude.self = ex)
+    e <- prepare_adjacency_edges(list(x, x), symmetric = sy, n.total = u,
+                                 weight.mode = if (any(x < 0)) "signed" else "magnitude")
+    calculate_edge_topset(e, grid.k = k, delta = 0, sign.aware = any(x < 0),
+                          null.model = "degree_preserving", n.perm = B, seed = 1L)
+  }
+  A_m <- matrix(c(0, 0, -1, 0, -1, 1, 0, 1, 0), 3, byrow = TRUE)
+  cb_A <- run_cb(A_m, B = 799L)
+  expect_false(isTRUE(cb_A$chain_frozen))
+  expect_equal(sort(unique(as.numeric(cb_A$null_cum_hits[, 1]))), c(0, 4))
+  expect_true(all(c("col_hcore", "dir_3rot") %in% names(cb_A$n_accepted_by_move)))
+
+  U_m <- matrix(c(0, 1, -1, 1, 0, -1, -1, -1, 1), 3)
+  cb_U <- run_cb(U_m, k = 4, sy = TRUE, ex = FALSE, B = 799L)
+  expect_false(isTRUE(cb_U$chain_frozen))
+  expect_gt(length(unique(as.numeric(cb_U$null_cum_hits[, 1]))), 1L)
+
+  F_m <- matrix(0, 5, 5)
+  F_m[lower.tri(F_m)] <- c(0, 0, -1, 0, 0, 1, -1, 0, 1, -1)
+  cb_F <- run_cb(F_m + t(F_m), k = 5, sy = TRUE, ex = TRUE, B = 799L)
+  expect_false(isTRUE(cb_F$chain_frozen))
+  expect_gt(length(unique(as.numeric(cb_F$null_cum_hits[, 1]))), 1L)
+
+  # 25-cycle (> 24 fixed buffer limit eliminated!)
+  n25 <- 25L
+  C25 <- diag(n25) - diag(n25)[c(2:n25, 1L), ]
+  cb_25 <- run_cb(C25, k = 50, sy = FALSE, ex = FALSE, B = 199L)
+  expect_false(isTRUE(cb_25$chain_frozen))
+  expect_gt(cb_25$post_burnin_swaps, 0)
+
+  # > 250 tier classes (uint16_t up to 4096 classes!): both singleton-tier matrix (1:200) and multi-edge non-frozen grid
+  M252 <- matrix(1:200, 10, 20, dimnames = list(letters[1:10], LETTERS[1:20]))
+  e252 <- prepare_adjacency_edges(list(M252, M252), weight.mode = "signed", symmetric = FALSE)
+  cb_252 <- calculate_edge_topset(e252, grid.k = 1:126, delta = 0, null.model = "degree_preserving", n.perm = 20L, seed = 1L)
+  expect_gt(cb_252$n_tier_classes, 250L)
+
+  set.seed(804)
+  M260 <- matrix(sample(c(-400:-1, 1:400)), 20, 40, dimnames = list(paste0("R", 1:20), paste0("C", 1:40)))
+  e260 <- prepare_adjacency_edges(list(M260, M260), weight.mode = "signed", symmetric = FALSE)
+  cb_260 <- calculate_edge_topset(e260, grid.k = seq(4L, 520L, by = 4L), delta = 0,
+                                  null.model = "degree_preserving", n.perm = 20L, seed = 1L)
+  expect_gt(cb_260$n_tier_classes, 250L)
+  expect_false(isTRUE(cb_260$chain_frozen))
+
+  # 5. Mixed-lattice signed stratified saddlepoint (1,470 even + 2 odd strata -> exact ~0.0504 > 0.05!)
+  n_even <- 1470L; n_odd <- 2L
+  sid_ml <- c(rep(seq_len(n_even), each = 2L), rep(n_even + seq_len(n_odd), each = 3L))
+  rk_ml <- matrix(1.0, nrow = length(sid_ml), ncol = 2L)
+  # Even strata: N=2, (1+, 1-) each -> H in {0, 2}; match 766 of 1470
+  ev_s1 <- rep(c(1L, -1L), times = n_even)
+  ev_s2 <- ev_s1
+  ev_s2[(2L * 766L + 1L):(2L * n_even)] <- -ev_s2[(2L * 766L + 1L):(2L * n_even)]
+  # Odd strata: N=3, (1+, 1-, 1 empty) -> 6 perms: H=0 (3), H=1 (2), H=2 (1)
+  rk_ml[(2L * n_even + 1L):length(sid_ml), 1] <- rep(c(1.0, 1.0, Inf), times = n_odd)
+  rk_ml[(2L * n_even + 1L):length(sid_ml), 2] <- rep(c(1.0, Inf, 1.0), times = n_odd)
+  od_s1 <- rep(c(1L, -1L, 0L), times = n_odd)
+  od_s2 <- rep(c(1L, 0L, -1L), times = n_odd) # H_odd_obs = 1 per odd stratum -> 2 total -> H_obs = 2*766 + 2 = 1534
+  sg_ml <- cbind(c(ev_s1, od_s1), c(ev_s2, od_s2))
+  out_ml <- .Call(noisyr:::.C_noisyr_topset_stratified_c, rk_ml, sg_ml, as.double(length(sid_ml)), 1.0,
+                  sid_ml, c(rep(2.0, n_even), rep(3.0, n_odd)), TRUE, TRUE)
+  p_one <- c(3, 2, 1) / 6
+  p_odd2 <- as.numeric(stats::convolve(p_one, rev(p_one), type = "open"))
+  h_obs_ml <- 2L * 766L + 2L
+  p_ex_ml <- sum(vapply(0:4, function(ho) {
+    need_ev <- ceiling((h_obs_ml - ho) / 2)
+    p_odd2[ho + 1L] * stats::pbinom(need_ev - 1L, n_even, 0.5, lower.tail = FALSE)
+  }, numeric(1)))
+  expect_gt(p_ex_ml, 0.05)
+  expect_gt(out_ml$cum_p[1, 1], 0.05)
+  expect_lt(abs(out_ml$cum_p[1, 1] - p_ex_ml), 1e-4)
+
+  # 6. Large-universe unsigned exact tail beyond 4,096 draws (k = 4,097, M = 1, N = 5e15)
+  k4097 <- 4097L
+  N5e15 <- 5e15
+  df_4097 <- data.frame(from = "a", to = paste0("b", seq_len(k4097)), weight = rev(seq_len(k4097)), stringsAsFactors = FALSE)
+  e_4097 <- prepare_adjacency_edges(list(df_4097, df_4097[1L, , drop = FALSE]), n.total = N5e15)
+  z_4097 <- calculate_edge_topset(e_4097, grid.k = k4097, delta = 0)
+  expect_lt(max(abs(z_4097$log_cum_p[1, ] - log(k4097 / N5e15))), 1e-11)
+
+  # 7. Multiomic typed identity, per-edge mixed provenance & factor sign preservation
+  mo_t <- data.frame(
+    from = paste0("TF", 1:10), to = paste0("G", 1:10),
+    region_id = c(paste0("TF", 1:5), paste0("G", 6:10)),
+    weight = factor(-10:-1),
+    regulator_region_score = c(100, rep(NA_real_, 9)),
+    region_target_score = c(NA_real_, 2:10),
+    stringsAsFactors = FALSE
+  )
+  mo_r <- suppressMessages(noisyr_adjacency_multiomic(list(mo_t, mo_t), weight.mode = "signed", warn.overlap = FALSE))
+  expect_equal(mo_r$tf_region$edges$active.counts[1], 10L)
+  expect_equal(mo_r$region_gene$edges$active.counts[1], 10L)
+  expect_identical(mo_r$weight_provenance$tf_region, "mixed")
+  expect_identical(mo_r$weight_provenance$region_gene, "mixed")
+  expect_equal(mo_r$score_provenance_counts$n_explicit, c(2L, 18L))
+  expect_true(all(mo_r$tf_gene$edges$signs[, 1] == -1L))
+  mo_bad <- mo_t; mo_bad$weight <- factor(paste0("bad", 1:10))
+  expect_error(noisyr_adjacency_multiomic(list(mo_bad, mo_bad)), "non-numeric")
+
+  # 8. Hierarchical & spatial fold validation + 1e9 translated-coordinate stability
+  expect_error(split_hierarchical_folds(data.frame(d = letters[1:6]), "d", n.rep = 2.9, split.level = "technical"), "integer")
+  hf_1 <- split_hierarchical_folds(data.frame(d = letters[1:6]), "d", n.rep = 2L, split.level = "technical", seed = 4L)
+  expect_equal(attr(hf_1, "n_donors_shared_across_folds"), 0L)
+  expect_true(grepl("0/6 donors observed", attr(hf_1, "provenance_note"), fixed = TRUE))
+
+  coords_1e9 <- cbind(1e9 + 0:3, rep(1e9, 4))
+  sp_1e9 <- split_spatial_blocks(coords_1e9, n.rep = 2L, groups = c("a", "a", "b", "b"), buffer = 0.5, seed = 5L)
+  expect_equal(attr(sp_1e9, "min_cross_fold_dist"), 1, tolerance = 1e-10)
+  expect_error(split_spatial_blocks(cbind(1:4, 0), groups = c("", "a", "a", "b"), leave.one.slide.out = TRUE), "empty or whitespace")
+  expect_error(split_spatial_blocks(cbind(1:6, 0), n.rep = 2.5), "integer")
 })

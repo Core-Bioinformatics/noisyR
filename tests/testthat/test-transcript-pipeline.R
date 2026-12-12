@@ -495,4 +495,37 @@ test_that("Wave 7A BAM nested paths, stale alternate .bai cleanup, mixed BAM col
   ), gff_path)
   gtbl <- suppressMessages(suppressWarnings(cast_gtf_to_genes(gff_path, feature = "gene", att_of_interest = "ID")))
   expect_identical(gtbl$gene_id, "good")
+
+  # Wave 8 T1: Alternate <dst_stem>.bai directory and !overwrite protection + on.exit rollback
+  alt_dir_bam1 <- file.path(td, "altdir1.bam")
+  alt_dir_bam2 <- file.path(td, "altdir2.bam")
+  alt_bai_dir <- sub("\\.bam$", ".bai", alt_dir_bam1)
+  dir.create(alt_bai_dir)
+  writeLines("keep_me", file.path(alt_bai_dir, "keep.txt"))
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_a, bam_b), genes_t, expr_m, noise.thresholds = c(0, 0),
+      destination.files = c(alt_dir_bam1, alt_dir_bam2),
+      mapq.unique = 99, make.index = TRUE, overwrite = TRUE
+    )),
+    "director"
+  )
+  expect_true(dir.exists(alt_bai_dir))
+  expect_true(file.exists(file.path(alt_bai_dir, "keep.txt")))
+  expect_false(file.exists(alt_dir_bam1))
+
+  alt_file_bam1 <- file.path(td, "altfile1.bam")
+  alt_file_bam2 <- file.path(td, "altfile2.bam")
+  alt_bai_file <- sub("\\.bam$", ".bai", alt_file_bam1)
+  writeLines("sentinel_alt_bai", alt_bai_file)
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_a, bam_b), genes_t, expr_m, noise.thresholds = c(0, 0),
+      destination.files = c(alt_file_bam1, alt_file_bam2),
+      mapq.unique = 99, make.index = TRUE, overwrite = FALSE
+    )),
+    "already exist|overwrite"
+  )
+  expect_identical(readLines(alt_bai_file), "sentinel_alt_bai")
+  expect_false(file.exists(alt_file_bam1))
 })

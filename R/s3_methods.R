@@ -140,10 +140,21 @@ print.noisyr_multiomic_result <- function(x, ...) {
 print.noisyr_pseudobulk_hierarchy <- function(x, ...) {
   base::cat("<noisyr_pseudobulk_hierarchy>\n")
   base::cat(base::sprintf(
-    "  Features: %s | Units retained: %d (dropped < %d cells: %d) | Donors: %d (%s)\n",
+    "  Features: %s | Units retained: %d (dropped < %d cells: %d) | Donors: %d (%s; replicated strata: %d/%d)\n",
     base::format(base::nrow(x$counts), big.mark = ","),
-    x$n_units_retained, x$min_cells, x$n_units_dropped, x$n_donors, x$replication_level
+    x$n_units_retained, x$min_cells, x$n_units_dropped, x$n_donors, x$replication_level,
+    if (!base::is.null(x$n_strata_replicated)) x$n_strata_replicated else 0L,
+    if (!base::is.null(x$n_strata_total)) x$n_strata_total else base::nrow(x$strata_summary)
   ))
+  if (!base::is.null(x$n_cells_input)) {
+    base::cat(base::sprintf(
+      "  Cells: %s/%s retained (dropped incomplete metadata: %s, dropped < min.cells: %s)\n",
+      base::format(x$n_cells_retained, big.mark = ","),
+      base::format(x$n_cells_input, big.mark = ","),
+      base::format(x$n_cells_dropped_metadata, big.mark = ","),
+      base::format(x$n_cells_dropped_min_cells, big.mark = ",")
+    ))
+  }
   if (!base::is.null(x$strata_summary) && base::nrow(x$strata_summary) > 0L) {
     base::print(x$strata_summary)
   }

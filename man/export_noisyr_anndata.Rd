@@ -32,11 +32,12 @@ Invisibly returns \code{file}.
 \description{
 Writes a \code{SingleCellExperiment} (or \code{noisyr_counts_result}
 converted via \code{\link{as_noisyr_sce}}) to an AnnData \code{.h5ad} file using
-the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw
-\code{"counts"} to \code{X}, optional adjusted \code{"denoised"} assay to
-\code{layers["denoised"]}, feature masks to \code{var}, sample metadata to
-\code{obs}, and noisyR provenance to \code{uns}. Refuses to silently place
-non-count assays (such as a denoised-only matrix) into \code{X} unless
+the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Physically maps
+raw \code{"counts"} into AnnData \code{X} (not duplicated as a separate
+\code{layers["counts"]} dataset), optional adjusted \code{"denoised"} assay
+into \code{layers["denoised"]}, feature masks into \code{var}, sample metadata
+into \code{obs}, and noisyR provenance into \code{uns}. Refuses to silently
+place non-count assays (such as a denoised-only matrix) into \code{X} unless
 \code{allow.noncounts = TRUE}.
 }
 \seealso{

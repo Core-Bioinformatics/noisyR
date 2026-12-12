@@ -340,14 +340,16 @@ pseudobulk_aggregate <- function(
 #' @description Aggregates single-cell or spatial counts into donor-aware
 #' pseudobulk units preserving \code{donor.id}, optional \code{condition},
 #' \code{cell.type}, and \code{batch} metadata, per-unit cell counts
-#' (\code{n_cells}), library sizes (\code{library_size}), inverse-variance
-#' precision weights (\code{precision_weight = n_cells / mean(n_cells)},
-#' \code{variance_factor = 1 / n_cells}), and explicit stratum-level biological
-#' replication diagnostics distinguishing multi-donor biological replication from
-#' single-donor technical profiling. Supports dense matrices, sparse
-#' \code{Matrix}, \code{DelayedMatrix}, \code{SummarizedExperiment},
-#' \code{SingleCellExperiment}, and \code{Seurat} v4/v5 objects via
-#' \code{\link{pseudobulk_aggregate}}.
+#' (\code{n_cells}), library sizes (\code{library_size}), cell-count-based
+#' heuristic weights (\code{precision_weight = n_cells / mean(n_cells)},
+#' \code{variance_factor = 1 / n_cells}; note these reflect relative cell counts
+#' rather than empirically estimated gene-wise dispersion or donor variance),
+#' explicit cell-exclusion accounting, and stratum-level biological replication
+#' diagnostics distinguishing multi-donor biological replication from
+#' partial-replication, unreplicated-strata, or single-donor technical profiling.
+#' Supports dense matrices, sparse \code{Matrix}, \code{DelayedMatrix},
+#' \code{SummarizedExperiment}, \code{SingleCellExperiment}, and \code{Seurat}
+#' v4/v5 objects via \code{\link{pseudobulk_aggregate}}.
 #' @param x genes-by-cells count matrix, \code{DelayedMatrix}, or Bioconductor/Seurat container
 #' @param donor.id biological donor/sample ID vector (length \code{ncol(x)}, aligned
 #' by name if named) or column name in \code{colData(x)} / \code{meta.data}
@@ -361,8 +363,13 @@ pseudobulk_aggregate <- function(
 #' @param na.policy missing/non-finite entry handling: \code{"zero"} (default) or \code{"error"}
 #' @return An object of class \code{noisyr_pseudobulk_hierarchy} with slots
 #' \code{counts}, \code{sample_meta}, \code{by_cell_type}, \code{strata_summary},
-#' \code{replication_level}, \code{n_donors}, \code{n_units_retained},
-#' \code{n_units_dropped}, and \code{min_cells}.
+#' \code{replication_level} (\code{"biological_donor"},
+#' \code{"partial_biological_replication"}, \code{"unreplicated_strata"},
+#' \code{"single_donor_only"}, or \code{"empty"}), \code{n_donors},
+#' \code{n_strata_total}, \code{n_strata_replicated}, \code{n_cells_input},
+#' \code{n_cells_dropped_metadata}, \code{n_cells_dropped_min_cells},
+#' \code{n_cells_retained}, \code{n_units_retained}, \code{n_units_dropped},
+#' and \code{min_cells}.
 #' @seealso \code{\link{pseudobulk_aggregate}}, \code{\link{noisyr_counts}},
 #' \code{\link{split_hierarchical_folds}}
 #' @export
@@ -416,6 +423,7 @@ pseudobulk_hierarchy <- function(
   if (!base::is.null(c.vec)) ok <- ok & !base::is.na(c.vec) & base::nzchar(base::as.character(c.vec))
   if (!base::is.null(ct.vec)) ok <- ok & !base::is.na(ct.vec) & base::nzchar(base::as.character(ct.vec))
   if (!base::is.null(b.vec)) ok <- ok & !base::is.na(b.vec) & base::nzchar(base::as.character(b.vec))
+  n.cells.drop.meta <- base::as.integer(base::sum(!ok))
   if (!base::any(ok)) {
     base::stop("No cells have complete non-NA donor/hierarchy metadata")
   }
@@ -518,7 +526,21 @@ pseudobulk_hierarchy <- function(
   }
 
   n.donors <- base::length(base::unique(meta.tbl$donor_id))
-  rep.lvl <- if (n.donors >= 2L) "biological_donor" else if (n.donors == 1L) "single_donor_only" else "empty"
+  n.strata.tot <- base::nrow(strata.tbl)
+  n.strata.rep <- if (n.strata.tot > 0L) base::sum(base::isTRUE(strata.tbl$biological_replication_ok) | strata.tbl$biological_replication_ok) else 0L
+  n.cells.ret <- base::as.integer(base::sum(meta.tbl$n_cells))
+  n.cells.drop.min <- base::as.integer(base::sum(ok) - n.cells.ret)
+  rep.lvl <- if (n.donors == 0L || n.strata.tot == 0L) {
+    "empty"
+  } else if (n.donors == 1L) {
+    "single_donor_only"
+  } else if (n.strata.rep == n.strata.tot) {
+    "biological_donor"
+  } else if (n.strata.rep > 0L) {
+    "partial_biological_replication"
+  } else {
+    "unreplicated_strata"
+  }
 
   res <- base::list(
     counts = pb.mat,
@@ -527,6 +549,12 @@ pseudobulk_hierarchy <- function(
     strata_summary = strata.tbl,
     replication_level = rep.lvl,
     n_donors = n.donors,
+    n_strata_total = base::as.integer(n.strata.tot),
+    n_strata_replicated = base::as.integer(n.strata.rep),
+    n_cells_input = base::as.integer(n.cells),
+    n_cells_dropped_metadata = n.cells.drop.meta,
+    n_cells_dropped_min_cells = n.cells.drop.min,
+    n_cells_retained = n.cells.ret,
     n_units_retained = base::nrow(meta.tbl),
     n_units_dropped = base::as.integer(n.dropped),
     min_cells = min.cells
@@ -674,11 +702,12 @@ as_noisyr_sce <- function(counts.res, raw.counts = NULL, col.data = NULL) {
 #' Export a noisyR-annotated SingleCellExperiment to AnnData (.h5ad)
 #' @description Writes a \code{SingleCellExperiment} (or \code{noisyr_counts_result}
 #' converted via \code{\link{as_noisyr_sce}}) to an AnnData \code{.h5ad} file using
-#' the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw
-#' \code{"counts"} to \code{X}, optional adjusted \code{"denoised"} assay to
-#' \code{layers["denoised"]}, feature masks to \code{var}, sample metadata to
-#' \code{obs}, and noisyR provenance to \code{uns}. Refuses to silently place
-#' non-count assays (such as a denoised-only matrix) into \code{X} unless
+#' the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Physically maps
+#' raw \code{"counts"} into AnnData \code{X} (not duplicated as a separate
+#' \code{layers["counts"]} dataset), optional adjusted \code{"denoised"} assay
+#' into \code{layers["denoised"]}, feature masks into \code{var}, sample metadata
+#' into \code{obs}, and noisyR provenance into \code{uns}. Refuses to silently
+#' place non-count assays (such as a denoised-only matrix) into \code{X} unless
 #' \code{allow.noncounts = TRUE}.
 #' @param x a \code{SingleCellExperiment} or \code{noisyr_counts_result}
 #' @param file output \code{.h5ad} file path

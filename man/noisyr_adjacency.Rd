@@ -32,7 +32,8 @@ noisyr_adjacency(
   seed = NULL,
   allow.unresolved.sign = FALSE,
   tie.policy = c("exclude", "include", "break"),
-  max.top.m = NULL
+  max.top.m = NULL,
+  exclude.self = NULL
 )
 }
 \arguments{
@@ -118,6 +119,11 @@ an empty prefix are never missed. \code{truncation_status} is reported as
 truncated \code{top.m} after finding an interior positive selection, and
 \code{"budget_truncated_unresolved"} when expansion stops truncated with
 \eqn{K = 0} or near the truncation boundary.}
+
+\item{exclude.self}{optional logical override controlling whether \code{from == to}
+self-edges are excluded (\code{NULL} honours \code{n.total$exclude.self} or
+defaults to \code{TRUE}; set \code{FALSE} for heterogeneous bipartite networks
+where distinct entity types may share identifiers)}
 }
 \value{
 A list of class \code{noisyr_adjacency_result}.

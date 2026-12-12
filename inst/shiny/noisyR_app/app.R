@@ -766,10 +766,15 @@ server <- function(input, output, session) {
     )
     if (is.null(res)) return()
     c.fac <- 2^as.double(input$grn_delta)
+    eff.top.m <- if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL
     valid.k.max <- if (isTRUE(res$edges$is.truncated)) {
       floor(as.double(res$edges$top.m) / c.fac)
     } else {
       as.double(res$edges$n)
+    }
+    auto.widened <- !is.null(top.m) && !identical(eff.top.m, top.m)
+    if (auto.widened) {
+      updateNumericInput(session, "grn_top_m", value = if (is.null(eff.top.m)) NA else eff.top.m)
     }
     grn_fit(list(
       gen = gd$gen,
@@ -781,10 +786,13 @@ server <- function(input, output, session) {
       label = gd$label,
       source = gd,
       valid_k_max = valid.k.max,
-      effective_top_m = if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL,
+      effective_top_m = eff.top.m,
+      requested_top_m = top.m,
+      auto_widened = auto.widened,
+      truncation_status = res$truncation_status,
       params = list(
         symmetric = isTRUE(input$grn_symmetric),
-        top.m = top.m,
+        top.m = eff.top.m,
         n.total = n.tot,
         similarity.measure = input$grn_measure,
         method.chosen = input$grn_method,
@@ -808,7 +816,7 @@ server <- function(input, output, session) {
       quiet(nr$adjacency_edges_from_curves(
         gf$curves, gf$edges, similarity.threshold = sim.thr, full.adj = gf$full.adj
       )),
-      error = function(e) NULL
+      error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL }
     )
     if (is.null(sel.cur)) return()
     c.fac <- 2^as.double(p$delta)
@@ -838,14 +846,20 @@ server <- function(input, output, session) {
         calibration = p$calibration,
         seed = p$seed
       )),
-      error = function(e) NULL
+      error = function(e) { showNotification(paste("Adaptive refit failed:", conditionMessage(e)), type = "error"); NULL }
     )
     if (is.null(res)) return()
+    eff.top.m <- if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL
     valid.k.max <- if (isTRUE(res$edges$is.truncated)) {
       floor(as.double(res$edges$top.m) / c.fac)
     } else {
       as.double(res$edges$n)
     }
+    auto.widened <- !identical(eff.top.m, gf$requested_top_m)
+    if (auto.widened) {
+      updateNumericInput(session, "grn_top_m", value = if (is.null(eff.top.m)) NA else eff.top.m)
+    }
+    p$top.m <- eff.top.m
     grn_fit(list(
       gen = gd$gen,
       edges = res$edges,
@@ -856,7 +870,10 @@ server <- function(input, output, session) {
       label = gd$label,
       source = gd,
       valid_k_max = valid.k.max,
-      effective_top_m = if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL,
+      effective_top_m = eff.top.m,
+      requested_top_m = gf$requested_top_m,
+      auto_widened = auto.widened,
+      truncation_status = res$truncation_status,
       params = p
     ))
   }, ignoreInit = TRUE)
@@ -883,6 +900,27 @@ server <- function(input, output, session) {
     sel <- grn_selected()
     gf <- grn_fit()
     banners <- list()
+    if (isTRUE(gf$auto_widened)) {
+      eff.lbl <- if (is.null(gf$effective_top_m)) "full domain (top.m = NULL)" else paste0("top.m = ", format(gf$effective_top_m, big.mark = ","))
+      banners[[length(banners) + 1L]] <- div(
+        class = "alert alert-info",
+        sprintf("Adaptive domain widening expanded top.m from %s to %s (truncation_status: %s). Visible top.m and exported script match this effective domain.",
+                format(gf$requested_top_m, big.mark = ","), eff.lbl,
+                if (!is.null(gf$truncation_status)) gf$truncation_status else "complete")
+      )
+    } else if (identical(gf$truncation_status, "heuristic_early_stop")) {
+      banners[[length(banners) + 1L]] <- div(
+        class = "alert alert-warning",
+        sprintf("Truncation status: heuristic_early_stop at top.m = %s (max valid K = %s). Deeper edges beyond top.m were not evaluated; clear top.m and recompute for a complete-domain fit.",
+                format(gf$effective_top_m, big.mark = ","), format(gf$valid_k_max, big.mark = ","))
+      )
+    } else if (identical(gf$truncation_status, "budget_truncated_unresolved")) {
+      banners[[length(banners) + 1L]] <- div(
+        class = "alert alert-warning",
+        sprintf("Truncation status: budget_truncated_unresolved at top.m = %s. No crossing occurred inside the capped domain; clear top.m for a complete-domain fit.",
+                format(gf$effective_top_m, big.mark = ","))
+      )
+    }
     if (isTRUE(sel$near_domain_boundary)) {
       banners[[length(banners) + 1L]] <- div(
         class = "alert alert-warning",

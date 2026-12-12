@@ -46,7 +46,8 @@ spurious correlation between decoy regulators; default \code{TRUE}}
 \code{similarity.threshold} when \code{calibrate.null = TRUE}; default 0.05}
 
 \item{exclude.self}{logical; genuinely remove regulator self-edge coordinates
-before target centering, ranking, and similarity computation; default \code{TRUE}}
+on the common eligible support of every compared regulator pair before target
+centering, ranking, and similarity computation; default \code{TRUE}}
 
 \item{min.active.replicates}{minimum number of replicates in which a
 regulator must have non-constant eligible targets to be evaluated; default
@@ -59,19 +60,19 @@ empirical null has insufficient support (\code{calibration_status ==
 \item{block.size}{regulator block size for bounded-memory computation; default \code{256L}}
 
 \item{max.null.regs}{maximum degree-stratified regulators sampled when
-\code{null.method = "cross_regulator"} (or for very large dense/Spearman pools);
-default \code{250L}}
+\code{null.method = "cross_regulator"}; default \code{250L}}
 
 \item{null.method}{empirical null family: \code{"permutation"} (default;
-degree-matched distinct-\eqn{R}-tuple regulator-identity permutations across
-intact replicate matrices) or \code{"cross_regulator"} (symmetrised
+degree-matched group-invariant \eqn{S_P^R} regulator-identity permutations
+across intact replicate matrices) or \code{"cross_regulator"} (symmetrised
 degree-matched cross-regulator pairs)}
 
 \item{n.perm}{number of baseline null draws when
 \code{null.method = "permutation"}; default \code{500L}}
 
 \item{seed}{optional integer seed for deterministic permutation nulls
-(caller RNG state is always preserved); default \code{1L}}
+(caller RNG state is untouched when \code{seed} is non-\code{NULL}; when
+\code{NULL}, draws a fresh seed from R's RNG stream); default \code{1L}}
 
 \item{adaptive.perm}{logical; when \code{TRUE} and \code{null.method = "permutation"},
 applies exact two-stage Besag-Clifford (1991) sequential permutation
@@ -90,28 +91,36 @@ A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
 \code{q_value}, \code{n_null_pairs}, \code{mc_min_p}, \code{exact_min_p},
 \code{min_attainable_p}, \code{min_bh_rank_attainable},
-\code{bh_resolution_adequate}, \code{calibration_status}, and \code{reproducible},
-with attributes \code{n_perm_for_single_discovery}, \code{adaptive_perm_applied},
-\code{adaptive_perm_reason}, and \code{null_method}.
+\code{bh_resolution_adequate}, \code{perm_method}, \code{calibration_status},
+and \code{reproducible}, with attributes \code{n_perm_for_single_discovery},
+\code{adaptive_perm_applied}, \code{adaptive_perm_reason},
+\code{n_degree_strata}, and \code{null_method}.
 }
 \description{
 Evaluates per-regulator (TF) reproducibility across replicate
 adjacency matrices (regulators x targets). Removes shared target-level median
 baselines (\code{center.targets = TRUE}), genuinely drops self-interaction
-coordinates when \code{exclude.self = TRUE} (never zero-filling them into the
-correlation), canonicalises all sparse classes (\code{dsCMatrix}, \code{dgTMatrix},
-etc.) to general \code{dgCMatrix} with sparse-native \eqn{O(\text{nnz})}
-sufficient statistics and cancellation-free direct centering of occupied
-target columns, and computes replicate-order-invariant finite-sample empirical
-tail p-values (Phipson & Smyth 2010; never zero) with BH \code{q_value} and
-explicit \code{calibration_status}. By default (\code{null.method = "permutation"}),
-tests regulator-identity exchangeability within degree-matched peer pools via
-distinct-\eqn{R}-tuple regulator permutations across intact replicate matrices
-(preserving arbitrary target signs, weighted target hubs, and arbitrary
-target-target covariance blocks \eqn{\Sigma_{\text{targets}}} while marking
-panels with fewer than 20 distinct peer tuples as
-\code{"insufficient_null_support"}); \code{null.method = "cross_regulator"}
-compares against symmetrised degree-matched cross-regulator pairs.
+coordinates on the common eligible support of every compared regulator pair
+when \code{exclude.self = TRUE}, canonicalises all sparse classes
+(\code{dsCMatrix}, \code{dgTMatrix}, etc.) to general \code{dgCMatrix} with
+sparse-native \eqn{O(\text{nnz})} sufficient statistics and cancellation-free
+direct centering of occupied target columns, and computes
+representation-, name-, and replicate-order-invariant finite-sample empirical
+tail p-values with BH \code{q_value} and explicit \code{calibration_status}.
+By default (\code{null.method = "permutation"}), partitions active regulators
+into disjoint, gap-aware degree-matched equivalence strata (never splitting
+tied degrees) and tests regulator-specific target-profile reproducibility
+conditional on regulator degree under the finite relabelling group
+\eqn{S_P^R} (all \eqn{m^R} ordered \eqn{R}-tuples across intact replicate
+matrices; Hemerik & Goeman 2018), using exact enumeration when
+\eqn{m^R \le \min(B_{\max}, 10000)} and uniform Monte Carlo (or exact
+Besag-Clifford 1991 sequential stopping when \code{adaptive.perm = TRUE})
+otherwise. Because inference is conditional on degree, persistent degree
+alone without regulator-specific target preference does not generate false
+discoveries, and an entire degree stratum composed solely of identical
+co-regulated regulators conservatively abstains; \code{null.method =
+"cross_regulator"} compares against symmetrised degree-matched
+cross-regulator pairs.
 }
 \examples{
 set.seed(1)

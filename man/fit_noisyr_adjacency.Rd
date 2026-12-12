@@ -22,7 +22,8 @@ fit_noisyr_adjacency(
     "degree_preserving", "expected_degree"),
   calibration = c("exact", "joint", "permutation"),
   n.perm = 199L,
-  seed = NULL
+  seed = NULL,
+  exclude.self = NULL
 )
 }
 \arguments{
@@ -75,6 +76,11 @@ FWER calibration across the full universe for higher weak-signal power), or
 \code{"permutation"}, or \code{null.model = "degree_preserving"}; default 199}
 
 \item{seed}{optional integer seed for stochastic calibration / Curveball nulls}
+
+\item{exclude.self}{optional logical override controlling whether \code{from == to}
+self-edges are excluded (\code{NULL} honours \code{n.total$exclude.self} or
+defaults to \code{TRUE}; set \code{FALSE} for heterogeneous bipartite networks
+where distinct entity types may share identifiers)}
 }
 \value{
 An object of class \code{noisyr_adjacency_fit}.
