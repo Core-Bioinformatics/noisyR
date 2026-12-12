@@ -798,6 +798,69 @@ server <- function(input, output, session) {
     ))
   })
 
+  # Automatic adaptive refit when threshold change reaches a cached truncated top.m domain (fixes S3!)
+  observeEvent(list(input$grn_sim_thr, input$grn_auto_thr), {
+    gf <- grn_fit()
+    if (is.null(gf) || !isTRUE(gf$edges$is.truncated)) return()
+    p <- gf$params
+    sim.thr <- if (isTRUE(input$grn_auto_thr) && p$similarity.measure == "topset") "auto" else input$grn_sim_thr
+    sel.cur <- tryCatch(
+      quiet(nr$adjacency_edges_from_curves(
+        gf$curves, gf$edges, similarity.threshold = sim.thr, full.adj = gf$full.adj
+      )),
+      error = function(e) NULL
+    )
+    if (is.null(sel.cur)) return()
+    c.fac <- 2^as.double(p$delta)
+    safe.b <- if (identical(p$similarity.measure, "topset")) gf$edges$top.m / (1.5 * c.fac) else gf$edges$top.m / 2
+    last.grid.k <- if (!is.null(gf$curves$grid.k) && length(gf$curves$grid.k) > 0L) max(gf$curves$grid.k) else Inf
+    needs.widen <- any(sel.cur$n.ge > safe.b) || any(sel.cur$n.ge >= 0.9 * gf$valid_k_max) ||
+      any(sel.cur$n.ge >= last.grid.k) || (max(sel.cur$n.ge) == 0)
+    if (!isTRUE(needs.widen)) return()
+    gd <- gf$source
+    nc <- min(max_cores_cap, max(1L, as.integer(input$n_cores)))
+    res <- tryCatch(
+      quiet(nr$noisyr_adjacency(
+        adj.list = gd$adj.list,
+        symmetric = p$symmetric,
+        top.m = p$top.m,
+        n.total = p$n.total,
+        full.adj = gd$full.adj,
+        similarity.measure = p$similarity.measure,
+        method.chosen = p$method.chosen,
+        similarity.threshold = sim.thr,
+        delta = p$delta,
+        null.adjust = p$null.adjust,
+        n.cores = nc,
+        warn.overlap = FALSE,
+        weight.mode = p$weight.mode,
+        null.model = p$null.model,
+        calibration = p$calibration,
+        seed = p$seed
+      )),
+      error = function(e) NULL
+    )
+    if (is.null(res)) return()
+    valid.k.max <- if (isTRUE(res$edges$is.truncated)) {
+      floor(as.double(res$edges$top.m) / c.fac)
+    } else {
+      as.double(res$edges$n)
+    }
+    grn_fit(list(
+      gen = gd$gen,
+      edges = res$edges,
+      summary = res$summary,
+      curves = res$curves,
+      full.adj = gd$full.adj,
+      rep.names = gd$rep.names,
+      label = gd$label,
+      source = gd,
+      valid_k_max = valid.k.max,
+      effective_top_m = if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL,
+      params = p
+    ))
+  }, ignoreInit = TRUE)
+
   # Instant threshold read-off with domain-boundary awareness (fixes S3)
   grn_selected <- reactive({
     req(grn_fit())

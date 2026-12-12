@@ -137,6 +137,21 @@ print.noisyr_multiomic_result <- function(x, ...) {
 
 #' @rdname noisyr_s3_methods
 #' @export
+print.noisyr_pseudobulk_hierarchy <- function(x, ...) {
+  base::cat("<noisyr_pseudobulk_hierarchy>\n")
+  base::cat(base::sprintf(
+    "  Features: %s | Units retained: %d (dropped < %d cells: %d) | Donors: %d (%s)\n",
+    base::format(base::nrow(x$counts), big.mark = ","),
+    x$n_units_retained, x$min_cells, x$n_units_dropped, x$n_donors, x$replication_level
+  ))
+  if (!base::is.null(x$strata_summary) && base::nrow(x$strata_summary) > 0L) {
+    base::print(x$strata_summary)
+  }
+  base::invisible(x)
+}
+
+#' @rdname noisyr_s3_methods
+#' @export
 print.noisyr_counts_result <- function(x, ...) {
   base::cat("<noisyr_counts_result>\n")
   base::cat(base::sprintf("  Mode:       %s | Status: %s | Adjusted: %s\n",

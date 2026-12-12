@@ -35,7 +35,7 @@ matrices (regulators x targets) or a \code{noisyr_grn_replicates} object}
 
 \item{center.targets}{logical; robustly standardise each replicate's target
 columns across non-self regulators via \code{(x - median) / MAD} (falling
-back to unit scale when \code{MAD == 0} on sparse columns) before measuring
+back to RMS scaling when \code{MAD == 0} on sparse columns) before measuring
 similarity so shared target-level location and variance scaling do not create
 spurious correlation between decoy regulators; default \code{TRUE}}
 
@@ -59,22 +59,24 @@ empirical null has insufficient support (\code{calibration_status ==
 \item{block.size}{regulator block size for bounded-memory computation; default \code{256L}}
 
 \item{max.null.regs}{maximum degree-stratified regulators sampled when
-\code{null.method = "cross_regulator"}; default \code{250L}}
+\code{null.method = "cross_regulator"} (or for very large dense/Spearman pools);
+default \code{250L}}
 
 \item{null.method}{empirical null family: \code{"permutation"} (default;
-exact conditional target-coordinate permutations per regulator) or
-\code{"cross_regulator"} (degree-matched cross-regulator pairs)}
+degree-matched distinct-\eqn{R}-tuple regulator-identity permutations across
+intact replicate matrices) or \code{"cross_regulator"} (symmetrised
+degree-matched cross-regulator pairs)}
 
-\item{n.perm}{number of conditional target permutations when
+\item{n.perm}{number of baseline null draws when
 \code{null.method = "permutation"}; default \code{500L}}
 
-\item{seed}{optional integer seed for deterministic target-permutation nulls
+\item{seed}{optional integer seed for deterministic permutation nulls
 (caller RNG state is always preserved); default \code{1L}}
 
-\item{adaptive.perm}{logical; when \code{TRUE} and \code{null.method = "permutation"}
-on sparse Pearson/Cosine inputs, applies exact Besag-Clifford (1991) sequential
-permutation refinement up to \code{max.perm} for top candidate regulators so
-large regulator ensembles (e.g. 20,000 regulators) can reach BH significance
+\item{adaptive.perm}{logical; when \code{TRUE} and \code{null.method = "permutation"},
+applies exact two-stage Besag-Clifford (1991) sequential permutation
+refinement up to \code{max.perm} for top candidate regulators so large
+regulator ensembles (e.g. 20,000 regulators) can reach BH significance
 without increasing runtime on null regulators; default \code{FALSE}}
 
 \item{max.perm}{optional maximum sequential permutations per candidate regulator
@@ -88,7 +90,9 @@ A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
 \code{q_value}, \code{n_null_pairs}, \code{mc_min_p}, \code{exact_min_p},
 \code{min_attainable_p}, \code{min_bh_rank_attainable},
-\code{bh_resolution_adequate}, \code{calibration_status}, and \code{reproducible}.
+\code{bh_resolution_adequate}, \code{calibration_status}, and \code{reproducible},
+with attributes \code{n_perm_for_single_discovery}, \code{adaptive_perm_applied},
+\code{adaptive_perm_reason}, and \code{null_method}.
 }
 \description{
 Evaluates per-regulator (TF) reproducibility across replicate
@@ -97,16 +101,17 @@ baselines (\code{center.targets = TRUE}), genuinely drops self-interaction
 coordinates when \code{exclude.self = TRUE} (never zero-filling them into the
 correlation), canonicalises all sparse classes (\code{dsCMatrix}, \code{dgTMatrix},
 etc.) to general \code{dgCMatrix} with sparse-native \eqn{O(\text{nnz})}
-sufficient statistics (avoiding dense \eqn{R \times nc \times nr} memory blow-up),
-and computes finite-sample empirical tail p-values
-\eqn{p_i = (1 + \#\{S^{\text{null}}_{i,b} \ge S^{\text{obs}}_i\}) / (B_i + 1)}
-(Phipson & Smyth 2010; never zero) with BH \code{q_value} and explicit
-\code{calibration_status}. By default (\code{null.method = "permutation"}),
-uses exact conditional target-coordinate permutations preserving each
-regulator's exact degree, sparsity, weight distribution, and self-exclusion
-(immune to co-regulated TF module contamination and small regulator panels);
-\code{null.method = "cross_regulator"} compares against degree-matched
-cross-regulator pairs.
+sufficient statistics and cancellation-free direct centering of occupied
+target columns, and computes replicate-order-invariant finite-sample empirical
+tail p-values (Phipson & Smyth 2010; never zero) with BH \code{q_value} and
+explicit \code{calibration_status}. By default (\code{null.method = "permutation"}),
+tests regulator-identity exchangeability within degree-matched peer pools via
+distinct-\eqn{R}-tuple regulator permutations across intact replicate matrices
+(preserving arbitrary target signs, weighted target hubs, and arbitrary
+target-target covariance blocks \eqn{\Sigma_{\text{targets}}} while marking
+panels with fewer than 20 distinct peer tuples as
+\code{"insufficient_null_support"}); \code{null.method = "cross_regulator"}
+compares against symmetrised degree-matched cross-regulator pairs.
 }
 \examples{
 set.seed(1)

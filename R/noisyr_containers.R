@@ -336,6 +336,205 @@ pseudobulk_aggregate <- function(
   out
 }
 
+#' Hierarchical multi-donor pseudobulk aggregation with precision & provenance metadata
+#' @description Aggregates single-cell or spatial counts into donor-aware
+#' pseudobulk units preserving \code{donor.id}, optional \code{condition},
+#' \code{cell.type}, and \code{batch} metadata, per-unit cell counts
+#' (\code{n_cells}), library sizes (\code{library_size}), inverse-variance
+#' precision weights (\code{precision_weight = n_cells / mean(n_cells)},
+#' \code{variance_factor = 1 / n_cells}), and explicit stratum-level biological
+#' replication diagnostics distinguishing multi-donor biological replication from
+#' single-donor technical profiling. Supports dense matrices, sparse
+#' \code{Matrix}, \code{DelayedMatrix}, \code{SummarizedExperiment},
+#' \code{SingleCellExperiment}, and \code{Seurat} v4/v5 objects via
+#' \code{\link{pseudobulk_aggregate}}.
+#' @param x genes-by-cells count matrix, \code{DelayedMatrix}, or Bioconductor/Seurat container
+#' @param donor.id biological donor/sample ID vector (length \code{ncol(x)}, aligned
+#' by name if named) or column name in \code{colData(x)} / \code{meta.data}
+#' @param condition optional experimental condition vector or metadata column name
+#' @param cell.type optional cell-type/cluster/niche vector or metadata column name
+#' @param batch optional technical batch vector or metadata column name
+#' @param assay assay name to extract from containers; default \code{"counts"}
+#' @param min.cells minimum cells per pseudobulk unit; default \code{10L}
+#' @param layer optional explicit \code{Seurat} v5 layer name
+#' @param layer.policy split \code{Seurat} v5 layer policy: \code{"error"} (default) or \code{"join"}
+#' @param na.policy missing/non-finite entry handling: \code{"zero"} (default) or \code{"error"}
+#' @return An object of class \code{noisyr_pseudobulk_hierarchy} with slots
+#' \code{counts}, \code{sample_meta}, \code{by_cell_type}, \code{strata_summary},
+#' \code{replication_level}, \code{n_donors}, \code{n_units_retained},
+#' \code{n_units_dropped}, and \code{min_cells}.
+#' @seealso \code{\link{pseudobulk_aggregate}}, \code{\link{noisyr_counts}},
+#' \code{\link{split_hierarchical_folds}}
+#' @export
+#' @examples
+#' set.seed(1)
+#' sc <- matrix(stats::rpois(40 * 120, lambda = 3), nrow = 40, ncol = 120,
+#'              dimnames = list(paste0("G", 1:40), paste0("C", 1:120)))
+#' donor <- rep(paste0("D", 1:4), each = 30)
+#' ctype <- rep(rep(c("T", "Mono"), each = 15), 4)
+#' cond <- rep(c("Ctrl", "Ctrl", "Stim", "Stim"), each = 30)
+#' h <- pseudobulk_hierarchy(sc, donor.id = donor, condition = cond, cell.type = ctype, min.cells = 5)
+#' h$strata_summary
+pseudobulk_hierarchy <- function(
+  x,
+  donor.id,
+  condition = NULL,
+  cell.type = NULL,
+  batch = NULL,
+  assay = "counts",
+  min.cells = 10L,
+  layer = NULL,
+  layer.policy = c("error", "join"),
+  na.policy = c("zero", "error")
+) {
+  layer.policy <- base::match.arg(layer.policy)
+  na.policy <- base::match.arg(na.policy)
+  mat <- .extract_counts_matrix(x, assay = assay, layer = layer, layer.policy = layer.policy)
+  cell.names <- base::colnames(mat)
+  n.cells <- base::ncol(mat)
+
+  d.vec <- .resolve_cell_vector(x, donor.id, "donor.id", cell.names = cell.names)
+  c.vec <- .resolve_cell_vector(x, condition, "condition", cell.names = cell.names)
+  ct.vec <- .resolve_cell_vector(x, cell.type, "cell.type", cell.names = cell.names)
+  b.vec <- .resolve_cell_vector(x, batch, "batch", cell.names = cell.names)
+
+  if (base::is.null(d.vec) || base::length(d.vec) != n.cells) {
+    base::stop("donor.id length (", base::length(d.vec), ") must match ncol(x) (", n.cells, ")")
+  }
+  if (!base::is.null(c.vec) && base::length(c.vec) != n.cells) {
+    base::stop("condition length (", base::length(c.vec), ") must match ncol(x) (", n.cells, ")")
+  }
+  if (!base::is.null(ct.vec) && base::length(ct.vec) != n.cells) {
+    base::stop("cell.type length (", base::length(ct.vec), ") must match ncol(x) (", n.cells, ")")
+  }
+  if (!base::is.null(b.vec) && base::length(b.vec) != n.cells) {
+    base::stop("batch length (", base::length(b.vec), ") must match ncol(x) (", n.cells, ")")
+  }
+  min.cells <- base::max(1L, base::as.integer(min.cells))
+
+  ok <- !base::is.na(d.vec) & base::nzchar(base::as.character(d.vec))
+  if (!base::is.null(c.vec)) ok <- ok & !base::is.na(c.vec) & base::nzchar(base::as.character(c.vec))
+  if (!base::is.null(ct.vec)) ok <- ok & !base::is.na(ct.vec) & base::nzchar(base::as.character(ct.vec))
+  if (!base::is.null(b.vec)) ok <- ok & !base::is.na(b.vec) & base::nzchar(base::as.character(b.vec))
+  if (!base::any(ok)) {
+    base::stop("No cells have complete non-NA donor/hierarchy metadata")
+  }
+
+  d.ok <- base::as.character(d.vec[ok])
+  c.ok <- if (!base::is.null(c.vec)) base::as.character(c.vec[ok]) else base::rep(NA_character_, base::sum(ok))
+  ct.ok <- if (!base::is.null(ct.vec)) base::as.character(ct.vec[ok]) else base::rep(NA_character_, base::sum(ok))
+  b.ok <- if (!base::is.null(b.vec)) base::as.character(b.vec[ok]) else base::rep(NA_character_, base::sum(ok))
+
+  # Build collision-free bijective unit keys preserving every hierarchy factor
+  unit.key <- base::paste0(base::nchar(d.ok), "\x1f", d.ok)
+  if (!base::is.null(c.vec)) unit.key <- base::paste0(unit.key, "\x1e", base::nchar(c.ok), "\x1f", c.ok)
+  if (!base::is.null(ct.vec)) unit.key <- base::paste0(unit.key, "\x1e", base::nchar(ct.ok), "\x1f", ct.ok)
+  if (!base::is.null(b.vec)) unit.key <- base::paste0(unit.key, "\x1e", base::nchar(b.ok), "\x1f", b.ok)
+
+  u.keys <- base::unique(unit.key)
+  first.pos <- base::match(u.keys, unit.key)
+  u.donor <- d.ok[first.pos]
+  u.cond  <- c.ok[first.pos]
+  u.ct    <- ct.ok[first.pos]
+  u.batch <- b.ok[first.pos]
+
+  # Human-readable unique pseudobulk IDs mapped 1-to-1 with bijective keys
+  lbl.parts <- base::list()
+  if (!base::is.null(ct.vec)) lbl.parts[[base::length(lbl.parts) + 1L]] <- u.ct
+  lbl.parts[[base::length(lbl.parts) + 1L]] <- u.donor
+  if (!base::is.null(c.vec)) lbl.parts[[base::length(lbl.parts) + 1L]] <- u.cond
+  if (!base::is.null(b.vec)) lbl.parts[[base::length(lbl.parts) + 1L]] <- u.batch
+  u.labels <- base::make.unique(base::do.call(base::paste, base::c(lbl.parts, base::list(sep = "__"))), sep = "_")
+  cell.unit.lbl <- u.labels[base::match(unit.key, u.keys)]
+
+  pb.mat <- pseudobulk_aggregate(
+    mat[, ok, drop = FALSE],
+    sample.id = cell.unit.lbl,
+    min.cells = min.cells,
+    na.policy = na.policy
+  )
+  kept.ids <- base::colnames(pb.mat)
+  n.dropped <- base::length(u.labels) - base::length(kept.ids)
+  kept.idx <- base::match(kept.ids, u.labels)
+
+  nc.vec <- if (base::length(kept.ids) > 0L) base::as.integer(base::attr(pb.mat, "n.cells")[kept.ids]) else base::integer(0)
+  lib.vec <- if (base::length(kept.ids) > 0L) base::as.numeric(base::colSums(pb.mat)) else base::numeric(0)
+  prec.w <- if (base::length(nc.vec) > 0L && base::mean(nc.vec) > 0) nc.vec / base::mean(nc.vec) else base::numeric(0)
+  var.f <- if (base::length(nc.vec) > 0L) 1 / base::as.double(nc.vec) else base::numeric(0)
+
+  meta.tbl <- tibble::tibble(
+    pseudobulk_id = kept.ids,
+    donor_id = u.donor[kept.idx],
+    condition = u.cond[kept.idx],
+    cell_type = u.ct[kept.idx],
+    batch = u.batch[kept.idx],
+    n_cells = nc.vec,
+    library_size = lib.vec,
+    precision_weight = prec.w,
+    variance_factor = var.f
+  )
+
+  # Summarize biological replication across each (cell_type, condition) stratum
+  if (base::nrow(meta.tbl) > 0L) {
+    st.ct <- base::ifelse(base::is.na(meta.tbl$cell_type), "<all>", meta.tbl$cell_type)
+    st.cd <- base::ifelse(base::is.na(meta.tbl$condition), "<all>", meta.tbl$condition)
+    st.key <- base::paste0(base::nchar(st.ct), "\x1f", st.ct, "\x1e", st.cd)
+    u.st <- base::unique(st.key)
+    st.rows <- base::lapply(u.st, function(sk) {
+      idx <- base::which(st.key == sk)
+      nd <- base::length(base::unique(meta.tbl$donor_id[idx]))
+      tibble::tibble(
+        cell_type = st.ct[idx[1L]],
+        condition = st.cd[idx[1L]],
+        n_donors = nd,
+        n_units = base::length(idx),
+        min_cells = base::min(meta.tbl$n_cells[idx]),
+        median_cells = stats::median(meta.tbl$n_cells[idx]),
+        total_cells = base::sum(meta.tbl$n_cells[idx]),
+        biological_replication_ok = nd >= 2L
+      )
+    })
+    strata.tbl <- dplyr::bind_rows(st.rows)
+  } else {
+    strata.tbl <- tibble::tibble(
+      cell_type = base::character(0), condition = base::character(0),
+      n_donors = base::integer(0), n_units = base::integer(0),
+      min_cells = base::integer(0), median_cells = base::numeric(0),
+      total_cells = base::integer(0), biological_replication_ok = base::logical(0)
+    )
+  }
+
+  by.ct <- NULL
+  if (!base::is.null(ct.vec) && base::nrow(meta.tbl) > 0L) {
+    by.ct <- base::list()
+    for (ct.l in base::unique(meta.tbl$cell_type)) {
+      cols.ct <- meta.tbl$pseudobulk_id[meta.tbl$cell_type == ct.l]
+      sub.m <- pb.mat[, cols.ct, drop = FALSE]
+      base::attr(sub.m, "n.cells") <- stats::setNames(
+        meta.tbl$n_cells[meta.tbl$cell_type == ct.l], cols.ct
+      )
+      by.ct[[ct.l]] <- sub.m
+    }
+  }
+
+  n.donors <- base::length(base::unique(meta.tbl$donor_id))
+  rep.lvl <- if (n.donors >= 2L) "biological_donor" else if (n.donors == 1L) "single_donor_only" else "empty"
+
+  res <- base::list(
+    counts = pb.mat,
+    sample_meta = meta.tbl,
+    by_cell_type = by.ct,
+    strata_summary = strata.tbl,
+    replication_level = rep.lvl,
+    n_donors = n.donors,
+    n_units_retained = base::nrow(meta.tbl),
+    n_units_dropped = base::as.integer(n.dropped),
+    min_cells = min.cells
+  )
+  base::class(res) <- "noisyr_pseudobulk_hierarchy"
+  res
+}
+
 #' Convert a noisyR counts result into an annotated SingleCellExperiment
 #' @description Maps a \code{noisyr_counts_result} (and original counts matrix) into
 #' the standard Bioconductor \code{SingleCellExperiment} layout: raw counts in
@@ -475,14 +674,20 @@ as_noisyr_sce <- function(counts.res, raw.counts = NULL, col.data = NULL) {
 #' Export a noisyR-annotated SingleCellExperiment to AnnData (.h5ad)
 #' @description Writes a \code{SingleCellExperiment} (or \code{noisyr_counts_result}
 #' converted via \code{\link{as_noisyr_sce}}) to an AnnData \code{.h5ad} file using
-#' the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw counts to
-#' \code{X}/\code{layers["counts"]}, feature masks to \code{var}, sample metadata to
-#' \code{obs}, and noisyR provenance to \code{uns}.
+#' the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw
+#' \code{"counts"} to \code{X}, optional adjusted \code{"denoised"} assay to
+#' \code{layers["denoised"]}, feature masks to \code{var}, sample metadata to
+#' \code{obs}, and noisyR provenance to \code{uns}. Refuses to silently place
+#' non-count assays (such as a denoised-only matrix) into \code{X} unless
+#' \code{allow.noncounts = TRUE}.
 #' @param x a \code{SingleCellExperiment} or \code{noisyr_counts_result}
 #' @param file output \code{.h5ad} file path
 #' @param backend \code{"auto"} (prefer \pkg{anndataR}, fallback \pkg{zellkonverter}),
 #' \code{"anndataR"}, or \code{"zellkonverter"}
 #' @param raw.counts optional raw counts matrix when \code{x} is a \code{noisyr_counts_result}
+#' @param allow.noncounts logical; if \code{FALSE} (default), error when a
+#' \code{SingleCellExperiment} has no \code{"counts"} assay instead of silently
+#' exporting another assay (such as \code{"denoised"}) into \code{X}
 #' @return Invisibly returns \code{file}.
 #' @seealso \code{\link{as_noisyr_sce}}
 #' @export
@@ -490,7 +695,8 @@ export_noisyr_anndata <- function(
   x,
   file,
   backend = c("auto", "anndataR", "zellkonverter"),
-  raw.counts = NULL
+  raw.counts = NULL,
+  allow.noncounts = FALSE
 ) {
   backend <- base::match.arg(backend)
   sce <- if (base::inherits(x, "noisyr_counts_result")) {
@@ -500,9 +706,20 @@ export_noisyr_anndata <- function(
   } else {
     base::stop("x must be a SingleCellExperiment or noisyr_counts_result")
   }
-  # Enforce consistent assay ordering ('counts' first) so both anndataR and zellkonverter map X = 'counts'
+  # Enforce strict 'counts' contract so X is never silently populated with denoised values (fixes B5!)
   anms <- SummarizedExperiment::assayNames(sce)
-  x.assay <- if ("counts" %in% anms) "counts" else if (base::length(anms) > 0L) anms[1L] else NULL
+  if (!("counts" %in% anms)) {
+    if (!base::isTRUE(allow.noncounts)) {
+      base::stop(
+        "SingleCellExperiment has no 'counts' assay (available: ",
+        if (base::length(anms) > 0L) base::paste(anms, collapse = ", ") else "<none>",
+        "). Supply raw counts or set allow.noncounts = TRUE explicitly."
+      )
+    }
+    x.assay <- if (base::length(anms) > 0L) anms[1L] else NULL
+  } else {
+    x.assay <- "counts"
+  }
   if (!base::is.null(x.assay) && !base::identical(anms[1L], x.assay)) {
     ord.a <- base::c(x.assay, base::setdiff(anms, x.assay))
     SummarizedExperiment::assays(sce) <- SummarizedExperiment::assays(sce)[ord.a]

@@ -993,12 +993,16 @@ test_that("Wave 5 GRN statistical, structural, replay, Arrow, and regulator QC r
   utils::write.csv(data.frame(source = "TF1", target = "G1", pvalue = 0.01), tf_pv, row.names = FALSE)
   expect_error(read_grn_edges(tf_pv, tool = "celloracle"), "missing a supported")
 
-  # Multi-omic drops NA region_id cleanly; spatial blocks shared_coordinates vs independent_slides
+  # Multi-omic preserves direct TF-gene rows losslessly while dropping NA region_id from enhancer layers;
+  # spatial blocks shared_coordinates vs independent_slides
   mo_na <- replicate(2, data.frame(from = c("TF1", "TF2"), to = c("G1", "G2"),
                                    region_id = c(NA_character_, "E1"), weight = c(5, 5), stringsAsFactors = FALSE),
                      simplify = FALSE)
   mo_out <- suppressMessages(noisyr_adjacency_multiomic(mo_na, warn.overlap = FALSE))
-  expect_equal(mo_out$n_dropped_invalid, c(1L, 1L))
+  expect_equal(mo_out$n_dropped_invalid, c(0L, 0L))
+  expect_equal(mo_out$n_missing_region, c(1L, 1L))
+  expect_equal(nrow(mo_out$tf_gene$edges$edge.table), 2L)
+  expect_equal(nrow(mo_out$tf_region_gene$edges$edge.table), 1L)
   expect_false(any(grepl("::NA", mo_out$tf_region_gene$edges$edge.table$from, fixed = TRUE)))
   expect_error(
     split_spatial_blocks(cbind(1:4, 1:4), n.rep = 2L, groups = c(1, 2, 1, 2), buffer = 100,
@@ -1272,4 +1276,203 @@ test_that("Wave 6 release-gate: regulator R1/R3/adaptive, exact complement & sad
   expect_identical(e_ex$deduplication_mode, "exact")
   idx_tf1 <- which(e_ex$edge.table$from == "TF1" & e_ex$edge.table$to == "G1")
   expect_identical(e_ex$signs[idx_tf1, 1], 0L)
+})
+
+test_that("Wave 7 release-gate: regulator permutation R1/R3, nested Curveball G2, exact tails, streaming G10/G15, and Wave 7B features", {
+  # 1. R1: Degree-matched distinct-R-tuple regulator-identity permutation
+  # 1a. Counterexample A (signed target hubs, 0% and 50% negative): zero false positives
+  set.seed(701)
+  for (neg_p in c(0, 0.5)) {
+    reps_pol <- replicate(3, {
+      x <- matrix(0, 40, 200)
+      for (j in 1:20) {
+        idx <- sample.int(40, 16)
+        sgn <- if (j <= round(20 * neg_p)) -1 else 1
+        x[idx, j] <- sgn * (1 + runif(16, 0, 0.1))
+      }
+      Matrix::Matrix(x, sparse = TRUE)
+    }, simplify = FALSE)
+    qc_pol <- calculate_regulator_reproducibility(reps_pol, n.perm = 500L, seed = 1L)
+    expect_equal(sum(qc_pol$reproducible), 0L)
+  }
+
+  # 1b. Counterexample B (tiny panel nr = 3, R = 3 -> M_exact = 6 < 20): insufficient_null_support
+  set.seed(702)
+  reps_3 <- replicate(3, {
+    x <- matrix(0, 3, 200)
+    for (j in 1:20) x[sample.int(3, 1), j] <- 1
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  qc_3 <- calculate_regulator_reproducibility(reps_3, n.perm = 500L, seed = 1L)
+  expect_true(all(qc_3$calibration_status == "insufficient_null_support"))
+  expect_equal(sum(qc_3$reproducible), 0L)
+
+  # 1c. Counterexample C (correlated 5-target blocks, centered & uncentered): calibrated null
+  set.seed(703)
+  reps_blk <- replicate(3, {
+    x <- matrix(0, 50, 200)
+    for (b in 0:5) {
+      i_sel <- sample.int(50, 20)
+      for (j in (b * 5 + 1):(b * 5 + 5)) x[i_sel, j] <- runif(20, 0.9, 1.1)
+    }
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = TRUE, n.perm = 500L, seed = 1L)$reproducible), 0L)
+  expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = FALSE, n.perm = 500L, seed = 1L)$reproducible), 0L)
+
+  # 1d. Co-regulated 10-TF module power + adaptive_perm attributes + exact replicate-order invariance
+  set.seed(704)
+  reps_mod <- replicate(3, {
+    x <- matrix(0, 100, 300)
+    for (j in 1:20) x[sample.int(100, 40), j] <- if (j <= 5) 100 else 1
+    x[1:10, 21:50] <- matrix(runif(300, 0.9, 1.1), 10, 30)
+    Matrix::Matrix(x, sparse = TRUE)
+  }, simplify = FALSE)
+  qc_mod <- calculate_regulator_reproducibility(reps_mod, n.perm = 199L, adaptive.perm = TRUE, max.perm = 3000L, seed = 7L)
+  expect_gte(sum(qc_mod$reproducible[1:10]), 9L)
+  expect_equal(sum(qc_mod$reproducible[11:100]), 0L)
+  expect_true(isTRUE(attr(qc_mod, "adaptive_perm_applied")))
+  expect_identical(attr(qc_mod, "adaptive_perm_reason"), "applied")
+  expect_equal(qc_mod$min_attainable_p, pmax(qc_mod$mc_min_p, qc_mod$exact_min_p))
+  qc_mod_rev <- calculate_regulator_reproducibility(rev(reps_mod), n.perm = 199L, adaptive.perm = TRUE, max.perm = 3000L, seed = 7L)
+  expect_identical(qc_mod$mean_similarity, qc_mod_rev$mean_similarity)
+  expect_identical(qc_mod$p_value, qc_mod_rev$p_value)
+
+  # 2. R3: Sparse cancellation fix at 1 + 1e-10 * rnorm() with 1 zero row & 1e12 offset
+  set.seed(705)
+  m_tiny <- matrix(1 + 1e-10 * rnorm(600), 20, 30)
+  m_tiny[20, ] <- 0
+  qc_d10 <- calculate_regulator_reproducibility(rep(list(m_tiny), 3), n.perm = 500L, seed = 1L)
+  qc_s10 <- calculate_regulator_reproducibility(rep(list(Matrix::Matrix(m_tiny, sparse = TRUE)), 3), n.perm = 500L, seed = 1L)
+  expect_equal(sum(qc_d10$reproducible), 19L)
+  expect_equal(sum(qc_s10$reproducible), 19L)
+  expect_lt(max(abs(qc_d10$mean_similarity - qc_s10$mean_similarity), na.rm = TRUE), 1e-12)
+  m_big <- matrix(rnorm(600), 20, 30) + 1e12
+  qc_d12 <- calculate_regulator_reproducibility(rep(list(m_big), 3), n.perm = 500L, seed = 1L)
+  qc_s12 <- calculate_regulator_reproducibility(rep(list(Matrix::Matrix(m_big, sparse = TRUE)), 3), n.perm = 500L, seed = 1L)
+  expect_lt(max(abs(qc_d12$mean_similarity - qc_s12$mean_similarity), na.rm = TRUE), 1e-12)
+
+  # 3. G2: Nested Multi-Shell Curveball — 3-color signed 3x3, loopy diag(3), zero grid inversions
+  m_s3 <- diag(3) - matrix(c(0, 1, 0, 0, 0, 1, 1, 0, 0), 3, 3, byrow = TRUE)
+  dimnames(m_s3) <- list(paste0("R", 1:3), paste0("T", 1:3))
+  e_s3 <- prepare_adjacency_edges(list(m_s3, m_s3), symmetric = FALSE, weight.mode = "signed",
+                                  n.total = grn_universe(paste0("R", 1:3), paste0("T", 1:3), exclude.self = FALSE))
+  cb_s3 <- calculate_edge_topset(e_s3, delta = 0, grid.k = 6, null.model = "degree_preserving", n.perm = 399L, seed = 1L)
+  expect_false(isTRUE(cb_s3$chain_frozen))
+  expect_gt(cb_s3$post_burnin_swaps, 0)
+  expect_equal(sort(unique(as.numeric(cb_s3$null_cum_hits[, 1]))), c(0, 2, 6))
+  expect_identical(cb_s3$joint_coherence, "exact_across_replicates_and_grid")
+
+  m_l3 <- diag(3)
+  dimnames(m_l3) <- list(paste0("G", 1:3), paste0("G", 1:3))
+  e_l3 <- prepare_adjacency_edges(list(m_l3, m_l3, m_l3), symmetric = TRUE,
+                                  n.total = grn_universe(paste0("G", 1:3), symmetric = TRUE, exclude.self = FALSE))
+  cb_l3 <- calculate_edge_topset(e_l3, delta = 0, grid.k = 3, null.model = "degree_preserving", n.perm = 399L, seed = 1L)
+  expect_false(isTRUE(cb_l3$chain_frozen))
+  expect_equal(sort(unique(as.numeric(cb_l3$null_cum_hits[, 1]))), c(0, 3, 6))
+
+  # Zero cross-grid monotonicity inversions on nested tiers
+  m_d5 <- diag(5:1)
+  dimnames(m_d5) <- list(paste0("R", 1:5), paste0("T", 1:5))
+  e_d5 <- prepare_adjacency_edges(list(m_d5, m_d5), symmetric = FALSE,
+                                  n.total = grn_universe(paste0("R", 1:5), paste0("T", 1:5), exclude.self = FALSE))
+  cb_d5 <- calculate_edge_topset(e_d5, delta = 0, grid.k = 2:5, null.model = "degree_preserving", n.perm = 200L, seed = 1L)
+  cu_j1 <- cb_d5$null_cum_hits[, 1:4, drop = FALSE]
+  expect_equal(sum(apply(cu_j1, 1L, function(v) any(diff(v) < 0))), 0L)
+
+  # 4. Exact tails: signed spacing-2 lattice CC1 (1,202 strata -> p = 0.05006, never crosses 0.05!) & N = 5e15
+  n_st <- 1202L
+  # Each stratum has N=2 items: 1 '+' and 1 '-' in both replicates (H = 2*X - n_st, exact spacing h = 2)
+  # 630 matching strata -> H_obs = 2 * 630 = 1260 out of 2 * 1202 = 2404
+  sid_st <- rep(seq_len(n_st), each = 2L)
+  rk_st <- matrix(1.0, nrow = 2L * n_st, ncol = 2L)
+  sg_r1 <- rep(c(1L, -1L), times = n_st)
+  sg_r2 <- sg_r1
+  flip_idx <- (2L * 630L + 1L):(2L * n_st)
+  sg_r2[flip_idx] <- -sg_r2[flip_idx]
+  sg_st <- cbind(sg_r1, sg_r2)
+  out_st <- .Call(noisyr:::.C_noisyr_topset_stratified_c, rk_st, sg_st, as.double(2L * n_st), 1.0,
+                  sid_st, rep(2.0, n_st), TRUE, TRUE)
+  p_exact_1202 <- stats::pbinom(629L, n_st, 0.5, lower.tail = FALSE)
+  expect_gt(out_st$cum_p[1, 1], 0.05)
+  expect_lt(abs(out_st$cum_p[1, 1] - p_exact_1202), 1e-4)
+
+  # N = 5e15 signed exact (25 edges in rep 1 & rep 2: 12+, 13- with 24 hits -> exact falling-factorial log P)
+  rk_big <- cbind(c(seq_len(25), Inf), c(seq_len(24), Inf, 25))
+  sg_big <- cbind(c(rep(1L, 12L), rep(-1L, 13L), 0L), c(rep(1L, 12L), rep(-1L, 12L), 0L, -1L))
+  out_big <- .Call(noisyr:::.C_noisyr_topset_overlap_c, rk_big, sg_big, 25.0, 1.0, 5e15, TRUE, TRUE)
+  # Exact multivariate hypergeometric P(H >= 24 | N = 5e15, Mp = 12, Mn = 13, a = 12, b = 13):
+  # H=25: 1 way; H=24: (12*1*(N-25) + 13*1*(N-25)) + 12*13 (sign swap) ways; total denominator = C(N,12)*C(N-12,13)
+  N_big <- 5e15
+  log_den <- sum(log(N_big - 0:24)) - lfactorial(12) - lfactorial(13)
+  lp_ref_5e15 <- log(25 * (N_big - 25) + 12 * 13 + 1) - log_den
+  expect_true(is.finite(out_big$log_cum_p[1, 1]))
+  expect_lt(abs(out_big$log_cum_p[1, 1] - lp_ref_5e15), 1e-10)
+
+  # 5. G10 floor-tie sign preservation & G15 3-state truncation_status + max.top.m validation + edge-list union check
+  src_g10 <- function(cb) {
+    cb(c("a", "b", "c"), c("x", "x", "x"), c(5, 1, 0.5))
+    cb("a", "x", -1)
+  }
+  e_g10 <- prepare_adjacency_edges_streaming(list(src_g10, src_g10), top.m = 2L, weight.mode = "signed", deduplicate = "buffer")
+  expect_identical(e_g10$signs[e_g10$edge.table$from == "a", 1], 1L)
+
+  expect_error(noisyr_adjacency(list(m_d5, m_d5), top.m = 10L, max.top.m = 5L), "max.top.m")
+  expect_error(noisyr_adjacency_streaming(list(src_g10, src_g10), top.m = 10L, max.top.m = 5L), "max.top.m")
+
+  # Disjoint 5-edge lists with n.total = 5 rejected BEFORE top.m = 2 truncation!
+  df_u1 <- data.frame(from = paste0("A", 1:5), to = "G1", weight = 5:1, stringsAsFactors = FALSE)
+  df_u2 <- data.frame(from = paste0("B", 1:5), to = "G1", weight = 5:1, stringsAsFactors = FALSE)
+  expect_error(prepare_adjacency_edges(list(df_u1, df_u2), top.m = 2L, n.total = 5), "smaller")
+
+  # heuristic_early_stop vs complete (strong top-5 prefix + independent noise tail beyond top.m = 20)
+  set.seed(708)
+  a_es1 <- matrix(runif(400, 0.01, 1.0), 20, 20, dimnames = list(paste0("TF", 1:20), paste0("G", 1:20)))
+  a_es2 <- matrix(runif(400, 0.01, 1.0), 20, 20, dimnames = list(paste0("TF", 1:20), paste0("G", 1:20)))
+  diag(a_es1) <- 0; diag(a_es2) <- 0
+  a_es1[1:5, 19] <- 100:96; a_es2[1:5, 19] <- 100:96
+  res_es <- suppressMessages(noisyr_adjacency(list(a_es1, a_es2), top.m = 20L, max.top.m = 20L, delta = 0, warn.overlap = FALSE))
+  expect_identical(res_es$truncation_status, "heuristic_early_stop")
+
+  # 6. Wave 7B: split_hierarchical_folds, split_spatial_blocks leave.one.slide.out + diagnostics, lossless multiomic
+  meta_h <- data.frame(
+    donor = rep(paste0("D", 1:6), each = 10),
+    cell_type = rep(rep(c("T", "B"), each = 5), 6),
+    stringsAsFactors = FALSE
+  )
+  hf_d <- split_hierarchical_folds(meta_h, donor.col = "donor", strata.col = "cell_type", n.rep = 3L, split.level = "donor", seed = 1L)
+  expect_identical(attr(hf_d, "split_level"), "donor")
+  expect_equal(length(unique(unlist(attr(hf_d, "donors_per_fold")))), 6L)
+  expect_equal(sum(lengths(attr(hf_d, "donors_per_fold"))), 6L)
+  expect_error(split_hierarchical_folds(meta_h, donor.col = "donor", n.rep = 8L, split.level = "donor"), "unique donors")
+  hf_t <- split_hierarchical_folds(meta_h, donor.col = "donor", strata.col = "cell_type", n.rep = 4L, split.level = "technical", seed = 1L)
+  expect_identical(attr(hf_t, "split_level"), "technical")
+  expect_true(nzchar(attr(hf_t, "provenance_note")))
+
+  set.seed(706)
+  coords_7b <- cbind(x = runif(120, 0, 100), y = runif(120, 0, 100))
+  sp_buf <- split_spatial_blocks(coords_7b, n.rep = 3L, buffer = 5, seed = 1L)
+  expect_gt(attr(sp_buf, "min_cross_fold_dist"), 5)
+  expect_equal(attr(sp_buf, "n_excluded"), length(attr(sp_buf, "excluded")))
+  slides_7b <- rep(c("SlideA", "SlideB", "SlideC"), each = 40)
+  sp_loso <- split_spatial_blocks(coords_7b, groups = slides_7b, leave.one.slide.out = TRUE)
+  expect_length(sp_loso, 3L)
+  expect_identical(attr(sp_loso, "slide_names"), c("SlideA", "SlideB", "SlideC"))
+  expect_true(is.infinite(attr(sp_loso, "min_cross_fold_dist")))
+
+  # Multiomic mixed provenance + collision-free \x1f keys
+  mo_mix <- list(
+    data.frame(from = c("TF\x1f1", "TF1", "TF2"), to = c("G1", "G2", "G3"),
+               region_id = c("R1", "\x1fR1", NA_character_), weight = c(10, 9, 8),
+               regulator_region_score = c(5, 4, NA_real_), stringsAsFactors = FALSE),
+    data.frame(from = c("TF\x1f1", "TF1", "TF2"), to = c("G1", "G2", "G3"),
+               region_id = c("R1", "\x1fR1", NA_character_), weight = c(10, 9, 8),
+               stringsAsFactors = FALSE)
+  )
+  mo_mres <- suppressMessages(noisyr_adjacency_multiomic(mo_mix, warn.overlap = FALSE))
+  expect_identical(mo_mres$weight_provenance$tf_region, "mixed")
+  expect_identical(mo_mres$weight_provenance$region_gene, "inherited_from_weight")
+  expect_equal(nrow(mo_mres$tf_gene$edges$edge.table), 3L)
+  expect_equal(nrow(mo_mres$tf_region_gene$edges$edge.table), 2L)
+  expect_true(is.data.frame(mo_mres$modality_availability))
 })

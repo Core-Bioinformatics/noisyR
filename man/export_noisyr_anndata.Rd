@@ -8,7 +8,8 @@ export_noisyr_anndata(
   x,
   file,
   backend = c("auto", "anndataR", "zellkonverter"),
-  raw.counts = NULL
+  raw.counts = NULL,
+  allow.noncounts = FALSE
 )
 }
 \arguments{
@@ -20,6 +21,10 @@ export_noisyr_anndata(
 \code{"anndataR"}, or \code{"zellkonverter"}}
 
 \item{raw.counts}{optional raw counts matrix when \code{x} is a \code{noisyr_counts_result}}
+
+\item{allow.noncounts}{logical; if \code{FALSE} (default), error when a
+\code{SingleCellExperiment} has no \code{"counts"} assay instead of silently
+exporting another assay (such as \code{"denoised"}) into \code{X}}
 }
 \value{
 Invisibly returns \code{file}.
@@ -27,9 +32,12 @@ Invisibly returns \code{file}.
 \description{
 Writes a \code{SingleCellExperiment} (or \code{noisyr_counts_result}
 converted via \code{\link{as_noisyr_sce}}) to an AnnData \code{.h5ad} file using
-the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw counts to
-\code{X}/\code{layers["counts"]}, feature masks to \code{var}, sample metadata to
-\code{obs}, and noisyR provenance to \code{uns}.
+the installed \pkg{anndataR} or \pkg{zellkonverter} backend. Maps raw
+\code{"counts"} to \code{X}, optional adjusted \code{"denoised"} assay to
+\code{layers["denoised"]}, feature masks to \code{var}, sample metadata to
+\code{obs}, and noisyR provenance to \code{uns}. Refuses to silently place
+non-count assays (such as a denoised-only matrix) into \code{X} unless
+\code{allow.noncounts = TRUE}.
 }
 \seealso{
 \code{\link{as_noisyr_sce}}

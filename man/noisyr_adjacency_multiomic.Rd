@@ -17,18 +17,23 @@ noisyr_adjacency_multiomic(tables, ...)
 \value{
 A list of class \code{noisyr_multiomic_result} containing
 \code{tf_gene}, \code{tf_region}, \code{region_gene}, \code{tf_region_gene},
-\code{n_dropped_invalid}, \code{weight_provenance}, and a summary \code{tibble}.
+\code{n_dropped_invalid}, \code{n_missing_region}, \code{weight_provenance},
+\code{modality_availability}, and a summary \code{tibble}.
 }
 \description{
 Evaluates marginal layer-wise reproducibility across replicate
 multi-omic GRN tables containing \code{from} (TF), \code{region_id}
-(regulatory element/enhancer), \code{to} (target gene), and \code{weight}
-(plus optional \code{regulator_region_score} and \code{region_target_score}).
-Drops rows with missing or blank \code{region_id}, \code{from}, \code{to}, or
-non-finite scores before scoring, uses collision-safe composite keys for the
-triplet path layer, and records explicit weight provenance. Note that each
-layer is tested marginally; separate \code{regulator_region_score} and
-\code{region_target_score} columns are recommended when available.
+(regulatory element/enhancer; may be \code{NA} for direct TF-gene rows),
+\code{to} (target gene), and \code{weight} (plus optional
+\code{regulator_region_score} and \code{region_target_score}). Direct
+\code{tf_gene} rows with missing \code{region_id} are preserved losslessly in
+the \code{tf_gene} layer while enhancer-mediated layers (\code{tf_region},
+\code{region_gene}, \code{tf_region_gene}) operate strictly on rows with
+valid non-blank \code{region_id}. Uses bijective length-prefixed keys
+(\code{.encode_edge_keys()}) for the triplet path layer and reports exact
+per-layer weight provenance (\code{"explicit"}, \code{"mixed"}, or
+\code{"inherited_from_weight"}) alongside per-replicate
+\code{modality_availability}.
 }
 \seealso{
 \code{\link{read_grn_edges}}, \code{\link{noisyr_adjacency}}

@@ -426,3 +426,73 @@ test_that("Wave 6 BAM symlink sidecars, overlapping outputs, directory destinati
     "match|Order of"
   )
 })
+
+test_that("Wave 7A BAM nested paths, stale alternate .bai cleanup, mixed BAM colnames, and GTF Unicode whitespace", {
+  skip_if_not_installed("Rsamtools")
+  ex <- system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE)
+  td <- tempfile("noisyr_w7_bam_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE, force = TRUE), add = TRUE)
+
+  bam_a <- file.path(td, "sub_a", "a.bam")
+  bam_b <- file.path(td, "sub_b", "b.bam")
+  dir.create(dirname(bam_a), recursive = TRUE)
+  dir.create(dirname(bam_b), recursive = TRUE)
+  file.copy(ex, bam_a); file.copy(paste0(ex, ".bai"), paste0(bam_a, ".bai"))
+  file.copy(ex, bam_b); file.copy(paste0(ex, ".bai"), paste0(bam_b, ".bai"))
+
+  genes_t <- data.frame(gene_id = c("g1", "g2"), seqid = c("seq1", "seq2"),
+                        start = c(1L, 100L), end = c(500L, 900L))
+  expr_m <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(bam_a, basename(bam_b))))
+
+  # T1: Nested ancestor/descendant output BAM & sidecar paths rejected cleanly
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_a, bam_b), genes_t, expr_m, noise.thresholds = c(0, 0),
+      destination.files = c(file.path(td, "out.bam", "child.bam"), file.path(td, "out.bam")),
+      mapq.unique = 99, overwrite = TRUE
+    )),
+    "nested"
+  )
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_a, bam_b), genes_t, expr_m, noise.thresholds = c(0, 0),
+      destination.files = c(file.path(td, "out2.bam.bai", "child.bam"), file.path(td, "out2.bam")),
+      mapq.unique = 99, overwrite = TRUE
+    )),
+    "nested"
+  )
+
+  # T4: Mixed bare/qualified BAM colnames accepted; stale alternate .bai cleaned up under overwrite = TRUE
+  out_mix1 <- file.path(td, "mix1.bam")
+  out_mix2 <- file.path(td, "mix2.bam")
+  writeLines("stale", sub("\\.bam$", ".bai", out_mix1))
+  res_mix <- suppressMessages(remove_noise_from_bams(
+    c(bam_a, bam_b), genes_t, expr_m, noise.thresholds = c(0, 0),
+    destination.files = c(out_mix1, out_mix2), mapq.unique = 99,
+    make.index = TRUE, overwrite = TRUE
+  ))
+  expect_true(all(file.exists(c(out_mix1, paste0(out_mix1, ".bai")))))
+  expect_false(file.exists(sub("\\.bam$", ".bai", out_mix1)))
+
+  expr_unrel <- expr_m
+  colnames(expr_unrel) <- c("other1.bam", "other2.bam")
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_a, bam_b), genes_t, expr_unrel, noise.thresholds = c(0, 0),
+      destination.files = c(file.path(td, "u1.bam"), file.path(td, "u2.bam")),
+      mapq.unique = 99, overwrite = TRUE
+    )),
+    "match|Order of"
+  )
+
+  # T5: Unicode whitespace (%C2%A0 NBSP, %0B VT) stripped cleanly in cast_gtf_to_genes
+  gff_path <- file.path(td, "u_ws.gff3")
+  writeLines(c(
+    "##gff-version 3",
+    "chr1\tsrc\tgene\t1\t500\t.\t+\t.\tID=%C2%A0%0Bgood%C2%A0;Name=G1",
+    "chr1\tsrc\tgene\t600\t900\t.\t+\t.\tID=%C2%A0%0B;Name=G2"
+  ), gff_path)
+  gtbl <- suppressMessages(suppressWarnings(cast_gtf_to_genes(gff_path, feature = "gene", att_of_interest = "ID")))
+  expect_identical(gtbl$gene_id, "good")
+})

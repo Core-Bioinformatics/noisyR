@@ -6,6 +6,132 @@ here. Concise package release notes for R / `pkgdown` are also maintained in
 
 ## Unreleased (`v2` — `2.0.0.9000`)
 
+### Wave 7 — Release Candidate Closure, Nested Multi-Shell Curveball, Regulator-Identity Null, 2027 Ecosystem & Real Biological Benchmarks
+- **Nested Multi-Shell Coupled Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Rewrote `noisyr_curveball_null_c` to partition active edges over refined
+    cutoffs `sort(unique(grid_k U T))` x sign classes and evolve one coupled
+    multi-class chain across all `R` replicates in lockstep:
+    - Cross-grid monotonicity inversions dropped from `8,190/9,999` to **`0/9,999`**
+      with `0` reciprocal incompatibilities (`cor = 1.0`,
+      `joint_coherence = "exact_across_replicates_and_grid"`).
+    - Added Nishimura (2018) undirected 3-loop <-> triangle move (exact MH;
+      loopy `diag(3)` visits `2/3 : 1/3`, `ESS = 9,999/9,999`), unified
+      auto-partner cross-class 4-cycle swaps, and an exact reversible directed
+      1-core (`H_core`) any-length (`L <= 24`) multi-color row-pair cycle trade
+      (`MH = 1.000000` identically: reversing a directed cycle leaves every
+      vertex's `(indeg, outdeg)` and `H_core` invariant; signed `3x3` visits
+      exact `1/3 : 1/2 : 1/6` with `ESS = 9,829.7/9,999`, `acf = 0.0085`).
+    - Added state-invariant density-aware move budgets (`density >= 0.25`
+      packed multi-shell vs `density < 0.25` sparse GRNs), delivering nominal
+      FWER on packed adversarial networks (`threshold` `0/1 [p = 1.0, frozen = TRUE]`,
+      `rasch` `4/60 [6.7%, K = 0, ESS = 61.4]`, `hot` `1/60 [1.7%, K = 0, ESS = 72.1]`,
+      `signed` `5/60 [8.3%, K = 0, ESS = 40.3]`, `signal` `20/20 [100%, mean K = 23.25, ESS = 94.6]`)
+      while running real `150 x 1,500` biological GRNs (`top.m = 5,000`) in
+      `1.56s-2.77s`.
+- **Large-Universe Exact Hypergeometric Tails, `int64_t` Totals & Lattice-`h` Saddlepoint (`src/sliding_cor.c`):**
+  - Replaced cancellation-prone `dhyper`/`phyper` calls with cancellation-free
+    `dhyper_log_safe()` / `phyper_upper_log_safe()` (`N = 5e15` signed error
+    **`1.14e-13`** vs `0.588` in Wave 6).
+  - Widened all aggregate hit/support totals across exact, stratified, and
+    saddlepoint kernels to `int64_t` with binary search for `u_hi` (`N = 2.2e9`
+    exact `-3,049,847,573` and `-4,574,771,348`, zero 32-bit overflow).
+  - Added `signed_is_even_lattice()` spacing-2 detection, Butler (2007)
+    lattice-`h` CC1 Lugannani-Rice factor `(-expm1(-h * t)) / h * sqrt(K''(t))`,
+    and explicit `normal_fallback` (`PVAL_METHOD_NORMAL_FALLBACK`) near
+    `|t * h| < 1e-4` (`1,202`-stratum `k = 630`: **`0.05006055`** vs exact
+    `0.05005992`, ratio `1.0000126`).
+- **Degree-Matched Regulator-Identity Permutation Null & Exact Sparse Centering (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
+  - Replaced target-shuffling with degree-matched distinct-`R`-tuple
+    regulator-identity permutation (`noisyr_sparse_regperm_c` &
+    `noisyr_dense_regperm_c`) using exact lexicographic enumeration when
+    `m_exact <= min(b_lim, 10000)`, two-stage Besag-Clifford (1991) sequential
+    refinement (`h_stop = 10`, `adaptive_perm_applied` / `adaptive_perm_reason`
+    metadata), and wide peer pools for centered Pearson/Spearman:
+    - `null2000` (`nr = 100` & `nr = 3` signed hubs): **`0/2,000` FP** (down
+      from `1,997/2,000` and `1,297/2,000`).
+    - All 8 polarity regimes & all 17 `nr = 100` hub/block/skew/jitter regimes
+      (centered & uncentered): **`0/30` FP** in every regime.
+    - Co-regulated module power: **`3/3` (`100%`)** and **`10/10` (`100%`) TP**.
+    - `20,000 x 20,000 x 5` sparse (`adaptive.perm = TRUE`): **`3/3` TP,
+      `0/19,997` FP, `q = 0.01667` in `20.31s`, `476 MB` RAM**.
+  - Direct-centers all nonzero-median sparse columns (`target.base == 0`),
+    eliminating `1 + 1e-10 * rnorm()` and `1e12` offset cancellation (`19/19`
+    dense == sparse parity, `max|dense - sparse| = 1.665e-16`), tracks
+    pre-centering `raw.nz.mat` so all-zero rows stay inactive, and canonically
+    sorts replicates by permutation-invariant fingerprint (`max order diff = 0.000e+00`).
+- **Edge/BAM/GTF/AnnData/Shiny Boundary Hardening (`R/`, `inst/shiny/noisyR_app/app.R`):**
+  - Fixed `G10` floor sign-conflict deduplication, `G15` `max.top.m >= top.m`
+    with 3-state `truncation_status` (`"complete"`, `"heuristic_early_stop"`,
+    `"budget_truncated_unresolved"`), `exclude.self` forwarding into
+    `read_grn_edges()` / streaming, active-only pre-truncation universe checks,
+    and exact-mode union check vs `n.total`.
+  - Upgraded `remove_noise_from_bams()` & `noisyr_transcript()` with
+    elementwise `.validate_bam_expr_names()`, ancestor-descendant path-nesting
+    checks across all outputs & sidecars, and transactional backup/cleanup/rollback
+    of stale `<stem>.bai` under `overwrite = TRUE`.
+  - Marked `URLdecode()` UTF-8 and stripped Unicode PCRE2 whitespace/control
+    characters (`^[\\p{Z}\\p{C}\\s]+|[\\p{Z}\\p{C}\\s]+$`, including NBSP
+    `%C2%A0` and VT `%0B`) in `cast_gtf_to_genes()`.
+  - Guarded `export_noisyr_anndata(..., allow.noncounts = FALSE)` against
+    exporting denoised-only SCE assays as raw counts by default; added Shiny
+    auto-refit when lowering threshold crosses a truncated `top.m` domain
+    boundary (`K = 200`, exact UI == script == fresh-fit parity).
+- **2027 Single-Cell, Spatial & Multi-Omic Ecosystem (`R/noisyr_containers.R`, `R/noisyr_adjacency.R`, `R/noisyr_adjacency_ext.R`, `R/s3_methods.R`):**
+  - Exported `pseudobulk_hierarchy()` + `print.noisyr_pseudobulk_hierarchy()`
+    preserving donor/condition/cell-type/batch hierarchy, `n_cells`,
+    `library_size`, `precision_weight`, `variance_factor = 1 / n_cells`,
+    `by_cell_type`, `strata_summary`, and `replication_level`.
+  - Exported `split_hierarchical_folds()` (`split.level = "donor"` vs explicit
+    `"technical"` provenance) and upgraded `split_spatial_blocks()` with
+    `leave.one.slide.out = TRUE` plus spatial boundary diagnostics
+    (`min_cross_fold_dist`, `n_excluded`, `excluded_fraction`).
+  - Upgraded `noisyr_adjacency_multiomic()` for lossless typed `tf_gene` +
+    `tf_region_gene` support using bijective `.encode_edge_keys()`, explicit
+    sign provenance (`"explicit"`, `"mixed"`, `"inherited_from_weight"`), and
+    `modality_availability` summary.
+- **Real-Data Biological Validation (`analysis/grn_noise/run_biological_benchmark_v2.R`):**
+  - **Papalexi et al. (2021) Human CRISPR Perturb-seq** (`20,729` cells x
+    `18,649` genes; `2,375` unperturbed control cells across 3 genuine
+    biological replicates vs `18,343` strictly disjoint KO cells yielding
+    `3,638` causal CRISPR-KO pairs across `25/25` regulators + `1,833` CollecTRI
+    curated regulons in `150 x 1,512` universe):
+    - `GENIE3-RF` (`9.63%` KO base rate, `0.81%` CollecTRI): `exchangeable`
+      (`K = 30,369`, `18.9%` KO, `2.55x` CollecTRI) demonstrates target-hub
+      inflation; `within_target` (`K = 915`, `5.96s`) lifts causal KO precision
+      to **`43.9%` (`4.56x`)** and **`9.33x` CollecTRI**; fixed-degree Curveball
+      `degree_preserving` (`K = 252`, `1.56s`) reaches **`69.2%` causal KO
+      precision (`7.19x`)** and **`12.76x` CollecTRI** (`95.7%` sign concordance),
+      outperforming `fixed_top_1pct` (`35.8%` KO, `6.87x` CollecTRI).
+    - `Signed_CLR`: `exchangeable` (`K = 594`, `0.63s`: `44.9%` KO, `7.29x`
+      CollecTRI) -> `within_target` (`K = 589`: `46.3%` KO) ->
+      `degree_preserving` (`K = 474`, `1.93s`: **`49.1%` KO [`5.10x`], `8.09x`
+      CollecTRI, `96.2%` sign concordance**).
+    - `Signed_Ridge`: `exchangeable`/`within_target`/`signed` (`K = 69`,
+      `1.14s`) reaches **`14.34x` CollecTRI** (`100%` sign concordance) and
+      `2/2` (`100%`, `10.38x`) KO precision; `degree_preserving` cleanly
+      abstains (`K = 0`, `2.16s`).
+  - **10x Human PBMC 3k + CollecTRI** (`2,700` cells x `32,738` genes, explicit
+    `split_hierarchical_folds(split.level = "technical")`, `1,325` CollecTRI
+    regulons in `236,700`-edge universe = `0.560%` base rate):
+    - Counts pipeline (`6.4s`): `pseudobulk_hierarchy()` (`16` lineage units)
+      -> `noisyr_counts(output = "filter")` removes **`59.6%`** of nonzero
+      background (`6,728/16,634` retained, median threshold `7.66`), preserves
+      **`12/12` (`100%`)** canonical immune markers, and passes physical
+      `as_noisyr_sce()` -> `export_noisyr_anndata()` H5AD round-trip.
+    - GRN denoising: `Signed_CLR` reaches **`16.72x` CollecTRI enrichment**
+      (`K = 235`, `90.0%` sign concordance) under `within_target` /
+      `signed_within_target` and **`16.35x`** under `degree_preserving`
+      (`K = 142`, `2.77s`); `GENIE3-RF` climbs from `1.75x` (`exchangeable`)
+      and `2.02x` (`within_target`) to **`11.88x` (`degree_preserving`, `K = 436`,
+      `2.26s`, `88.0%` sign concordance)** vs `7.62x` (`fixed_top_1pct`);
+      unsupervised `calculate_regulator_reproducibility()` calls `46/150` TFs
+      at `q < 0.05`, led by canonical myeloid/immune regulators `SPI1`
+      (`r = 0.587`, `q = 0.0058`), `CEBPD`, `CEBPB`, `IRF8`, and `KLF4`.
+- **Quality Gates:** **`707/707`** `testthat` expectations passing under UBSan
+  (`-O1 -g -Wall -Wextra -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all`,
+  zero non-`DL_FUNC` compiler warnings, `0` fail, `0` warn, `0` skip); full
+  `R CMD check --as-cran --no-manual` with vignette rebuild: `0 ERRORs, 0 WARNINGs`.
+
 ### Wave 6 — Public Beta / RC Hardening (Ergodic Coupled Curveball, Saddlepoint Tails, Amplitude-Stratified Regulator QC & H5AD Interop)
 - **Ergodic, Coherent Coupled Fixed-Degree Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
   - Rewrote `noisyr_curveball_null_c` with `int64_t` overflow-safe `burn_in`/`thin`,

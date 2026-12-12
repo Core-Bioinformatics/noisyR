@@ -183,6 +183,127 @@ split_cells_for_grn <- function(
   folds
 }
 
+#' Hierarchical donor- and strata-aware fold partitioning for GRN replicates
+#' @description Constructs disjoint observation folds from cell-level metadata
+#' (a \code{data.frame}, \code{SingleCellExperiment}/\code{SummarizedExperiment},
+#' or \code{Seurat} object) while explicitly distinguishing genuine biological
+#' cross-donor replication (\code{split.level = "donor"}, default: keeps whole
+#' donors strictly intact via Stratified GroupKFold) from explicit technical
+#' cell subsampling (\code{split.level = "technical"}: stratifies across
+#' donor x strata when fewer donors than folds are available, tagging provenance
+#' transparently so technical stability is never mistaken for donor-level
+#' generalization).
+#' @param meta cell-level metadata \code{data.frame}/\code{DataFrame},
+#' \code{SummarizedExperiment}/\code{SingleCellExperiment}, or \code{Seurat} object
+#' @param donor.col column name in \code{meta} identifying biological donors/samples
+#' @param strata.col optional column name(s) in \code{meta} (e.g. \code{"cell_type"}
+#' or \code{c("cell_type", "condition")}) balanced across folds
+#' @param n.rep number of disjoint folds (>= 2); default \code{5L}
+#' @param split.level replication level: \code{"donor"} (default; requires at least
+#' \code{n.rep} unique donors and keeps every donor intact inside one fold) or
+#' \code{"technical"} (explicit opt-in cell-level stratified split across shared donors)
+#' @param seed optional integer seed for reproducible splitting
+#' @return A list of length \code{n.rep} of disjoint integer index vectors with
+#' attributes \code{split_level}, \code{donor_col}, \code{strata_col},
+#' \code{n_donors}, \code{donors_per_fold}, and \code{fold_summary}.
+#' @seealso \code{\link{split_cells_for_grn}}, \code{\link{split_spatial_blocks}},
+#' \code{\link{pseudobulk_hierarchy}}
+#' @export
+#' @examples
+#' meta <- data.frame(
+#'   donor = rep(paste0("D", 1:6), each = 20),
+#'   cell_type = rep(rep(c("T", "Mono"), each = 10), 6)
+#' )
+#' folds <- split_hierarchical_folds(meta, donor.col = "donor", strata.col = "cell_type",
+#'                                   n.rep = 3, seed = 1)
+#' attr(folds, "fold_summary")
+split_hierarchical_folds <- function(
+  meta,
+  donor.col,
+  strata.col = NULL,
+  n.rep = 5L,
+  split.level = c("donor", "technical"),
+  seed = NULL
+) {
+  split.level <- base::match.arg(split.level)
+  if (base::inherits(meta, "SummarizedExperiment")) {
+    meta <- base::as.data.frame(SummarizedExperiment::colData(meta))
+  } else if (base::inherits(meta, "Seurat")) {
+    meta <- base::as.data.frame(meta[[]])
+  } else {
+    meta <- base::as.data.frame(meta)
+  }
+  if (!base::is.character(donor.col) || base::length(donor.col) != 1L || !(donor.col %in% base::colnames(meta))) {
+    base::stop("donor.col ('", base::paste(donor.col, collapse = ","), "') not found in meta")
+  }
+  n.obs <- base::nrow(meta)
+  donors <- base::as.character(meta[[donor.col]])
+  if (base::anyNA(donors) || base::any(!base::nzchar(donors))) {
+    base::stop("Column '", donor.col, "' cannot contain NA or empty donor IDs")
+  }
+  strata.vec <- NULL
+  if (!base::is.null(strata.col)) {
+    strata.col <- base::as.character(strata.col)
+    missing.c <- base::setdiff(strata.col, base::colnames(meta))
+    if (base::length(missing.c) > 0L) {
+      base::stop("strata.col column(s) not found in meta: ", base::paste(missing.c, collapse = ", "))
+    }
+    if (base::length(strata.col) == 1L) {
+      strata.vec <- base::as.character(meta[[strata.col]])
+    } else {
+      parts <- base::lapply(strata.col, function(cn) {
+        v <- base::as.character(meta[[cn]])
+        v[base::is.na(v)] <- ".__NA__"
+        base::paste0(base::nchar(v), "\x1f", v)
+      })
+      strata.vec <- base::do.call(base::paste, base::c(parts, base::list(sep = "\x1e")))
+    }
+  }
+  n.donors <- base::length(base::unique(donors))
+  n.rep <- base::as.integer(n.rep)
+  if (base::is.na(n.rep) || n.rep < 2L) {
+    base::stop("n.rep must be an integer >= 2")
+  }
+
+  if (split.level == "donor") {
+    if (n.donors < n.rep) {
+      base::stop(
+        "split.level = 'donor' requires at least n.rep (", n.rep, ") unique donors, ",
+        "but found ", n.donors, ". Reduce n.rep to <= ", n.donors,
+        " or explicitly opt into split.level = 'technical' for within-donor cell subsampling."
+      )
+    }
+    folds <- split_cells_for_grn(n.obs, n.rep = n.rep, groups = donors, strata = strata.vec, seed = seed)
+  } else {
+    tech.strata <- if (!base::is.null(strata.vec)) {
+      s.safe <- base::ifelse(base::is.na(strata.vec), ".__NA__", strata.vec)
+      base::paste0(base::nchar(donors), "\x1f", donors, "\x1e", s.safe)
+    } else {
+      donors
+    }
+    folds <- split_cells_for_grn(n.obs, n.rep = n.rep, strata = tech.strata, seed = seed)
+  }
+
+  donors.per.fold <- base::lapply(folds, function(idx) base::sort(base::unique(donors[idx])))
+  fold.summ <- tibble::tibble(
+    fold = base::seq_len(n.rep),
+    n_cells = base::lengths(folds),
+    n_donors = base::lengths(donors.per.fold),
+    donors = base::vapply(donors.per.fold, base::paste, base::character(1), collapse = ",")
+  )
+  base::attr(folds, "split_level") <- split.level
+  base::attr(folds, "donor_col") <- donor.col
+  base::attr(folds, "strata_col") <- strata.col
+  base::attr(folds, "n_donors") <- n.donors
+  base::attr(folds, "donors_per_fold") <- donors.per.fold
+  base::attr(folds, "fold_summary") <- fold.summ
+  if (split.level == "technical") {
+    base::attr(folds, "provenance_note") <-
+      "Technical cell-level folds share donors; reproducibility reflects technical stability rather than cross-donor biological generalization."
+  }
+  folds
+}
+
 #' Partition spatial transcriptomics spots into buffered spatial folds
 #' @description Partitions spots/cells with 2D or 3D spatial coordinates into
 #' \code{n.rep} spatially separated folds (optionally respecting donor/section
@@ -201,9 +322,17 @@ split_cells_for_grn <- function(
 #' a tissue slide, so buffer distances are enforced across folds) or
 #' \code{"independent_slides"} (each group has its own local coordinate origin
 #' and no cross-slide spatial distance is computed)
+#' @param leave.one.slide.out logical; when \code{TRUE}, places each unique
+#' tissue slide/section in \code{groups} into its own intact fold (setting
+#' \code{n.rep = length(unique(groups))} and \code{group.scope = "independent_slides"}
+#' automatically for zero cross-slide spatial leakage); default \code{FALSE}
 #' @return A list of length \code{n.rep} containing disjoint integer index vectors,
-#' with attribute \code{"excluded"} recording buffered boundary indices.
-#' @seealso \code{\link{split_cells_for_grn}}, \code{\link{infer_grn_replicates}}
+#' with attributes \code{"excluded"}, \code{"n_excluded"},
+#' \code{"excluded_fraction"}, \code{"min_cross_fold_dist"},
+#' \code{"group_scope"}, and (when \code{leave.one.slide.out = TRUE})
+#' \code{"slide_names"}.
+#' @seealso \code{\link{split_cells_for_grn}}, \code{\link{split_hierarchical_folds}},
+#' \code{\link{infer_grn_replicates}}
 #' @export
 #' @examples
 #' set.seed(1)
@@ -216,7 +345,8 @@ split_spatial_blocks <- function(
   groups = NULL,
   buffer = 0,
   seed = NULL,
-  group.scope = c("shared_coordinates", "independent_slides")
+  group.scope = c("shared_coordinates", "independent_slides"),
+  leave.one.slide.out = FALSE
 ) {
   group.scope <- base::match.arg(group.scope)
   coords <- base::as.matrix(coords)
@@ -227,47 +357,64 @@ split_spatial_blocks <- function(
     base::stop("coords cannot contain NA or non-finite coordinates")
   }
   n.obs <- base::nrow(coords)
-  n.rep <- base::as.integer(n.rep)
-  if (base::is.na(n.rep) || n.rep < 2L || n.obs < n.rep) {
-    base::stop("n.rep must be an integer between 2 and nrow(coords)")
-  }
   buffer <- base::as.numeric(buffer)
   if (!base::is.finite(buffer) || buffer < 0) {
     base::stop("buffer must be finite and >= 0")
   }
-
-  if (!base::is.null(groups)) {
-    groups <- .align_named_obs_vector(groups, base::rownames(coords), "groups")
-    folds <- split_cells_for_grn(n.obs, n.rep = n.rep, groups = groups, seed = seed)
-  } else {
-    if (!base::is.null(seed)) {
-      has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-      if (has.seed) old.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-      base::on.exit({
-        if (has.seed) base::assign(".Random.seed", old.seed, envir = .GlobalEnv)
-        else if (base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
-          base::rm(".Random.seed", envir = .GlobalEnv)
-        }
-      }, add = TRUE)
-      base::set.seed(seed)
+  slide.names <- NULL
+  if (base::isTRUE(leave.one.slide.out)) {
+    if (base::is.null(groups)) {
+      base::stop("leave.one.slide.out = TRUE requires a non-NULL groups (slide/section ID) vector")
     }
-    # Recursive median-bisection / spatial k-means contiguous partitioning
-    km <- stats::kmeans(coords, centers = n.rep, nstart = 10L)
-    folds <- base::unname(base::lapply(base::seq_len(n.rep), function(f) base::which(km$cluster == f)))
+    groups <- .align_named_obs_vector(groups, base::rownames(coords), "groups")
+    if (base::length(groups) != n.obs || base::anyNA(groups)) {
+      base::stop("groups must have length nrow(coords) with no NA values")
+    }
+    grp.chr.s <- base::as.character(groups)
+    slide.names <- base::sort(base::unique(grp.chr.s))
+    if (base::length(slide.names) < 2L) {
+      base::stop("leave.one.slide.out = TRUE requires at least 2 distinct slides/sections in groups")
+    }
+    n.rep <- base::length(slide.names)
+    folds <- base::unname(base::lapply(slide.names, function(sl) base::which(grp.chr.s == sl)))
+    group.scope <- "independent_slides"
+  } else {
+    n.rep <- base::as.integer(n.rep)
+    if (base::is.na(n.rep) || n.rep < 2L || n.obs < n.rep) {
+      base::stop("n.rep must be an integer between 2 and nrow(coords)")
+    }
+    if (!base::is.null(groups)) {
+      groups <- .align_named_obs_vector(groups, base::rownames(coords), "groups")
+      folds <- split_cells_for_grn(n.obs, n.rep = n.rep, groups = groups, seed = seed)
+    } else {
+      if (!base::is.null(seed)) {
+        has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+        if (has.seed) old.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+        base::on.exit({
+          if (has.seed) base::assign(".Random.seed", old.seed, envir = .GlobalEnv)
+          else if (base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+            base::rm(".Random.seed", envir = .GlobalEnv)
+          }
+        }, add = TRUE)
+        base::set.seed(seed)
+      }
+      # Recursive median-bisection / spatial k-means contiguous partitioning
+      km <- stats::kmeans(coords, centers = n.rep, nstart = 10L)
+      folds <- base::unname(base::lapply(base::seq_len(n.rep), function(f) base::which(km$cluster == f)))
+    }
   }
 
   excluded <- base::integer(0)
+  grp.chr <- if (!base::is.null(groups) && group.scope == "independent_slides") {
+    base::as.character(groups)
+  } else {
+    base::rep("ALL", n.obs)
+  }
   if (buffer > 0) {
     fold.of <- base::integer(n.obs)
     for (f in base::seq_len(n.rep)) fold.of[folds[[f]]] <- f
     buf2 <- buffer * buffer
     drop.mask <- base::logical(n.obs)
-    # Enforce spatial buffer globally in shared_coordinates mode, or strictly within each slide in independent_slides mode
-    grp.chr <- if (!base::is.null(groups) && group.scope == "independent_slides") {
-      base::as.character(groups)
-    } else {
-      base::rep("ALL", n.obs)
-    }
     for (g.lbl in base::unique(grp.chr)) {
       g.idx <- base::which(grp.chr == g.lbl)
       if (base::length(base::unique(fold.of[g.idx])) < 2L) next
@@ -287,8 +434,46 @@ split_spatial_blocks <- function(
       base::stop("Spatial buffer = ", buffer, " emptied one or more folds; reduce buffer")
     }
   }
+
+  # Spatial boundary separation diagnostic: exact minimum cross-fold Euclidean distance
+  min.cross.dist <- Inf
+  ret.idx <- base::unlist(folds, use.names = FALSE)
+  if (base::length(ret.idx) >= 2L) {
+    fold.ret <- base::integer(n.obs)
+    for (f in base::seq_len(n.rep)) fold.ret[folds[[f]]] <- f
+    for (g.lbl in base::unique(grp.chr[ret.idx])) {
+      g.idx <- ret.idx[grp.chr[ret.idx] == g.lbl]
+      u.f <- base::unique(fold.ret[g.idx])
+      if (base::length(u.f) < 2L) next
+      sub.c <- coords[g.idx, , drop = FALSE]
+      sub.f <- fold.ret[g.idx]
+      for (fi in base::seq_len(base::length(u.f) - 1L)) {
+        A <- sub.c[sub.f == u.f[fi], , drop = FALSE]
+        for (fj in (fi + 1L):base::length(u.f)) {
+          B <- sub.c[sub.f == u.f[fj], , drop = FALSE]
+          # Blockwise exact squared distance without materialising huge dense matrices
+          blk <- 512L
+          for (s in base::seq.int(1L, base::nrow(A), by = blk)) {
+            e <- base::min(base::nrow(A), s + blk - 1L)
+            As <- A[s:e, , drop = FALSE]
+            aa <- base::rowSums(As * As)
+            bb <- base::rowSums(B * B)
+            d2m <- base::outer(aa, bb, "+") - 2 * base::tcrossprod(As, B)
+            m.d2 <- base::min(base::pmax(0, d2m))
+            if (base::sqrt(m.d2) < min.cross.dist) min.cross.dist <- base::sqrt(m.d2)
+          }
+        }
+      }
+    }
+  }
+
   base::attr(folds, "excluded") <- excluded
+  base::attr(folds, "n_excluded") <- base::length(excluded)
+  base::attr(folds, "excluded_fraction") <- base::length(excluded) / n.obs
+  base::attr(folds, "min_cross_fold_dist") <- min.cross.dist
   base::attr(folds, "group_scope") <- group.scope
+  base::attr(folds, "leave_one_slide_out") <- base::isTRUE(leave.one.slide.out)
+  if (!base::is.null(slide.names)) base::attr(folds, "slide_names") <- slide.names
   folds
 }
 
@@ -1205,6 +1390,12 @@ prepare_adjacency_edges <- function(
   if (!base::is.null(n.total) && n.total < max.nnz) {
     base::stop("Supplied n.total (", n.total, ") is smaller than observed active edge count (", max.nnz, ")")
   }
+  if (!base::is.null(n.total) && !is_sparse) {
+    n.union.all <- base::length(base::unique(base::unlist(rep.keys, use.names = FALSE)))
+    if (n.total < n.union.all) {
+      base::stop("Supplied n.total (", n.total, ") is smaller than union of observed active edges (", n.union.all, ")")
+    }
+  }
   n <- base::max(n, base::as.double(max.nnz), 2)
 
   is.truncated <- !base::is.null(top.m.req) && (top.m.req < max.nnz) && (top.m.req < n)
@@ -1829,7 +2020,7 @@ calculate_edge_topset <- function(
       global_p_value = global.p, n_tests = n.tests,
       mc_n_perm = mc.n.perm.eff,
       mc_min_p = if (!base::is.na(mc.n.perm.eff)) 1 / (base::as.double(mc.n.perm.eff) + 1) else NA_real_,
-      joint_coherence = if (null.model == "degree_preserving") "exact_across_replicates_per_grid" else NA_character_
+      joint_coherence = if (null.model == "degree_preserving") "exact_across_replicates_and_grid" else NA_character_
     ),
     out,
     base::list(
@@ -3291,11 +3482,15 @@ apply_edge_selection <- function(selection, full.adj) {
 #' in signed mode; default \code{FALSE}
 #' @param tie.policy tie handling at cutoff \eqn{K}: \code{"exclude"} (default),
 #' \code{"include"}, or \code{"break"}
-#' @param max.top.m optional upper bound on adaptive \code{top.m} expansion;
-#' \code{NULL} (default) allows expansion up to the full active edge domain so
-#' delayed signals beyond an empty prefix are never missed; if expansion stops at
-#' \code{max.top.m} with \eqn{K = 0}, \code{truncation_status} is reported as
-#' \code{"budget_truncated_unresolved"}
+#' @param max.top.m optional upper bound on adaptive \code{top.m} expansion
+#' (must be \code{>= top.m} when both are supplied); \code{NULL} (default)
+#' allows expansion up to the full active edge domain so delayed signals beyond
+#' an empty prefix are never missed. \code{truncation_status} is reported as
+#' \code{"complete"} when the full active domain is covered,
+#' \code{"heuristic_early_stop"} when adaptive expansion stops early at a
+#' truncated \code{top.m} after finding an interior positive selection, and
+#' \code{"budget_truncated_unresolved"} when expansion stops truncated with
+#' \eqn{K = 0} or near the truncation boundary.
 #' @return A list of class \code{noisyr_adjacency_result}.
 #' @seealso \code{\link{fit_noisyr_adjacency}}, \code{\link{select_edges}},
 #' \code{\link{prepare_adjacency_edges}}, \code{\link{calculate_edge_topset}},
@@ -3366,6 +3561,16 @@ noisyr_adjacency <- function(
     }
     max.top.m.val <- base::round(max.top.m.val)
   }
+  if (!base::is.null(top.m)) {
+    top.m.chk <- base::as.double(top.m)
+    if (!base::is.finite(top.m.chk) || top.m.chk < 2 ||
+        base::abs(top.m.chk - base::round(top.m.chk)) > 1e-8) {
+      base::stop("top.m must be a finite integer >= 2")
+    }
+    if (!base::is.null(max.top.m.val) && max.top.m.val < base::round(top.m.chk)) {
+      base::stop("max.top.m (", max.top.m.val, ") must be >= top.m (", base::round(top.m.chk), ")")
+    }
+  }
   if (base::inherits(adj.list, "noisyr_grn_replicates")) {
     if (base::is.null(full.adj) && !base::is.null(adj.list$full.adj)) {
       full.adj <- adj.list$full.adj
@@ -3413,7 +3618,13 @@ noisyr_adjacency <- function(
 
   trunc.unresolved <- base::isTRUE(fit$edges$is.truncated) &&
     (base::max(out$n.ge) == 0 || base::max(out$n.ge) > safe.bound)
-  trunc.status <- if (trunc.unresolved) "budget_truncated_unresolved" else "complete"
+  trunc.status <- if (!base::isTRUE(fit$edges$is.truncated)) {
+    "complete"
+  } else if (trunc.unresolved) {
+    "budget_truncated_unresolved"
+  } else {
+    "heuristic_early_stop"
+  }
   if (trunc.unresolved && out$status %in% c("no_crossing", "insufficient_evidence")) {
     out$status <- "budget_truncated_unresolved"
   }

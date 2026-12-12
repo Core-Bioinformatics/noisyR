@@ -56,6 +56,29 @@
   base::unique(base::c(cands, resolved))
 }
 
+# Validate BAM vs expression.matrix colnames strictly: accepts exact path, basename, or stem alignment
+# (including mixed bare + directory-qualified paths), rejects reordered/partial/unrelated BAM names (fixes T4)
+.validate_bam_expr_names <- function(bams, expr.cn, context = "BAM filtering") {
+  if (base::is.null(expr.cn)) return(base::invisible(TRUE))
+  bam.base <- base::basename(bams)
+  bam.stem <- base::sub("\\.bam$", "", bam.base, ignore.case = TRUE)
+  if (base::length(expr.cn) == base::length(bams) &&
+      base::all((expr.cn == bams) | (expr.cn == bam.base) | (expr.cn == bam.stem))) {
+    return(base::invisible(TRUE))
+  }
+  has.bam.ext <- base::any(base::grepl("\\.bam$", expr.cn, ignore.case = TRUE))
+  if (has.bam.ext ||
+      base::any(expr.cn %in% bams) ||
+      base::any(expr.cn %in% bam.base) ||
+      base::any(expr.cn %in% bam.stem)) {
+    base::stop(
+      "Order or identity of bams does not match colnames(expression.matrix); align inputs before ",
+      context
+    )
+  }
+  base::invisible(TRUE)
+}
+
 # Helper: safely sort & index a BAM without clobbering existing .sorted.bam files
 .ensure_bam_index <- function(bam.path, make.index = FALSE) {
   bam.index <- base::paste0(bam.path, ".bai")
@@ -183,7 +206,11 @@ remove_noise_from_bams <- function(
   out.canon <- .resolve_canonical_path(destination.files)
   out.bai.raw <- base::paste0(destination.files, ".bai")
   out.bai.canon <- base::paste0(out.canon, ".bai")
-  out.bai.resolved <- .resolve_canonical_path(base::unique(base::c(out.bai.raw, out.bai.canon)))
+  out.alt.bai.raw <- base::sub("\\.bam$", ".bai", destination.files, ignore.case = TRUE)
+  out.alt.bai.raw <- out.alt.bai.raw[out.alt.bai.raw != destination.files]
+  out.alt.bai.canon <- base::sub("\\.bam$", ".bai", out.canon, ignore.case = TRUE)
+  out.alt.bai.canon <- out.alt.bai.canon[out.alt.bai.canon != out.canon]
+  out.bai.resolved <- .resolve_canonical_path(base::unique(base::c(out.bai.raw, out.bai.canon, out.alt.bai.raw, out.alt.bai.canon)))
   if (base::any(base::dir.exists(destination.files)) || base::any(base::dir.exists(out.canon))) {
     bad.d <- destination.files[base::dir.exists(destination.files) | base::dir.exists(out.canon)]
     base::stop("destination.files cannot be existing directories: ", base::paste(bad.d, collapse = ", "))
@@ -205,7 +232,20 @@ remove_noise_from_bams <- function(
       base::paste(self.overlap, collapse = ", ")
     )
   }
-  out.all <- base::unique(base::c(out.canon, out.bai.canon, out.bai.resolved))
+  out.all <- base::unique(base::c(out.canon, out.bai.canon, out.alt.bai.canon, out.bai.resolved))
+  # Reject ancestor-descendant path nesting across all output BAMs and index sidecars (e.g. out.bam/child.bam vs out.bam)
+  if (base::length(out.all) >= 2L) {
+    for (p.a in out.all) {
+      pref <- base::paste0(base::sub("/+$", "", p.a), "/")
+      nested <- out.all[base::startsWith(out.all, pref)]
+      if (base::length(nested) > 0L) {
+        base::stop(
+          "destination.files contain nested ancestor/descendant output or sidecar paths ('",
+          p.a, "' vs '", nested[1L], "'); supply disjoint non-nested paths"
+        )
+      }
+    }
+  }
   colliding <- base::intersect(out.all, in.protected)
   if (base::length(colliding) > 0L) {
     base::stop(
@@ -232,17 +272,9 @@ remove_noise_from_bams <- function(
     }
   }
 
-  # Validate BAM vs expression sample names strictly, rejecting partial mismatches (fixes T4)
+  # Validate BAM vs expression sample names strictly (fixes mixed bare/qualified paths & unrelated .bam names; T4)
   expr.cn <- base::colnames(expression.matrix)
-  bam.base <- base::basename(bams)
-  if (!base::is.null(expr.cn)) {
-    if (base::any(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
-      base::stop("Order or identity of bams does not match colnames(expression.matrix); align inputs before BAM filtering")
-    }
-    if (base::any(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
-      base::stop("Order or identity of basename(bams) does not match colnames(expression.matrix); align inputs before BAM filtering")
-    }
-  }
+  .validate_bam_expr_names(bams, expr.cn, context = "BAM filtering")
 
   thr.vec <- .align_sample_thresholds(noise.thresholds, base::ncol(expression.matrix), expr.cn)
   base::message("Denoising ", base::length(bams), " BAM files...")
@@ -362,8 +394,11 @@ remove_noise_from_bams <- function(
 
     stage <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = real.dir, fileext = ".bam")
     stage.bai <- base::paste0(stage, ".bai")
+    dest.alt.bai <- base::sub("\\.bam$", ".bai", dest, ignore.case = TRUE)
+    has.alt.bai.path <- !base::identical(dest.alt.bai, dest) && !base::identical(dest.alt.bai, dest.bai)
     bak.bam <- NULL
     bak.bai <- NULL
+    bak.alt.bai <- NULL
     base::on.exit({
       if (base::file.exists(stage)) base::unlink(stage)
       if (base::file.exists(stage.bai)) base::unlink(stage.bai)
@@ -395,6 +430,7 @@ remove_noise_from_bams <- function(
     }
 
     # Recoverable backup when overwrite = TRUE so partial BAM/index publication never corrupts old files
+    # Also back up and clear any stale alternative <stem>.bai when publishing a new index
     if (base::isTRUE(overwrite)) {
       if (base::file.exists(dest)) {
         bak.bam <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".bam")
@@ -409,6 +445,15 @@ remove_noise_from_bams <- function(
           base::stop("Failed to back up existing destination BAM index before replacement: ", dest.bai)
         }
       }
+      if (has.alt.bai.path && base::file.exists(dest.alt.bai) &&
+          !(dest.alt.bai %in% in.protected)) {
+        bak.alt.bai <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".alt.bai")
+        if (!base::isTRUE(base::file.rename(dest.alt.bai, bak.alt.bai))) {
+          if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::file.rename(bak.bam, dest)
+          if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::file.rename(bak.bai, dest.bai)
+          base::stop("Failed to back up existing alternative BAM index before replacement: ", dest.alt.bai)
+        }
+      }
     }
 
     rollback <- function() {
@@ -416,6 +461,7 @@ remove_noise_from_bams <- function(
       if (base::file.exists(dest.bai)) base::unlink(dest.bai)
       if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::file.rename(bak.bam, dest)
       if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::file.rename(bak.bai, dest.bai)
+      if (!base::is.null(bak.alt.bai) && base::file.exists(bak.alt.bai)) base::file.rename(bak.alt.bai, dest.alt.bai)
     }
 
     if (!publish_file(stage, dest)) {
@@ -430,6 +476,7 @@ remove_noise_from_bams <- function(
     }
     if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::unlink(bak.bam)
     if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::unlink(bak.bai)
+    if (!base::is.null(bak.alt.bai) && base::file.exists(bak.alt.bai)) base::unlink(bak.alt.bai)
     dest
   }
 

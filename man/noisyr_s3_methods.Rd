@@ -7,6 +7,7 @@
 \alias{plot.noisyr_adjacency_result}
 \alias{print.noisyr_adjacency_fit}
 \alias{print.noisyr_multiomic_result}
+\alias{print.noisyr_pseudobulk_hierarchy}
 \alias{print.noisyr_counts_result}
 \alias{summary.noisyr_counts_result}
 \alias{plot.noisyr_counts_result}
@@ -22,6 +23,8 @@
 \method{print}{noisyr_adjacency_fit}(x, ...)
 
 \method{print}{noisyr_multiomic_result}(x, ...)
+
+\method{print}{noisyr_pseudobulk_hierarchy}(x, ...)
 
 \method{print}{noisyr_counts_result}(x, ...)
 

@@ -90,13 +90,16 @@ cast_gtf_to_genes <- function(
         att.flat <- base::trimws(base::unlist(att))
         matches <- base::grep(pattern, att.flat, perl = TRUE)
         first.match <- matches[base::match(base::seq_len(base::nrow(gtf)), att.row[matches])]
+        strip_ws <- function(v) base::gsub("^[\\p{Z}\\p{C}\\s]+|[\\p{Z}\\p{C}\\s]+$", "", v, perl = TRUE)
         raw.vals <- base::sub(pattern, "", att.flat[first.match], perl = TRUE)
-        gene_id <- base::trimws(base::gsub('^"|"$|;$', "", base::trimws(raw.vals)))
+        gene_id <- strip_ws(base::gsub('^"|"$|;$', "", strip_ws(raw.vals)))
         gene_id[base::is.na(first.match) | !base::nzchar(gene_id)] <- NA_character_
-        # Decode GFF3 percent-encoding if present, then re-trim whitespace-only decoded IDs
+        # Decode GFF3 percent-encoding if present, mark UTF-8, and strip all Unicode whitespace/control IDs (incl. NBSP, VT)
         pct <- !base::is.na(gene_id) & base::grepl("%[0-9A-Fa-f]{2}", gene_id)
         if (base::any(pct)) {
-          gene_id[pct] <- base::trimws(base::vapply(gene_id[pct], utils::URLdecode, base::character(1)))
+          dec.v <- base::vapply(gene_id[pct], utils::URLdecode, base::character(1))
+          base::Encoding(dec.v) <- "UTF-8"
+          gene_id[pct] <- strip_ws(dec.v)
           gene_id[!base::is.na(gene_id) & !base::nzchar(gene_id)] <- NA_character_
         }
         if (base::anyNA(gene_id)) {

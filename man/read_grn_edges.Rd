@@ -13,7 +13,8 @@ read_grn_edges(
   symmetric = FALSE,
   chunk.rows = 200000L,
   cols = NULL,
-  keep.extra = FALSE
+  keep.extra = FALSE,
+  exclude.self = TRUE
 )
 }
 \arguments{
@@ -40,6 +41,8 @@ overriding automatic schema column selection}
 extended multi-omic / provenance columns (e.g. \code{region_id}, \code{motif_support},
 \code{regulator_region_score}, \code{region_target_score}, \code{cell_type},
 \code{condition}, \code{donor}) alongside \code{from}, \code{to}, \code{weight}}
+
+\item{exclude.self}{logical; exclude self-loop edges (\code{from == to}); default \code{TRUE}}
 }
 \value{
 A \code{tibble} with columns \code{from}, \code{to}, \code{weight} (plus

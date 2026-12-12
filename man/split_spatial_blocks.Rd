@@ -10,7 +10,8 @@ split_spatial_blocks(
   groups = NULL,
   buffer = 0,
   seed = NULL,
-  group.scope = c("shared_coordinates", "independent_slides")
+  group.scope = c("shared_coordinates", "independent_slides"),
+  leave.one.slide.out = FALSE
 )
 }
 \arguments{
@@ -32,10 +33,18 @@ no exclusions)}
 a tissue slide, so buffer distances are enforced across folds) or
 \code{"independent_slides"} (each group has its own local coordinate origin
 and no cross-slide spatial distance is computed)}
+
+\item{leave.one.slide.out}{logical; when \code{TRUE}, places each unique
+tissue slide/section in \code{groups} into its own intact fold (setting
+\code{n.rep = length(unique(groups))} and \code{group.scope = "independent_slides"}
+automatically for zero cross-slide spatial leakage); default \code{FALSE}}
 }
 \value{
 A list of length \code{n.rep} containing disjoint integer index vectors,
-with attribute \code{"excluded"} recording buffered boundary indices.
+with attributes \code{"excluded"}, \code{"n_excluded"},
+\code{"excluded_fraction"}, \code{"min_cross_fold_dist"},
+\code{"group_scope"}, and (when \code{leave.one.slide.out = TRUE})
+\code{"slide_names"}.
 }
 \description{
 Partitions spots/cells with 2D or 3D spatial coordinates into
@@ -50,5 +59,6 @@ sfolds <- split_spatial_blocks(coords, n.rep = 4, buffer = 5, seed = 1)
 lengths(sfolds)
 }
 \seealso{
-\code{\link{split_cells_for_grn}}, \code{\link{infer_grn_replicates}}
+\code{\link{split_cells_for_grn}}, \code{\link{split_hierarchical_folds}},
+\code{\link{infer_grn_replicates}}
 }

@@ -109,11 +109,15 @@ in signed mode; default \code{FALSE}}
 \item{tie.policy}{tie handling at cutoff \eqn{K}: \code{"exclude"} (default),
 \code{"include"}, or \code{"break"}}
 
-\item{max.top.m}{optional upper bound on adaptive \code{top.m} expansion;
-\code{NULL} (default) allows expansion up to the full active edge domain so
-delayed signals beyond an empty prefix are never missed; if expansion stops at
-\code{max.top.m} with \eqn{K = 0}, \code{truncation_status} is reported as
-\code{"budget_truncated_unresolved"}}
+\item{max.top.m}{optional upper bound on adaptive \code{top.m} expansion
+(must be \code{>= top.m} when both are supplied); \code{NULL} (default)
+allows expansion up to the full active edge domain so delayed signals beyond
+an empty prefix are never missed. \code{truncation_status} is reported as
+\code{"complete"} when the full active domain is covered,
+\code{"heuristic_early_stop"} when adaptive expansion stops early at a
+truncated \code{top.m} after finding an interior positive selection, and
+\code{"budget_truncated_unresolved"} when expansion stops truncated with
+\eqn{K = 0} or near the truncation boundary.}
 }
 \value{
 A list of class \code{noisyr_adjacency_result}.

@@ -701,6 +701,43 @@ test_that("Wave 5 counts/container hardening: C1 extremes, E2 quantile Inf, E3 f
       ad_2 <- anndataR::read_h5ad(h5_2)
       expect_equal(unname(as.matrix(ad_2$X)), unname(t(res_adj$raw_counts)), tolerance = 1e-12)
       expect_equal(unname(as.matrix(ad_2$layers[["denoised"]])), unname(t(den_full)), tolerance = 1e-12)
+
+      # Wave 7A B5: Denoised-only SCE refused by default unless allow.noncounts = TRUE
+      h5_3 <- tempfile(fileext = ".h5ad")
+      on.exit(unlink(h5_3), add = TRUE)
+      sce_den_only <- SingleCellExperiment::SingleCellExperiment(assays = list(denoised = den_full))
+      expect_error(export_noisyr_anndata(sce_den_only, h5_3), "no 'counts' assay")
+      expect_no_error(export_noisyr_anndata(sce_den_only, h5_3, allow.noncounts = TRUE))
     }
   }
+})
+
+test_that("Wave 7B pseudobulk_hierarchy preserves donor/condition/cell-type metadata, precision weights, and provenance", {
+  set.seed(710)
+  sc <- Matrix::Matrix(stats::rpois(40 * 120, lambda = 3), nrow = 40, ncol = 120, sparse = TRUE,
+                       dimnames = list(paste0("G", 1:40), paste0("C", 1:120)))
+  donor <- rep(paste0("D", 1:4), each = 30)
+  ctype <- rep(rep(c("T", "Mono"), each = 15), 4)
+  cond <- rep(c("Ctrl", "Ctrl", "Stim", "Stim"), each = 30)
+  batch <- rep(c("B1", "B2", "B1", "B2"), each = 30)
+
+  h <- pseudobulk_hierarchy(sc, donor.id = donor, condition = cond, cell.type = ctype, batch = batch, min.cells = 10L)
+  expect_s3_class(h, "noisyr_pseudobulk_hierarchy")
+  expect_identical(h$replication_level, "biological_donor")
+  expect_equal(h$n_donors, 4L)
+  expect_equal(h$n_units_retained, 8L)
+  expect_equal(h$n_units_dropped, 0L)
+  expect_equal(colnames(h$counts), h$sample_meta$pseudobulk_id)
+  expect_true(all(h$sample_meta$n_cells == 15L))
+  expect_equal(h$sample_meta$variance_factor, rep(1 / 15, 8))
+  expect_equal(h$sample_meta$precision_weight, rep(1, 8))
+  expect_equal(h$sample_meta$library_size, unname(colSums(h$counts)))
+  expect_true(all(h$strata_summary$biological_replication_ok))
+  expect_equal(sort(names(h$by_cell_type)), c("Mono", "T"))
+  expect_output(print(h), "noisyr_pseudobulk_hierarchy")
+
+  # Single-donor warning provenance
+  h1 <- pseudobulk_hierarchy(sc, donor.id = rep("D1", 120), cell.type = ctype, min.cells = 10L)
+  expect_identical(h1$replication_level, "single_donor_only")
+  expect_false(any(h1$strata_summary$biological_replication_ok))
 })
