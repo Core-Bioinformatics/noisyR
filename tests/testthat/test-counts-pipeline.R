@@ -16,7 +16,9 @@ reference_similarity <- function(expression.matrix, n.elements.per.window, n.ste
       for(k in seq_len(ncol(expression.matrix))) if(j != k){
         sim[k] <- suppressWarnings(fun(cbind(sorted[rows, j], sorted[rows, k])))
       }
-      out[idx, j] <- mean(sim[-j])
+      v <- sim[-j]
+      v <- v[is.finite(v)]
+      out[idx, j] <- if (length(v) > 0L) mean(v) else NA_real_
     }
   }
   out
@@ -284,13 +286,23 @@ test_that("C kernels handle non-power-of-two constants, Inf, zero correlations, 
   )
   expect_true(all(is.na(es_c$expression.levels.similarity)))
 
-  # Inf inside window must produce NA across Pearson, Spearman, and Chebyshev
+  # Inf inside window: affected column returns NA, while finite partner pair (1, 3) stays finite (Wave 5 E3)
   mi <- matrix(c(1, 2, 3, 4, 1, 2, 3, Inf, 2, 3, 4, 5), nrow = 4, ncol = 3)
   for (meas in c("correlation_pearson", "correlation_spearman", "distance_chebyshev")) {
     es_i <- suppressMessages(calculate_expression_similarity_counts(
       mi, similarity.measure = meas, n.elements.per.window = 4L, n.step = 1L
     ))
-    expect_true(all(is.na(es_i$expression.levels.similarity)), info = meas)
+    expect_true(is.na(es_i$expression.levels.similarity[1, 2]), info = meas)
+    expect_true(is.finite(es_i$expression.levels.similarity[1, 1]), info = meas)
+    expect_true(is.finite(es_i$expression.levels.similarity[1, 3]), info = meas)
+  }
+  # Two-column matrix with Inf in col 2 has zero finite partners -> all NA
+  mi2 <- mi[, 1:2, drop = FALSE]
+  for (meas in c("correlation_pearson", "correlation_spearman", "distance_chebyshev")) {
+    es_i2 <- suppressMessages(calculate_expression_similarity_counts(
+      mi2, similarity.measure = meas, n.elements.per.window = 4L, n.step = 1L
+    ))
+    expect_true(all(is.na(es_i2$expression.levels.similarity)), info = meas)
   }
 
   # Genuine zero correlation must be averaged (mean(c(1, 0)) == 0.5, NOT 1.0)
@@ -334,7 +346,8 @@ test_that("RPM normalisation maps thresholds back to raw sample scale and failed
   t1 <- suppressMessages(calculate_noise_threshold(m1, method.chosen = "Density_based-RPM_normalisation"))
   t1_ref <- suppressMessages(calculate_noise_threshold(m1_rpm_ref, method.chosen = "Density_based-No_normalisation"))
   expect_length(t1, 3L)
-  expect_equal(unname(t1 * (med_cs / cs)), rep(t1_ref, 3L), tolerance = 1e-12)
+  expect_length(t1_ref, 3L)
+  expect_equal(unname(t1 * (med_cs / cs)), unname(t1_ref), tolerance = 1e-12)
   expect_true(t1[1] < t1[2] && t1[2] < t1[3])
 
   # Applying raw-scale RPM thresholds keeps (5,0,0) and drops (0,0,50) when T_norm = 23
@@ -552,6 +565,117 @@ test_that("Wave 4 counts & container fixes: zero-sample isolation (E3), density 
     expect_true(inherits(sce_rt, "SingleCellExperiment"))
     expect_identical(SummarizedExperiment::assay(sce_rt, "counts"), bg)
     expect_identical(as.logical(SummarizedExperiment::rowData(sce_rt)$noisyr_pass), unname(wc$feature_mask))
-    expect_equal(S4Vectors::metadata(sce_rt)$noisyr$schema_version, "1.0")
+    expect_equal(S4Vectors::metadata(sce_rt)$noisyr$schema_version, "1.1")
+  }
+})
+
+test_that("Wave 5 counts/container hardening: C1 extremes, E2 quantile Inf, E3 failed-sample isolation, B3/B5", {
+  # C1: Subnormal (1e-310) and near-overflow (1.7e308) Pearson & Euclidean stay finite and accurate
+  m_sub <- cbind(c(1, 2, 3, 4) * 1e-310, c(2, 4, 6, 8) * 1e-310)
+  es_sub <- suppressMessages(calculate_expression_similarity_counts(
+    m_sub, similarity.measure = "correlation_pearson", n.elements.per.window = 4L, n.step = 1L
+  ))
+  expect_equal(es_sub$expression.levels.similarity[1, 1], 1, tolerance = 1e-12)
+  m_big <- cbind(c(1.0, 1.1, 1.2, 1.3) * 1e308, c(1.0, 1.1, 1.2, 1.3) * 1e308)
+  es_big <- suppressMessages(calculate_expression_similarity_counts(
+    m_big, similarity.measure = "correlation_pearson", n.elements.per.window = 4L, n.step = 1L
+  ))
+  expect_true(all(is.finite(es_big$expression.levels)))
+  expect_equal(es_big$expression.levels.similarity[1, 1], 1, tolerance = 1e-12)
+  es_big_euc <- suppressMessages(calculate_expression_similarity_counts(
+    m_big, similarity.measure = "distance_euclidean", n.elements.per.window = 4L, n.step = 1L
+  ))
+  expect_true(all(is.finite(es_big_euc$expression.levels)))
+  expect_equal(es_big_euc$expression.levels.similarity[1, 1], 1, tolerance = 1e-12)
+
+  # E2: Quantile unattainable cutoff returns Inf so raw filtering matches direct normalized filtering (250, not 991!)
+  xq <- cbind(c(1:10, rep(10, 990)), c(rep(1, 750), rep(100, 250)), c(rep(1, 750), rep(100, 250)))
+  rownames(xq) <- paste0("G", seq_len(nrow(xq)))
+  colnames(xq) <- paste0("S", 1:3)
+  tq <- suppressMessages(calculate_noise_threshold(xq, method.chosen = "Density_based-Quantile_normalisation"))
+  expect_true(is.infinite(tq[1]))
+  res_q <- suppressMessages(noisyr_counts(
+    xq, method.chosen = "Density_based-Quantile_normalisation",
+    filter.only = TRUE, average.threshold = FALSE
+  ))
+  expect_equal(nrow(res_q), 250L)
+
+  # E3: Constant positive sample returns NA in No_normalisation and RPM_normalisation
+  xc <- cbind(S1 = c(rep(0, 200), seq(50, 500, length.out = 200)), S2 = rep(5, 400))
+  t_no <- suppressMessages(calculate_noise_threshold(xc, method.chosen = "Density_based-No_normalisation"))
+  t_rpm <- suppressMessages(calculate_noise_threshold(xc, method.chosen = "Density_based-RPM_normalisation"))
+  expect_true(is.finite(t_no[1]) && is.na(t_no[2]))
+  expect_true(is.finite(t_rpm[1]) && is.na(t_rpm[2]))
+
+  # E3: Adjust mode leaves failed-threshold zero column unmutated (never adds synthetic 51s!)
+  m_fail <- matrix(c(100, 200, 0, 0), nrow = 2, ncol = 2, dimnames = list(c("g1", "g2"), c("S1", "S2")))
+  adj_fail <- suppressMessages(remove_noise_from_matrix(
+    m_fail, noise.thresholds = c(50, NA_real_), average.threshold = FALSE, add.threshold = TRUE
+  ))
+  expect_equal(unname(adj_fail[, 2]), c(0, 0))
+
+  # E3: Locally constant 3rd sample does not wipe out valid pair (1, 2)
+  mlc <- cbind(1:10, 1:10, rep(5, 10))
+  expect_warning(
+    es_lc <- suppressMessages(calculate_expression_similarity_counts(
+      mlc, similarity.measure = "correlation_pearson", n.elements.per.window = 5L, n.step = 1L
+    )),
+    "constant, all-zero, or non-finite"
+  )
+  expect_true(all(abs(es_lc$expression.levels.similarity[, 1] - 1) < 1e-12))
+  expect_true(all(is.na(es_lc$expression.levels.similarity[, 3])))
+
+  # E3: All-negative anti-correlated matrix returns Inf threshold and retains 0 genes under Line_plot
+  m_neg <- cbind(1:100, 100:1)
+  rownames(m_neg) <- paste0("G", 1:100)
+  colnames(m_neg) <- c("S1", "S2")
+  expect_warning(
+    res_neg <- suppressMessages(noisyr_counts(
+      m_neg, method.chosen = "Line_plot-No_smoothing", similarity.threshold = 0.25, filter.only = TRUE
+    )),
+    "NA/non-finite|no features pass"
+  )
+  expect_equal(nrow(res_neg), 0L)
+
+  # B3: cast_matrix_to_numeric converts Inf/-Inf to 0 consistently with sparse na.policy = "zero"
+  m_inf <- matrix(c(1, Inf, -Inf, NA), nrow = 2, ncol = 2)
+  mc_inf <- suppressWarnings(cast_matrix_to_numeric(m_inf))
+  expect_true(all(is.finite(mc_inf)))
+  expect_equal(as.numeric(mc_inf), c(1, 0, 0, 0))
+
+  # B5: Pseudobulk forwards sample-level condition & within_condition scope cleanly
+  set.seed(55)
+  n_g <- 80L
+  cells <- matrix(stats::rpois(n_g * 24L, 1), n_g, 24L,
+                  dimnames = list(paste0("G", 1:n_g), paste0("C", 1:24)))
+  cells[1:30, ] <- cells[1:30, ] + rep(seq(10, 200, length.out = 30), 24L)
+  cells[71:80, 1:12] <- 0
+  cells[71:80, 13:24] <- 150
+  samp_id <- rep(paste0("D", 1:6), each = 4L)
+  cond_cell <- rep(c("A", "B"), each = 12L)
+  pb_wc <- suppressMessages(noisyr_counts(
+    cells, sample.id = samp_id, min.cells = 2L, n.elements.per.window = 12L,
+    condition = cond_cell, threshold.scope = "within_condition", output = "diagnostic"
+  ))
+  expect_equal(pb_wc$mode, "within_condition")
+  expect_true(all(pb_wc$feature_mask[71:80]))
+
+  # B5: as_noisyr_sce keeps raw counts separate from adjusted denoised assay, handles atomic metadata & unnamed inputs
+  if (requireNamespace("SingleCellExperiment", quietly = TRUE) &&
+      requireNamespace("SummarizedExperiment", quietly = TRUE)) {
+    res_adj <- suppressMessages(noisyr_counts(
+      pb_wc$raw_counts, n.elements.per.window = 12L, output = "adjust", return.details = TRUE
+    ))
+    sce_adj <- as_noisyr_sce(res_adj)
+    expect_identical(SummarizedExperiment::assay(sce_adj, "counts"), res_adj$raw_counts)
+    expect_true("denoised" %in% SummarizedExperiment::assayNames(sce_adj))
+    expect_false(identical(SummarizedExperiment::assay(sce_adj, "counts"),
+                           SummarizedExperiment::assay(sce_adj, "denoised")))
+    # Atomic existing metadata slot does not crash SummarizedExperiment dispatch
+    se_atom <- SummarizedExperiment::SummarizedExperiment(assays = list(counts = pb_wc$raw_counts))
+    S4Vectors::metadata(se_atom)$noisyr <- "legacy_string"
+    se_out <- suppressMessages(noisyr_counts(se_atom, n.elements.per.window = 12L, output = "filter"))
+    expect_true(inherits(se_out, "SummarizedExperiment"))
+    expect_true(is.list(S4Vectors::metadata(se_out)$noisyr))
   }
 })

@@ -16,10 +16,10 @@ cast_matrix_to_numeric <- function(expression.matrix){
   expression.matrix.numeric = base::suppressWarnings(base::matrix(
     base::as.numeric(expression.matrix), nrow=base::nrow(expression.matrix),
     dimnames=base::dimnames(expression.matrix)))
-  matrix.na <- base::is.na(expression.matrix.numeric)
-  if(base::any(matrix.na)){
-    base::warning("Count matrix contains non-numeric values: converted to 0.")
-    expression.matrix.numeric[matrix.na] <- 0
+  matrix.bad <- !base::is.finite(expression.matrix.numeric)
+  if(base::any(matrix.bad)){
+    base::warning("Count matrix contains non-numeric or non-finite values: converted to 0.")
+    expression.matrix.numeric[matrix.bad] <- 0
   }
   base::rownames(expression.matrix.numeric) = base::rownames(expression.matrix)
   return(expression.matrix.numeric)

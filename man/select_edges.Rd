@@ -8,11 +8,13 @@ select_edges(
   fit,
   similarity.threshold = 0.3,
   full.adj = NULL,
-  z.min = 3,
+  z.min = 0,
   alpha = 0.05,
   selection.rule = c("shell", "lcb"),
   min.sign.agreement = 0.6,
-  strict.domain = FALSE
+  strict.domain = FALSE,
+  allow.unresolved.sign = FALSE,
+  tie.policy = c("exclude", "include", "break")
 )
 }
 \arguments{
@@ -22,16 +24,20 @@ select_edges(
 
 \item{full.adj}{optional full-data adjacency network}
 
-\item{z.min}{minimum analytical Z-score gate; default 3.0}
+\item{z.min}{optional minimum analytical Z-score gate; default \code{0}}
 
 \item{alpha}{global FWER control level; default 0.05}
 
 \item{selection.rule}{\code{"shell"} (default) or \code{"lcb"}}
 
-\item{min.sign.agreement}{minimum sign agreement in signed mode; default 0.6}
+\item{min.sign.agreement}{minimum sign agreement in signed mode (in \code{(0, 1]}); default 0.6}
 
 \item{strict.domain}{logical; if \code{TRUE}, error if the selected \eqn{K}
 approaches a truncated \code{top.m} boundary instead of warning}
+
+\item{allow.unresolved.sign}{logical; allow unresolved/unobserved replicate signs in signed mode; default \code{FALSE}}
+
+\item{tie.policy}{tie handling at cutoff \eqn{K}: \code{"exclude"} (default), \code{"include"}, or \code{"break"}}
 }
 \value{
 An object of class \code{noisyr_adjacency_result}.
@@ -39,7 +45,8 @@ An object of class \code{noisyr_adjacency_result}.
 \description{
 Reads calibrated edge counts and selected interactions from an
 immutable \code{\link{fit_noisyr_adjacency}} object, validating that the
-selected cutoff stays inside the fitted rank domain.
+selected cutoff stays inside the fitted rank domain and recording the complete
+selection contract for exact replay via \code{\link{apply_edge_selection}}.
 }
 \seealso{
 \code{\link{fit_noisyr_adjacency}}, \code{\link{apply_edge_selection}}

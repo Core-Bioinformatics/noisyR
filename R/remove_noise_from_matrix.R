@@ -124,13 +124,10 @@ remove_noise_from_matrix <- function(
 
   if (!base::isTRUE(filter.only) && base::any(valid.thr)) {
     mean.valid <- base::mean(thr.vec[valid.thr])
-    adj.thr <- if (average.threshold) {
-      base::rep(mean.valid, n.cols)
-    } else {
-      base::ifelse(valid.thr, thr.vec, 0)
-    }
+    adj.thr <- base::numeric(n.cols)
+    adj.thr[valid.thr] <- if (average.threshold) mean.valid else thr.vec[valid.thr]
     if (base::isTRUE(round.threshold)) {
-      adj.thr <- base::round(adj.thr)
+      adj.thr[valid.thr] <- base::round(adj.thr[valid.thr])
     }
     base::message("    adjusting matrix")
     if (is.sparse && base::all(adj.thr == 0)) {
@@ -138,7 +135,9 @@ remove_noise_from_matrix <- function(
         sm.c <- base::suppressWarnings(.canonicalize_sparse_dgC(expression.matrix.denoised, na.policy = "zero"))
         if (base::any(sm.c@x < 0)) {
           expression.matrix.denoised <- base::as.matrix(sm.c)
-          expression.matrix.denoised <- base::pmax(expression.matrix.denoised, 0)
+          for (j in base::which(valid.thr)) {
+            expression.matrix.denoised[, j] <- base::pmax(expression.matrix.denoised[, j], 0)
+          }
         }
       }
     } else {
@@ -146,14 +145,13 @@ remove_noise_from_matrix <- function(
         expression.matrix.denoised <- base::as.matrix(expression.matrix.denoised)
       }
       if (base::nrow(expression.matrix.denoised) > 0L) {
+        # Never mutate failed/unattainable (!valid.thr) sample columns with synthetic values (fixes E3!)
         if (!add.threshold) {
-          for (j in base::seq_len(n.cols)) {
-            if (adj.thr[j] != 0 || valid.thr[j]) {
-              expression.matrix.denoised[, j] <- base::pmax(expression.matrix.denoised[, j], adj.thr[j])
-            }
+          for (j in base::which(valid.thr)) {
+            expression.matrix.denoised[, j] <- base::pmax(expression.matrix.denoised[, j], adj.thr[j])
           }
         } else {
-          for (j in base::seq_len(n.cols)) {
+          for (j in base::which(valid.thr)) {
             expression.matrix.denoised[, j] <- expression.matrix.denoised[, j] + adj.thr[j]
           }
         }

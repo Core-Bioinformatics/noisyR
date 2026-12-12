@@ -12,7 +12,9 @@ calculate_edge_topset(
   grid.k = NULL,
   grid.ratio = 1.2,
   null.model = c("exchangeable", "within_target", "within_regulator",
-    "degree_preserving")
+    "degree_preserving", "expected_degree"),
+  n.perm = 399L,
+  seed = 1L
 )
 }
 \arguments{
@@ -33,25 +35,31 @@ sizes \eqn{K}; auto-constructed universally if \code{NULL}}
 \item{grid.ratio}{geometric spacing multiplier for automatic grid; default 1.20}
 
 \item{null.model}{statistical null hypothesis: \code{"exchangeable"} (default),
-\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
+\code{"within_target"}, \code{"within_regulator"}, \code{"degree_preserving"},
+or \code{"expected_degree"}}
+
+\item{n.perm}{number of fixed-degree Monte Carlo draws when
+\code{null.model = "degree_preserving"}; default \code{399L}}
+
+\item{seed}{optional integer seed for deterministic Curveball / 2-edge-swap
+draws under \code{null.model = "degree_preserving"}; default \code{1L}}
 }
 \value{
-An object of class \code{noisyr_topset_curves} containing \code{grid.k},
-\code{shell_overlap}, \code{shell_excess}, \code{shell_p0}, \code{shell_z},
-\code{shell_p}, \code{shell_n}, \code{cum_overlap}, \code{cum_excess},
-\code{cum_p0}, \code{cum_z}, \code{cum_p}, \code{cum_n}, \code{global_p_value},
-and when a conditioned null is used, \code{exchangeable_shell_excess} for
-distinguishing total vs structure-conditioned reproducibility.
+An object of class \code{noisyr_topset_curves}.
 }
 \description{
 Evaluates local-shell and cumulative top-set overlap across
 independent replicate GRNs on a universal geometric cutoff grid \eqn{K_1 < \dots < K_G}
 with exact tie-aware hypergeometric null expectations, exact signed
-multivariate-hypergeometric variance, and exact discrete upper-tail p-values
-(\code{shell_p}, \code{cum_p}). Supports a hierarchy of null models via
-\code{null.model}: global \code{"exchangeable"}, target-stratified
-\code{"within_target"}, regulator-stratified \code{"within_regulator"}, and
-joint bipartite \code{"degree_preserving"}.
+multivariate-hypergeometric variance, and exact log-space discrete upper-tail
+p-values (\code{shell_p}, \code{cum_p}, \code{log_shell_p}, \code{log_cum_p}).
+Supports a hierarchy of null models via \code{null.model}:
+\itemize{
+  \item \code{"exchangeable"}: exact global uniform hypergeometric / signed multivariate hypergeometric null;
+  \item \code{"within_target"} / \code{"within_regulator"}: exact shifted discrete convolution over per-stratum hypergeometric distributions (deterministic strata stripped);
+  \item \code{"degree_preserving"}: exact fixed-degree-sequence ensemble via native C99 Curveball (directed) or Fosdick et al. 2-edge-swap MCMC (undirected) with Phipson-Smyth empirical p-values;
+  \item \code{"expected_degree"}: fast approximate independent-Bernoulli Sinkhorn-Knopp expected-degree background (exploratory; reports \code{max_marginal_residual}).
+}
 }
 \examples{
 set.seed(1)

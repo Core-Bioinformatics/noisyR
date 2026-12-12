@@ -123,7 +123,12 @@ calculate_noise_threshold_curves <- function(
     raw.mat <- expression.matrix
     if (method == "RPM_normalisation") {
       cs <- base::colSums(raw.mat, na.rm = TRUE)
-      pos <- base::is.finite(cs) & (cs > 0)
+      non.const <- base::vapply(base::seq_len(n.samples), function(j) {
+        v <- base::as.numeric(raw.mat[, j])
+        v <- v[base::is.finite(v)]
+        base::length(v) >= 2L && base::min(v) != base::max(v)
+      }, base::logical(1))
+      pos <- base::is.finite(cs) & (cs > 0) & non.const
       if (!base::any(pos)) {
         curves$all.na <- TRUE
         curves$sample.status <- base::rep("failed", n.samples)
@@ -145,7 +150,8 @@ calculate_noise_threshold_curves <- function(
     } else if (method == "Quantile_normalisation") {
       qn.mat <- .quantile_normalise(raw.mat)
       t.norm <- noisyr::calculate_first_minimum_density(qn.mat)
-      # E2: Invert quantile-normalised threshold back to each sample's raw-count scale!
+      # E2: Exact raw-scale inverse of qn >= t.norm: if no feature reaches t.norm,
+      # the raw threshold is Inf (unattainable -> 0 features pass, matching qn >= t.norm identically!).
       raw.thr <- base::rep(NA_real_, n.samples)
       for (j in base::seq_len(n.samples)) {
         rj <- base::as.numeric(raw.mat[, j])
@@ -159,14 +165,14 @@ calculate_noise_threshold_curves <- function(
           raw.thr[j] <- 0
         } else {
           ge <- ok & (qj >= t.norm)
-          raw.thr[j] <- if (base::any(ge)) base::min(rj[ge]) else base::max(rj[ok])
+          raw.thr[j] <- if (base::any(ge)) base::min(rj[ge]) else Inf
         }
       }
       if (!base::is.null(sample.names)) base::names(raw.thr) <- sample.names
       curves$norm.threshold <- t.norm
       curves$fixed <- raw.thr
     } else {
-      # Density_based-No_normalisation: raw-scale scalar across usable columns
+      # Density_based-No_normalisation: per-sample vector isolating failed/constant columns as NA (fixes E3!)
       usable <- base::vapply(base::seq_len(n.samples), function(j) {
         v <- base::as.numeric(raw.mat[, j])
         v <- v[base::is.finite(v)]
@@ -175,11 +181,16 @@ calculate_noise_threshold_curves <- function(
       if (!base::any(usable)) {
         curves$all.na <- TRUE
         curves$sample.status <- base::rep("failed", n.samples)
-        curves$fixed <- NA_real_
+        curves$fixed <- base::rep(NA_real_, n.samples)
+        if (!base::is.null(sample.names)) base::names(curves$fixed) <- sample.names
         return(curves)
       }
       curves$sample.status[!usable] <- "failed"
-      curves$fixed <- noisyr::calculate_first_minimum_density(raw.mat[, usable, drop = FALSE])
+      t.raw <- noisyr::calculate_first_minimum_density(raw.mat[, usable, drop = FALSE])
+      raw.thr <- base::rep(NA_real_, n.samples)
+      raw.thr[usable] <- t.raw
+      if (!base::is.null(sample.names)) base::names(raw.thr) <- sample.names
+      curves$fixed <- raw.thr
     }
     return(curves)
   }
@@ -321,6 +332,10 @@ noise_thresholds_from_curves <- function(curves, similarity.threshold = 0.25) {
       if (!base::any(valid)) return(NA_real_)
       xv <- curve$x[valid]
       yv <- curve$y[valid]
+      if (!base::any(yv > similarity.threshold)) {
+        # Curve never crosses above similarity.threshold (e.g. anticorrelated pair -> Inf / 0 passing)
+        return(Inf)
+      }
       not.above <- base::which(yv <= similarity.threshold)
       if (base::length(not.above) == 0L) {
         return(xv[1L])
@@ -339,6 +354,9 @@ noise_thresholds_from_curves <- function(curves, similarity.threshold = 0.25) {
     v <- curve$y
     valid <- !base::is.na(v) & !base::is.nan(v)
     if (!base::any(valid)) return(NA_real_)
+    if (!base::any(valid & (v >= similarity.threshold))) {
+      return(Inf)
+    }
     below <- base::which(valid & (v < similarity.threshold))
     idx <- if (base::length(below) == 0L) 1L else base::max(below) + 1L
     base::max(0, 2^curve$breaks[idx] - 1)

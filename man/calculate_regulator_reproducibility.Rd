@@ -74,8 +74,8 @@ A \code{\link[tibble]{tibble}} with one row per regulator containing
 \code{regulator}, \code{mean_similarity}, \code{min_similarity},
 \code{max_similarity}, \code{n_active_replicates}, \code{n_valid_pairs},
 \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
-\code{q_value}, \code{n_null_pairs}, \code{min_attainable_p},
-\code{calibration_status}, and \code{reproducible}.
+\code{q_value}, \code{n_null_pairs}, \code{mc_min_p}, \code{exact_min_p},
+\code{min_attainable_p}, \code{calibration_status}, and \code{reproducible}.
 }
 \description{
 Evaluates per-regulator (TF) reproducibility across replicate

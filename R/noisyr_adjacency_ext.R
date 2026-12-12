@@ -98,15 +98,24 @@ infer_grn_replicates <- function(
   has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
   if (has.seed) old.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
   old.kind <- base::RNGkind()
-  if (!base::is.null(seed)) {
-    base::on.exit({
-      base::suppressWarnings(base::RNGkind(old.kind[1L], old.kind[2L], old.kind[3L]))
+  if (base::is.null(seed)) {
+    # Advance caller RNG cleanly under caller's own RNGkind before switching to L'Ecuyer-CMRG
+    base::invisible(base::sample.int(.Machine$integer.max, 1L))
+    post.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  } else {
+    post.seed <- NULL
+  }
+  base::on.exit({
+    base::suppressWarnings(base::RNGkind(old.kind[1L], old.kind[2L], old.kind[3L]))
+    if (!base::is.null(seed)) {
       if (has.seed) base::assign(".Random.seed", old.seed, envir = .GlobalEnv)
       else if (base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
         base::rm(".Random.seed", envir = .GlobalEnv)
       }
-    }, add = TRUE)
-  }
+    } else if (!base::is.null(post.seed)) {
+      base::assign(".Random.seed", post.seed, envir = .GlobalEnv)
+    }
+  }, add = TRUE)
 
   folds <- split_cells_for_grn(
     expr, n.rep = n.rep, by = by, strata = strata, seed = seed, groups = groups
@@ -169,7 +178,8 @@ infer_grn_replicates <- function(
 }
 
 # Resolve column indices for external GRN edge-list schemas with explicit priority
-# so signed coefficients (importance_x_rho, coef_mean) ALWAYS beat unsigned ones (fixes A2).
+# so signed coefficients (importance_x_rho, coef_mean) ALWAYS beat unsigned ones,
+# and recognized tool schemas never fall back silently to positional non-weight columns (fixes A2).
 .resolve_grn_columns <- function(hdr.cols, tool = "auto", cols = NULL) {
   hdr.low <- base::tolower(hdr.cols)
   if (!base::is.null(cols)) {
@@ -185,27 +195,38 @@ infer_grn_replicates <- function(
       weight = resolve_one(cols[["weight"]], "weight")
     ))
   }
+  require_schema_col <- function(cands, nm, schema.lbl) {
+    idx <- .match_priority_col(hdr.low, cands, NA_integer_)
+    if (base::is.na(idx)) {
+      base::stop(
+        "Recognized GRN schema '", schema.lbl, "' is missing a supported '", nm,
+        "' column (expected one of: ", base::paste(cands, collapse = ", "),
+        "; found header: ", base::paste(hdr.cols, collapse = ", "),
+        "). Supply cols = c(from=..., to=..., weight=...) explicitly for custom columns."
+      )
+    }
+    idx
+  }
   tool <- base::tolower(tool)
   if (tool %in% c("grnboost2", "pyscenic")) {
-    i_from <- .match_priority_col(hdr.low, c("tf", "regulator", "from", "source"), 1L)
-    i_to   <- .match_priority_col(hdr.low, c("target", "to", "gene"), 2L)
-    i_w    <- .match_priority_col(hdr.low, c("importance_x_rho", "importance", "weight", "score"), 3L)
+    i_from <- require_schema_col(c("tf", "regulator", "from", "source"), "from", tool)
+    i_to   <- require_schema_col(c("target", "to", "gene"), "to", tool)
+    i_w    <- require_schema_col(c("importance_x_rho", "importance", "weight", "score"), "weight", tool)
   } else if (tool == "celloracle") {
-    i_from <- .match_priority_col(hdr.low, c("source", "tf", "regulator", "from"), 1L)
-    i_to   <- .match_priority_col(hdr.low, c("target", "gene", "to"), 2L)
-    i_w    <- .match_priority_col(hdr.low, c("coef_mean", "weight", "score", "coef_abs"), 3L)
+    i_from <- require_schema_col(c("source", "tf", "regulator", "from"), "from", tool)
+    i_to   <- require_schema_col(c("target", "gene", "to"), "to", tool)
+    i_w    <- require_schema_col(c("coef_mean", "weight", "score", "coef_abs"), "weight", tool)
   } else if (tool == "scenicplus") {
-    i_from <- .match_priority_col(hdr.low, c("tf", "regulator", "source", "from"), 1L)
-    i_to   <- .match_priority_col(hdr.low, c("gene", "target", "to"), 2L)
-    i_w    <- .match_priority_col(hdr.low, c("importance_x_rho", "rho", "tf2g_importance", "importance", "weight", "score"), 3L)
+    i_from <- require_schema_col(c("tf", "regulator", "source", "from"), "from", tool)
+    i_to   <- require_schema_col(c("gene", "target", "to"), "to", tool)
+    i_w    <- require_schema_col(c("importance_x_rho", "rho", "tf2g_importance", "importance", "weight", "score"), "weight", tool)
   } else if (tool == "linger") {
-    i_from <- .match_priority_col(hdr.low, c("tf", "regulator", "source", "from"), 1L)
-    i_to   <- .match_priority_col(hdr.low, c("target", "gene", "to"), 2L)
-    i_w    <- .match_priority_col(hdr.low, c("score", "weight", "importance", "value"), 3L)
+    i_from <- require_schema_col(c("tf", "regulator", "source", "from"), "from", tool)
+    i_to   <- require_schema_col(c("target", "gene", "to"), "to", tool)
+    i_w    <- require_schema_col(c("score", "weight", "importance", "value"), "weight", tool)
   } else {
     i_from <- .match_priority_col(hdr.low, c("from", "source", "tf", "regulator", "gene1"), 1L)
     i_to   <- .match_priority_col(hdr.low, c("to", "target", "gene", "gene2"), 2L)
-    # Signed coefficients take precedence over magnitude-only columns when both coexist
     i_w    <- .match_priority_col(
       hdr.low,
       c("importance_x_rho", "coef_mean", "weight", "rho", "tf2g_importance", "importance", "score", "value", "w", "coef_abs"),
@@ -213,6 +234,30 @@ infer_grn_replicates <- function(
     )
   }
   base::list(from = i_from, to = i_to, weight = i_w)
+}
+
+# Attach extra columns safely without overwriting reserved canonical fields from/to/weight (fixes A2)
+.attach_extra_grn_cols <- function(out, df, keep.mask, skip.names, parse.types = FALSE) {
+  reserved <- base::c("from", "to", "weight")
+  id.cols <- base::c(
+    "region_id", "peak", "enhancer", "cell_type", "condition", "donor",
+    "sample", "batch", "tf", "gene", "target", "source", "regulator", "from", "to"
+  )
+  extra.cols <- base::setdiff(base::names(df), skip.names)
+  for (ec in extra.cols) {
+    tgt <- if (ec %in% reserved || ec %in% base::names(out)) base::paste0("raw_", ec) else ec
+    while (tgt %in% base::names(out)) tgt <- base::paste0(tgt, "_")
+    vals <- df[[ec]][keep.mask]
+    if (base::isTRUE(parse.types) && base::is.character(vals)) {
+      if (base::tolower(ec) %in% id.cols) {
+        vals[vals %in% c("", "NA", "NaN")] <- NA_character_
+      } else {
+        vals <- utils::type.convert(vals, as.is = TRUE, na.strings = base::c("", "NA", "NaN"))
+      }
+    }
+    out[[tgt]] <- vals
+  }
+  out
 }
 
 #' Read GRN edge lists from standard 2026-2027 inference tools
@@ -318,8 +363,7 @@ read_grn_edges <- function(
     ep <- .canonical_edge_endpoints(from[keep], to[keep], symmetric)
     out <- tibble::tibble(from = ep$from, to = ep$to, weight = ww[keep])
     if (base::isTRUE(keep.extra)) {
-      extra.cols <- base::setdiff(base::names(df), base::c(f.name, t.name, w.name))
-      for (ec in extra.cols) out[[ec]] <- df[[ec]][keep]
+      out <- .attach_extra_grn_cols(out, df, keep, base::c(f.name, t.name, w.name))
     }
     base::attr(out, "n_dropped_invalid") <- n.dropped
     base::attr(out, "weight_column") <- w.name
@@ -348,8 +392,8 @@ read_grn_edges <- function(
     keep <- base::nzchar(from) & base::nzchar(to) & base::is.finite(ww) & (from != to)
     ep <- .canonical_edge_endpoints(from[keep], to[keep], symmetric)
     out <- tibble::tibble(from = ep$from, to = ep$to, weight = ww[keep])
-    extra.idx <- base::setdiff(base::seq_len(base::ncol(df)), base::c(ci$from, ci$to, ci$weight))
-    for (ei in extra.idx) out[[base::names(df)[ei]]] <- df[[ei]][keep]
+    skip.nms <- base::names(df)[base::unique(base::c(ci$from, ci$to, ci$weight))]
+    out <- .attach_extra_grn_cols(out, df, keep, skip.nms, parse.types = TRUE)
     base::attr(out, "n_dropped_invalid") <- base::sum(!keep)
     base::attr(out, "weight_column") <- base::names(df)[ci$weight]
     return(out)
@@ -368,12 +412,15 @@ read_grn_edges <- function(
 }
 
 #' Multi-omic TF-region-gene GRN reproducibility analysis (SCENIC+ / BEAR-GRN schema)
-#' @description Evaluates reproducibility across replicate multi-omic GRN tables
-#' containing \code{from} (TF), \code{region_id} (regulatory element/enhancer),
-#' \code{to} (target gene), and \code{weight} (plus optional
-#' \code{regulator_region_score} and \code{region_target_score}). Separately
-#' quantifies TF-to-gene, TF-to-region, region-to-gene, and joint TF-region-gene
-#' path reproducibility using \code{\link{noisyr_adjacency}}.
+#' @description Evaluates marginal layer-wise reproducibility across replicate
+#' multi-omic GRN tables containing \code{from} (TF), \code{region_id}
+#' (regulatory element/enhancer), \code{to} (target gene), and \code{weight}
+#' (plus optional \code{regulator_region_score} and \code{region_target_score}).
+#' Drops rows with missing or blank \code{region_id}, \code{from}, \code{to}, or
+#' non-finite scores before scoring, uses collision-safe composite keys for the
+#' triplet path layer, and records explicit weight provenance. Note that each
+#' layer is tested marginally; separate \code{regulator_region_score} and
+#' \code{region_target_score} columns are recommended when available.
 #' @param tables list of \code{>= 2} replicate data.frames (e.g. from
 #' \code{\link{read_grn_edges}(..., keep.extra = TRUE)}) containing \code{from},
 #' \code{to}, \code{region_id}, and \code{weight}
@@ -381,45 +428,62 @@ read_grn_edges <- function(
 #' \code{weight.mode}, \code{similarity.threshold}, \code{null.model}, \code{alpha})
 #' @return A list of class \code{noisyr_multiomic_result} containing
 #' \code{tf_gene}, \code{tf_region}, \code{region_gene}, \code{tf_region_gene},
-#' and a summary \code{tibble}.
+#' \code{n_dropped_invalid}, \code{weight_provenance}, and a summary \code{tibble}.
 #' @seealso \code{\link{read_grn_edges}}, \code{\link{noisyr_adjacency}}
 #' @export
 noisyr_adjacency_multiomic <- function(tables, ...) {
   if (!base::is.list(tables) || base::length(tables) < 2L) {
     base::stop("tables must be a list of at least 2 multi-omic GRN data.frames")
   }
+  n.dropped <- base::integer(base::length(tables))
+  clean.tables <- base::vector("list", base::length(tables))
+  has.rr <- TRUE
+  has.rt <- TRUE
   for (i in base::seq_along(tables)) {
     tb <- tables[[i]]
     if (!base::is.data.frame(tb) || !base::all(c("from", "to", "region_id", "weight") %in% base::names(tb))) {
       base::stop("Each multi-omic table must contain columns 'from', 'to', 'region_id', and 'weight'")
     }
+    f.v <- base::as.character(tb$from)
+    t.v <- base::as.character(tb$to)
+    r.v <- base::as.character(tb$region_id)
+    w.v <- base::suppressWarnings(base::as.numeric(tb$weight))
+    ok <- !base::is.na(f.v) & !base::is.na(t.v) & !base::is.na(r.v) &
+      base::nzchar(base::trimws(f.v)) & base::nzchar(base::trimws(t.v)) & base::nzchar(base::trimws(r.v)) &
+      base::is.finite(w.v)
+    n.dropped[i] <- base::sum(!ok)
+    clean.tables[[i]] <- tb[ok, , drop = FALSE]
+    if (!("regulator_region_score" %in% base::names(tb))) has.rr <- FALSE
+    if (!("region_target_score" %in% base::names(tb))) has.rt <- FALSE
   }
   run_layer <- function(el.list) {
     noisyr_adjacency(el.list, symmetric = FALSE, ...)
   }
   # 1. TF -> gene
-  tf.gene.el <- base::lapply(tables, function(tb) tibble::tibble(from = tb$from, to = tb$to, weight = tb$weight))
+  tf.gene.el <- base::lapply(clean.tables, function(tb) {
+    tibble::tibble(from = base::as.character(tb$from), to = base::as.character(tb$to), weight = base::as.numeric(tb$weight))
+  })
   res.tf.gene <- run_layer(tf.gene.el)
 
   # 2. TF -> region
-  tf.reg.el <- base::lapply(tables, function(tb) {
+  tf.reg.el <- base::lapply(clean.tables, function(tb) {
     w <- if ("regulator_region_score" %in% base::names(tb)) base::as.numeric(tb$regulator_region_score) else base::as.numeric(tb$weight)
-    tibble::tibble(from = tb$from, to = base::as.character(tb$region_id), weight = w)
+    tibble::tibble(from = base::as.character(tb$from), to = base::as.character(tb$region_id), weight = w)
   })
   res.tf.reg <- run_layer(tf.reg.el)
 
   # 3. Region -> gene
-  reg.gene.el <- base::lapply(tables, function(tb) {
+  reg.gene.el <- base::lapply(clean.tables, function(tb) {
     w <- if ("region_target_score" %in% base::names(tb)) base::as.numeric(tb$region_target_score) else base::as.numeric(tb$weight)
-    tibble::tibble(from = base::as.character(tb$region_id), to = tb$to, weight = w)
+    tibble::tibble(from = base::as.character(tb$region_id), to = base::as.character(tb$to), weight = w)
   })
   res.reg.gene <- run_layer(reg.gene.el)
 
-  # 4. Complete TF -> region -> gene triplet path
-  path.el <- base::lapply(tables, function(tb) {
+  # 4. Complete TF -> region -> gene triplet path using collision-safe unit separator
+  path.el <- base::lapply(clean.tables, function(tb) {
     tibble::tibble(
-      from = base::paste(tb$from, tb$region_id, sep = "::"),
-      to = tb$to,
+      from = base::paste(base::as.character(tb$from), base::as.character(tb$region_id), sep = "\x1f"),
+      to = base::as.character(tb$to),
       weight = base::as.numeric(tb$weight)
     )
   })
@@ -430,13 +494,24 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
     status = c(res.tf.gene$status, res.tf.reg$status, res.reg.gene$status, res.path$status),
     n_edges = c(res.tf.gene$n.edges, res.tf.reg$n.edges, res.reg.gene$n.edges, res.path$n.edges),
     global_p_value = c(res.tf.gene$global.p.value, res.tf.reg$global.p.value,
-                       res.reg.gene$global.p.value, res.path$global.p.value)
+                       res.reg.gene$global.p.value, res.path$global.p.value),
+    weight_source = c(
+      "weight",
+      if (has.rr) "regulator_region_score" else "inherited_weight",
+      if (has.rt) "region_target_score" else "inherited_weight",
+      "weight"
+    )
   )
   out <- base::list(
     tf_gene = res.tf.gene,
     tf_region = res.tf.reg,
     region_gene = res.reg.gene,
     tf_region_gene = res.path,
+    n_dropped_invalid = n.dropped,
+    weight_provenance = base::list(
+      tf_region = if (has.rr) "explicit" else "inherited_from_weight",
+      region_gene = if (has.rt) "explicit" else "inherited_from_weight"
+    ),
     summary = summary.tbl
   )
   base::class(out) <- "noisyr_multiomic_result"
@@ -446,11 +521,14 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
 #' Create a column-block edge stream over a dense adjacency matrix
 #' @description Wraps a numeric adjacency matrix into a zero-copy chunk iterator
 #' compatible with \code{\link{prepare_adjacency_edges_streaming}} and
-#' \code{\link{noisyr_adjacency_streaming}}.
+#' \code{\link{noisyr_adjacency_streaming}}. Uses distinct \code{R}/\code{C}
+#' axis IDs for unnamed rectangular matrices and handles forced
+#' \code{symmetric = TRUE} consistently with \code{\link{prepare_adjacency_edges}}.
 #' @param mat numeric adjacency matrix (square or rectangular)
 #' @param symmetric logical; if \code{TRUE}, emit canonical undirected upper-triangle
 #' entries only (if \code{NULL}, inferred via symmetry check)
 #' @param block.cols number of target columns emitted per chunk; default 250
+#' @param exclude.self logical; exclude self-loop entries; default \code{TRUE}
 #' @return A function \code{function(callback)} that invokes
 #' \code{callback(from, to, weight)} for each column block.
 #' @seealso \code{\link{prepare_adjacency_edges_streaming}},
@@ -464,7 +542,7 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
 #' n_edges <- 0L
 #' st(function(from, to, weight) n_edges <<- n_edges + length(weight))
 #' n_edges
-stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L) {
+stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L, exclude.self = TRUE) {
   if (!base::is.matrix(mat)) {
     base::stop("mat must be a numeric matrix")
   }
@@ -472,15 +550,21 @@ stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L) {
   if (base::is.null(symmetric)) {
     symmetric <- .is_symmetric_adj(mat)
   }
-  if (base::isTRUE(symmetric) && base::nrow(mat) != base::ncol(mat)) {
-    base::stop("symmetric = TRUE requires a square matrix")
+  if (base::isTRUE(symmetric)) {
+    if (base::nrow(mat) != base::ncol(mat)) {
+      base::stop("symmetric = TRUE requires a square matrix")
+    }
+    mat <- .align_symmetric_matrix_axes(mat, label = "mat")
   }
   block.cols <- base::max(1L, base::as.integer(block.cols))
   nr <- base::nrow(mat)
   nc <- base::ncol(mat)
   has.names <- !base::is.null(base::rownames(mat)) && !base::is.null(base::colnames(mat))
-  rn <- if (!base::is.null(base::rownames(mat))) base::rownames(mat) else base::as.character(base::seq_len(nr))
-  cn <- if (!base::is.null(base::colnames(mat))) base::colnames(mat) else base::as.character(base::seq_len(nc))
+  ax <- .matrix_axis_ids(nr, nc, base::rownames(mat), base::colnames(mat))
+  rn <- ax$from
+  cn <- ax$to
+  is.nat.sym <- base::isTRUE(symmetric) && .is_symmetric_adj(mat)
+  excl.self <- base::isTRUE(exclude.self)
   force(symmetric)
 
   function(callback) {
@@ -494,7 +578,14 @@ stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L) {
       cj <- base::rep(cols, each = nr)
       ww <- base::as.numeric(sub)
       if (symmetric) {
-        keep <- ri < cj
+        if (is.nat.sym) {
+          keep <- if (excl.self) (ri < cj) else (ri <= cj)
+        } else {
+          # Emit both triangles so forced symmetric deduplication matches prepare_adjacency_edges
+          keep <- if (excl.self) (ri != cj) else base::rep(TRUE, base::length(ww))
+        }
+      } else if (!excl.self) {
+        keep <- base::rep(TRUE, base::length(ww))
       } else if (has.names) {
         keep <- rn[ri] != cn[cj]
       } else if (nr == nc) {
@@ -575,16 +666,54 @@ stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L) {
   }
 }
 
+# Merge pre-deduplicated (keys, mag, sign, weights) chunks associatively with
+# order-invariant equal-magnitude opposite-sign conflict resolution (fixes G10)
+.merge_dedup_edges <- function(keys, mag, sign, weights, weight.mode) {
+  if (base::length(keys) == 0L || !base::anyDuplicated(keys)) {
+    return(base::list(keys = keys, mag = mag, sign = sign, weights = weights))
+  }
+  o <- base::order(keys, -mag)
+  k.s <- keys[o]; m.s <- mag[o]; g.s <- sign[o]; w.s <- weights[o]
+  n.all <- base::length(k.s)
+  is.first <- base::c(TRUE, k.s[-1L] != k.s[-n.all])
+  first.idx <- base::which(is.first)
+  out.k <- k.s[first.idx]; out.m <- m.s[first.idx]
+  out.g <- g.s[first.idx]; out.w <- w.s[first.idx]
+  next.end <- base::c(first.idx[-1L] - 1L, n.all)
+  multi <- base::which(next.end > first.idx)
+  if (base::length(multi) > 0L) {
+    i0.v <- first.idx[multi]
+    multi <- multi[(m.s[i0.v] > 0) & (m.s[i0.v + 1L] == m.s[i0.v])]
+  }
+  if (base::length(multi) > 0L) {
+    for (gi in multi) {
+      i0 <- first.idx[gi]; i1 <- next.end[gi]
+      top.m <- m.s[i0]
+      if (top.m <= 0) next
+      at.max <- (m.s[i0:i1] == top.m)
+      if (base::sum(at.max) >= 2L) {
+        sg.max <- g.s[(i0:i1)[at.max]]
+        if (base::any(sg.max == 0L) || (base::any(sg.max > 0L) && base::any(sg.max < 0L))) {
+          out.g[gi] <- 0L
+          out.w[gi] <- if (base::identical(weight.mode, "signed")) 0 else top.m
+        }
+      }
+    }
+  }
+  base::list(keys = out.k, mag = out.m, sign = out.g, weights = out.w)
+}
+
 #' Streaming tie-aware preparation of replicate GRN edge scores
 #' @description Bounded-memory alternative to \code{\link{prepare_adjacency_edges}}
 #' for very large networks (e.g. 20k x 20k genes, 40M-400M edges). Uses canonical
 #' undirected edge endpoints, tracks exact boundary-tie multiplicity without
-#' cross-chunk duplicate inflation for buffered edges, estimates the candidate
-#' TF-by-target universe consistently with in-memory edge lists (or validates
-#' an explicit \code{n.total} / \code{\link{grn_universe}}), skips reservoir
-#' sketching when \code{two.pass = FALSE}, and matches in-memory top-set overlap
-#' curves, \eqn{K}, consensus rankings, and annotations when both paths share the
-#' same universe and \code{top.m}.
+#' cross-chunk duplicate inflation for buffered edges, validates endpoints against
+#' an explicit \code{\link{grn_universe}}, skips reservoir sketching when
+#' \code{two.pass = FALSE}, and records explicit censoring provenance
+#' (\code{censoring.mode}: \code{"none"}, \code{"top_m"}, or
+#' \code{"two_pass_recovered"}). Note that \code{two.pass = TRUE} recovers
+#' tail weights and signs below \code{top.m} for union edges, whereas
+#' \code{two.pass = FALSE} treats ranks beyond \code{top.m} as censored.
 #' @param sources list of \code{>= 2} replicate sources (chunk-iterator functions
 #' or CSV/TSV/gz/Parquet file paths)
 #' @param top.m positive integer number of top active edges retained per
@@ -597,15 +726,15 @@ stream_dense_blocks <- function(mat, symmetric = NULL, block.cols = 250L) {
 #' @param two.pass logical; if \code{TRUE}, performs a second pass to score tail
 #' edges below a replicate's \code{top.m}; default \code{FALSE}
 #' @param chunk.rows lines/rows per chunk for file/Parquet sources; default \code{200000L}
+#' @param seed optional integer seed for reservoir sampling when \code{two.pass = TRUE}
 #' @param weight.mode weight ranking and sign handling: \code{"magnitude"}
 #' (default), \code{"signed"}, or \code{"positive"}
 #' @param tool optional external tool schema passed to \code{\link{read_grn_edges}}
 #' for file paths; default \code{"auto"}
-#' @param seed optional integer seed for reservoir sampling when \code{two.pass = TRUE}
 #' @param deduplicate duplicate-handling mode across stream chunks: \code{"buffer"}
 #' (default bounded-memory contract assuming unique edges per stream while still
 #' deduplicating edges inside or at the top-\code{top.m} buffer) or \code{"exact"}
-#' (maintains exact per-replicate cross-chunk deduplication for moderate streams)
+#' (fast vectorized per-replicate cross-chunk deduplication for moderate streams)
 #' @return A \code{noisyr_adjacency_edges} object.
 #' @seealso \code{\link{stream_dense_blocks}}, \code{\link{read_grn_edges}},
 #' \code{\link{noisyr_adjacency_streaming}}
@@ -618,9 +747,9 @@ prepare_adjacency_edges_streaming <- function(
   sketch.size = 10000L,
   two.pass = FALSE,
   chunk.rows = 200000L,
+  seed = NULL,
   weight.mode = c("magnitude", "signed", "positive"),
   tool = "auto",
-  seed = NULL,
   deduplicate = c("buffer", "exact")
 ) {
   weight.mode <- base::match.arg(weight.mode)
@@ -629,11 +758,15 @@ prepare_adjacency_edges_streaming <- function(
     base::stop("sources must be a list of at least 2 stream functions or file paths")
   }
   universe.obj <- NULL
+  scalar.n.supplied <- FALSE
   if (base::inherits(n.total, "noisyr_grn_universe")) {
     universe.obj <- n.total
     n.total <- universe.obj$n.total
     symmetric <- universe.obj$symmetric
+  } else if (!base::is.null(n.total)) {
+    scalar.n.supplied <- TRUE
   }
+  exclude.self <- if (!base::is.null(universe.obj)) base::isTRUE(universe.obj$exclude.self) else TRUE
   if (!base::is.null(n.total)) {
     n.total <- base::as.double(n.total)
     if (!base::is.finite(n.total) || n.total < 2) {
@@ -645,7 +778,7 @@ prepare_adjacency_edges_streaming <- function(
     base::stop("top.m must be an integer >= 2")
   }
   top.m <- base::as.integer(base::min(base::round(top.m.d), .Machine$integer.max))
-  buf.limit <- 2 * base::as.double(top.m) # double arithmetic prevents 2L * 2^30 overflow (fixes G15)
+  buf.limit <- 2 * base::as.double(top.m)
   sketch.size <- base::max(100L, base::as.integer(sketch.size))
   use.reservoir <- base::isTRUE(two.pass)
 
@@ -680,7 +813,6 @@ prepare_adjacency_edges_streaming <- function(
   rep.n.active <- base::numeric(n.rep)
   rep.n.below <- base::numeric(n.rep)
 
-  # Track observed unique regulator/target vertex sets in O(|V|) RAM for consistent Cartesian universe (fixes G11)
   seen.from.env <- base::new.env(hash = TRUE, parent = base::emptyenv())
   seen.to.env <- base::new.env(hash = TRUE, parent = base::emptyenv())
   n.passes <- base::integer(n.rep)
@@ -698,7 +830,12 @@ prepare_adjacency_edges_streaming <- function(
     n.below <- 0
     res.w <- if (use.reservoir) base::numeric(sketch.size) else base::numeric(0)
     res.fill <- 0L
-    exact.map <- if (deduplicate == "exact") base::new.env(hash = TRUE, parent = base::emptyenv()) else NULL
+    ex.k.chunks <- base::list()
+    ex.m.chunks <- base::list()
+    ex.s.chunks <- base::list()
+    ex.w.chunks <- base::list()
+    ex.buf.n <- 0L
+    ex.new.n <- 0L
 
     add_to_reservoir <- function(vals) {
       if (!use.reservoir) {
@@ -730,13 +867,11 @@ prepare_adjacency_edges_streaming <- function(
       nb <- base::length(buf.m)
       if (nb == 0L) return(base::invisible(NULL))
       if (base::anyDuplicated(buf.k)) {
-        o <- base::order(buf.m, decreasing = TRUE)
-        buf.k <<- buf.k[o]; buf.m <<- buf.m[o]; buf.s <<- buf.s[o]
-        u <- !base::duplicated(buf.k)
-        n.dup <- nb - base::sum(u)
+        md <- .merge_dedup_edges(buf.k, buf.m, buf.s, buf.m, weight.mode)
+        n.dup <- nb - base::length(md$keys)
         n.seen <<- base::max(0, n.seen - n.dup)
         n.active <<- base::max(0, n.active - n.dup)
-        buf.k <<- buf.k[u]; buf.m <<- buf.m[u]; buf.s <<- buf.s[u]
+        buf.k <<- md$keys; buf.m <<- md$mag; buf.s <<- md$sign
         nb <- base::length(buf.m)
       }
       if (nb > top.m && (force || base::as.double(nb) > buf.limit)) {
@@ -784,28 +919,40 @@ prepare_adjacency_edges_streaming <- function(
       t.v <- base::as.character(to)
       w.raw <- base::as.numeric(weight)
       valid <- !base::is.na(f.v) & !base::is.na(t.v) & base::nzchar(f.v) & base::nzchar(t.v) &
-        base::is.finite(w.raw) & (f.v != t.v)
+        base::is.finite(w.raw)
+      if (exclude.self) valid <- valid & (f.v != t.v)
       if (!base::any(valid)) return(base::invisible(NULL))
       ep <- .canonical_edge_endpoints(f.v[valid], t.v[valid], symmetric)
+      .validate_endpoints_in_universe(ep$from, ep$to, universe.obj)
       f.v <- ep$from; t.v <- ep$to; w.raw <- w.raw[valid]
 
-      # Record distinct endpoint vertices (O(|V|) RAM)
       for (u in base::unique(f.v)) seen.from.env[[u]] <- TRUE
       for (u in base::unique(t.v)) seen.to.env[[u]] <- TRUE
 
       if (deduplicate == "exact") {
-        # Exact cross-chunk deduplication keeping max ranking magnitude per unique key
         kk <- base::paste(f.v, t.v, sep = "\r")
         dd <- .dedup_edges_by_magnitude(kk, w.raw, weight.mode)
-        for (ii in base::seq_along(dd$keys)) {
-          k.i <- dd$keys[ii]
-          m.i <- dd$mag[ii]
-          prev <- exact.map[[k.i]]
-          if (base::is.null(prev)) {
-            exact.map[[k.i]] <- base::c(m.i, dd$sign[ii])
-          } else if (m.i > prev[1L]) {
-            exact.map[[k.i]] <- base::c(m.i, dd$sign[ii])
-          }
+        idx.c <- base::length(ex.k.chunks) + 1L
+        ex.k.chunks[[idx.c]] <<- dd$keys
+        ex.m.chunks[[idx.c]] <<- dd$mag
+        ex.s.chunks[[idx.c]] <<- dd$sign
+        ex.w.chunks[[idx.c]] <<- dd$weights
+        ex.buf.n <<- ex.buf.n + base::length(dd$keys)
+        ex.new.n <<- ex.new.n + base::length(dd$keys)
+        if (idx.c >= 16L || ex.new.n >= 1000000L) {
+          mg <- .merge_dedup_edges(
+            base::unlist(ex.k.chunks, use.names = FALSE),
+            base::unlist(ex.m.chunks, use.names = FALSE),
+            base::unlist(ex.s.chunks, use.names = FALSE),
+            base::unlist(ex.w.chunks, use.names = FALSE),
+            weight.mode
+          )
+          ex.k.chunks <<- base::list(mg$keys)
+          ex.m.chunks <<- base::list(mg$mag)
+          ex.s.chunks <<- base::list(mg$sign)
+          ex.w.chunks <<- base::list(mg$weights)
+          ex.buf.n <<- base::length(mg$keys)
+          ex.new.n <<- 0L
         }
         return(base::invisible(NULL))
       }
@@ -818,7 +965,6 @@ prepare_adjacency_edges_streaming <- function(
       kk <- base::paste(f.v, t.v, sep = "\r")
 
       if (has.floor) {
-        # Check whether incoming edges at/above floor duplicate existing buffer or floor keys (fixes G10!)
         at.fl <- mm == floor.w
         if (base::any(at.fl)) {
           dup.fl <- (kk[at.fl] %in% buf.k) | (kk[at.fl] %in% evicted.floor.keys)
@@ -855,14 +1001,17 @@ prepare_adjacency_edges_streaming <- function(
     })
 
     if (deduplicate == "exact") {
-      all.k <- base::ls(exact.map, all.names = TRUE)
-      n.seen <- base::length(all.k)
-      if (n.seen > 0L) {
-        vals <- base::unlist(base::mget(all.k, envir = exact.map), use.names = FALSE)
-        all.m <- vals[base::seq.int(1L, base::length(vals), by = 2L)]
-        all.s <- base::as.integer(vals[base::seq.int(2L, base::length(vals), by = 2L)])
-        act <- all.m > 0
-        buf.k <- all.k[act]; buf.m <- all.m[act]; buf.s <- all.s[act]
+      if (base::length(ex.k.chunks) > 0L) {
+        mg <- .merge_dedup_edges(
+          base::unlist(ex.k.chunks, use.names = FALSE),
+          base::unlist(ex.m.chunks, use.names = FALSE),
+          base::unlist(ex.s.chunks, use.names = FALSE),
+          base::unlist(ex.w.chunks, use.names = FALSE),
+          weight.mode
+        )
+        n.seen <- base::length(mg$keys)
+        act <- mg$mag > 0
+        buf.k <- mg$keys[act]; buf.m <- mg$mag[act]; buf.s <- mg$sign[act]
         n.active <- base::length(buf.m)
         prune_buffer(force = TRUE)
       }
@@ -870,7 +1019,7 @@ prepare_adjacency_edges_streaming <- function(
       prune_buffer(force = TRUE)
     }
 
-    o <- base::order(buf.m, decreasing = TRUE)
+    o <- base::order(-buf.m, buf.k)
     rep.top.keys[[r]] <- buf.k[o]
     rep.top.mag[[r]] <- buf.m[o]
     rep.top.sgn[[r]] <- buf.s[o]
@@ -882,7 +1031,6 @@ prepare_adjacency_edges_streaming <- function(
     rep.n.below[r] <- n.below
   }
 
-  # Consistent Cartesian universe estimation matching in-memory edge lists (fixes G11!)
   all.from <- base::ls(seen.from.env, all.names = TRUE)
   all.to <- base::ls(seen.to.env, all.names = TRUE)
   univ <- universe.obj
@@ -891,19 +1039,20 @@ prepare_adjacency_edges_streaming <- function(
       n <- 2
     } else if (symmetric) {
       g <- base::length(base::union(all.from, all.to))
-      n <- base::max(2, base::as.double(g) * (g - 1) / 2, base::max(rep.n.seen))
-      if (base::is.null(univ)) univ <- grn_universe(base::union(all.from, all.to), symmetric = TRUE, n.total = n)
+      n <- base::max(2, if (exclude.self) base::as.double(g) * (g - 1) / 2 else base::as.double(g) * (g + 1) / 2, base::max(rep.n.seen))
+      if (base::is.null(univ)) univ <- grn_universe(base::union(all.from, all.to), symmetric = TRUE, exclude.self = exclude.self, n.total = n)
     } else {
-      n.self <- base::length(base::intersect(all.from, all.to))
+      n.self <- if (exclude.self) base::length(base::intersect(all.from, all.to)) else 0L
       n.cart <- base::as.double(base::length(all.from)) * base::length(all.to) - n.self
       n <- base::max(2, n.cart, base::max(rep.n.seen))
-      if (base::is.null(univ)) univ <- grn_universe(all.from, all.to, symmetric = FALSE, n.total = n)
+      if (base::is.null(univ)) univ <- grn_universe(all.from, all.to, symmetric = FALSE, exclude.self = exclude.self, n.total = n)
     }
   } else {
     if (n.total < base::max(rep.n.active)) {
       base::stop("Supplied n.total (", n.total, ") is smaller than maximum observed active edge count (", base::max(rep.n.active), ")")
     }
     n <- n.total
+    if (scalar.n.supplied) univ <- NULL
   }
 
   union.keys <- base::unique(base::unlist(rep.top.keys, use.names = FALSE))
@@ -960,7 +1109,8 @@ prepare_adjacency_edges_streaming <- function(
         t.v <- base::as.character(to)
         w.raw <- base::as.numeric(weight)
         valid <- !base::is.na(f.v) & !base::is.na(t.v) & base::nzchar(f.v) & base::nzchar(t.v) &
-          base::is.finite(w.raw) & (f.v != t.v)
+          base::is.finite(w.raw)
+        if (exclude.self) valid <- valid & (f.v != t.v)
         if (!base::any(valid)) return(base::invisible(NULL))
         ep <- .canonical_edge_endpoints(f.v[valid], t.v[valid], symmetric)
         kk <- base::paste(ep$from, ep$to, sep = "\r")
@@ -973,10 +1123,15 @@ prepare_adjacency_edges_streaming <- function(
           if (base::any(act)) {
             idx.m <- idx.m[act]; mm <- dd$mag[act]; sg <- dd$sign[act]
             old <- miss.m[idx.m]
+            old.s <- miss.s[idx.m]
             upd <- base::is.na(old) | (mm > old)
             if (base::any(upd)) {
               miss.m[idx.m[upd]] <<- mm[upd]
               miss.s[idx.m[upd]] <<- sg[upd]
+            }
+            tie.opp <- !base::is.na(old) & (mm == old) & (old.s != sg)
+            if (base::any(tie.opp)) {
+              miss.s[idx.m[tie.opp]] <<- 0L
             }
           }
         }
@@ -1013,13 +1168,15 @@ prepare_adjacency_edges_streaming <- function(
     )
     edge.table <- tibble::tibble(from = ep$from, to = ep$to)
   }
-  cons <- .compute_consensus(X, signs, weight.mode)
+  cons <- .compute_consensus(X, signs, weight.mode, edge.table)
+  cens.mode <- if (base::isTRUE(two.pass)) "two_pass_recovered" else if (is.truncated) "top_m" else "none"
 
   res <- base::list(
     X = X, ranks = ranks, signs = signs, active.counts = rep.n.active,
     kept = base::seq_len(n.kept), idx = NULL, n = n, n.rep = n.rep,
     top.m = top.m.eff, is.truncated = is.truncated,
-    top.weights = top.weights, symmetric = symmetric,
+    censoring.mode = cens.mode,
+    top.weights = top.weights, symmetric = symmetric, exclude.self = exclude.self,
     weight.mode = weight.mode, dims = NULL, rownames = NULL, colnames = NULL,
     input.type = "streaming", edge.table = edge.table, edge.keys = union.keys,
     universe = univ, n.passes = n.passes, deduplicate = deduplicate,
@@ -1068,41 +1225,66 @@ noisyr_adjacency_streaming <- function(
   null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE,
+  seed = NULL,
   weight.mode = c("magnitude", "signed", "positive"),
-  z.min = 3.0,
+  z.min = 0,
   alpha = 0.05,
-  null.model = c("exchangeable", "within_target", "within_regulator", "degree_preserving"),
+  null.model = c("exchangeable", "within_target", "within_regulator", "degree_preserving", "expected_degree"),
+  calibration = c("exact", "joint", "permutation"),
+  n.perm = 199L,
   selection.rule = c("shell", "lcb"),
   min.sign.agreement = 0.6,
   tool = "auto",
-  seed = NULL,
-  deduplicate = c("buffer", "exact")
+  deduplicate = c("buffer", "exact"),
+  allow.unresolved.sign = FALSE,
+  tie.policy = c("exclude", "include", "break")
 ) {
   weight.mode <- base::match.arg(weight.mode)
   null.model <- base::match.arg(null.model)
+  calibration <- base::match.arg(calibration)
   selection.rule <- base::match.arg(selection.rule)
   deduplicate <- base::match.arg(deduplicate)
+  tie.policy <- base::match.arg(tie.policy)
   if (base::identical(weight.mode, "signed") && similarity.measure != "topset") {
     base::stop("weight.mode = 'signed' is supported only with similarity.measure = 'topset'")
   }
-  cur.top.m <- base::as.integer(top.m)
+  top.m.d <- base::as.double(top.m)
+  if (!base::is.finite(top.m.d) || top.m.d < 2 || base::abs(top.m.d - base::round(top.m.d)) > 1e-8) {
+    base::stop("top.m must be an integer >= 2")
+  }
+  cur.top.m <- base::as.integer(base::min(base::round(top.m.d), .Machine$integer.max))
   c.factor <- 2^base::as.double(delta)
   total.passes <- base::integer(base::length(sources))
 
   repeat {
     edges <- prepare_adjacency_edges_streaming(
       sources, top.m = cur.top.m, symmetric = symmetric, n.total = n.total,
-      sketch.size = sketch.size, two.pass = two.pass,
-      weight.mode = weight.mode, tool = tool, seed = seed,
-      deduplicate = deduplicate
+      sketch.size = sketch.size, two.pass = two.pass, seed = seed,
+      weight.mode = weight.mode, tool = tool, deduplicate = deduplicate
     )
     total.passes <- total.passes + edges$n.passes
     X <- edges$X
     if (similarity.measure == "topset") {
+      cb.perm <- if (null.model == "degree_preserving") base::max(199L, base::as.integer(n.perm)) else base::as.integer(n.perm)
+      cb.seed <- if (!base::is.null(seed)) seed else 1L
       curves <- calculate_edge_topset(
         edges, delta = delta, null.adjust = null.adjust,
-        sign.aware = (weight.mode == "signed"), null.model = null.model
+        sign.aware = (weight.mode == "signed"), null.model = null.model,
+        n.perm = cb.perm, seed = cb.seed
       )
+      if (!base::isTRUE(curves$all.empty) && (calibration %in% c("joint", "permutation") || null.model == "degree_preserving")) {
+        cal.null <- .calibrate_topset_null(
+          edges, curves, delta = delta, sign.aware = (weight.mode == "signed"),
+          null.adjust = null.adjust, null.model = null.model, n.perm = n.perm, seed = seed
+        )
+        curves$calibration_method <- calibration
+        curves$calibration_null <- cal.null
+        if (!base::is.null(cal.null)) {
+          curves$global_p_value <- if (calibration == "permutation") cal.null$perm_p_value else cal.null$joint_p_value
+        }
+      } else {
+        curves$calibration_method <- "exact"
+      }
       summ <- base::list(
         expression.matrix = curves$expression.matrix,
         expression.levels = curves$expression.levels,
@@ -1139,7 +1321,8 @@ noisyr_adjacency_streaming <- function(
     out <- base::suppressWarnings(adjacency_edges_from_curves(
       curves, edges, similarity.threshold = similarity.threshold,
       full.adj = full.adj, z.min = z.min, alpha = alpha,
-      selection.rule = selection.rule, min.sign.agreement = min.sign.agreement
+      selection.rule = selection.rule, min.sign.agreement = min.sign.agreement,
+      allow.unresolved.sign = allow.unresolved.sign, tie.policy = tie.policy
     ))
 
     max.active <- if (!base::is.null(edges$active.counts)) base::max(edges$active.counts) else base::nrow(X)
@@ -1148,9 +1331,10 @@ noisyr_adjacency_streaming <- function(
     } else {
       edges$top.m / 2
     }
+    empty.trunc <- (similarity.measure == "topset") && base::isTRUE(curves$all.empty) && (max.active >= 2)
     if (!base::isTRUE(adaptive) || !base::isTRUE(edges$is.truncated) ||
         edges$top.m >= edges$n || edges$top.m >= max.active ||
-        base::max(out$n.ge) == 0 || base::max(out$n.ge) <= safe.bound) {
+        (!empty.trunc && (base::max(out$n.ge) == 0 || base::max(out$n.ge) <= safe.bound))) {
       break
     }
     cur.top.m <- base::as.integer(base::min(4 * base::as.double(edges$top.m), edges$n, .Machine$integer.max))
@@ -1179,7 +1363,12 @@ noisyr_adjacency_streaming <- function(
         null.adjust = null.adjust,
         z.min = z.min, alpha = alpha,
         null.model = null.model,
+        calibration = calibration,
+        n.perm = n.perm,
         selection.rule = selection.rule,
+        min.sign.agreement = min.sign.agreement,
+        allow.unresolved.sign = base::isTRUE(allow.unresolved.sign),
+        tie.policy = tie.policy,
         symmetric = edges$symmetric,
         streaming = TRUE
       )
@@ -1243,8 +1432,8 @@ noisyr_adjacency_streaming <- function(
 #' \code{regulator}, \code{mean_similarity}, \code{min_similarity},
 #' \code{max_similarity}, \code{n_active_replicates}, \code{n_valid_pairs},
 #' \code{mean_nonzero_targets}, \code{mean_abs_weight_sum}, \code{p_value},
-#' \code{q_value}, \code{n_null_pairs}, \code{min_attainable_p},
-#' \code{calibration_status}, and \code{reproducible}.
+#' \code{q_value}, \code{n_null_pairs}, \code{mc_min_p}, \code{exact_min_p},
+#' \code{min_attainable_p}, \code{calibration_status}, and \code{reproducible}.
 #' @seealso \code{\link{noisyr_adjacency}}, \code{\link{infer_grn_replicates}}
 #' @export
 #' @examples
@@ -1312,7 +1501,6 @@ calculate_regulator_reproducibility <- function(
   block.size <- base::max(16L, base::as.integer(block.size))
   max.null.regs <- base::max(10L, base::as.integer(max.null.regs))
 
-  # Identify self-edge target column per regulator (dropped, NEVER zero-filled; fixes R2)
   self.col <- base::rep(NA_integer_, nr)
   if (base::isTRUE(exclude.self)) {
     if (!base::is.null(ref.rn) && !base::is.null(ref.cn)) {
@@ -1322,21 +1510,24 @@ calculate_regulator_reproducibility <- function(
     }
   }
   n.elig.vec <- base::as.integer(nc - base::as.integer(!base::is.na(self.col)))
+  n.non.self <- base::rep(nr, nc)
+  if (base::isTRUE(exclude.self) && base::any(!base::is.na(self.col))) {
+    sc.valid <- self.col[!base::is.na(self.col)]
+    n.non.self[sc.valid] <- n.non.self[sc.valid] - 1L
+  }
 
-  # Canonicalise all sparse classes (dsCMatrix, dgTMatrix, etc.) to general dgCMatrix (fixes R3)
-  # and store transposed matrices (nc x nr) with identical non-finite -> 0 policy.
   is.sparse <- base::all(base::vapply(adj.list, base::inherits, base::logical(1), "sparseMatrix")) &&
     base::requireNamespace("Matrix", quietly = TRUE)
   t.mats <- base::vector("list", n.rep)
   target.base <- base::vector("list", n.rep)
   mean.nz <- base::numeric(nr)
   mean.wsum <- base::numeric(nr)
+  tot.nnz.per.t <- base::numeric(nc)
 
   for (r in base::seq_len(n.rep)) {
     mr <- adj.list[[r]]
     if (is.sparse) {
       mr.c <- base::suppressWarnings(.canonicalize_sparse_dgC(mr, na.policy = "zero"))
-      # Zero out self coordinates directly on sparse copy so sparse sufficient stats exclude self
       if (base::isTRUE(exclude.self) && base::any(!base::is.na(self.col))) {
         si <- base::which(!base::is.na(self.col))
         sj <- self.col[si]
@@ -1351,19 +1542,15 @@ calculate_regulator_reproducibility <- function(
           )
         }
       }
-      tm.r <- methods::as(Matrix::t(mr.c), "CsparseMatrix")
+      mr.c <- Matrix::drop0(mr.c)
+      nnz.per.t <- base::diff(mr.c@p)
+      tot.nnz.per.t <- tot.nnz.per.t + nnz.per.t
+      tm.r <- Matrix::drop0(methods::as(Matrix::t(mr.c), "CsparseMatrix"))
       mean.nz <- mean.nz + base::diff(tm.r@p)
       mean.wsum <- mean.wsum + base::as.numeric(Matrix::colSums(base::abs(tm.r)))
       if (base::isTRUE(center.targets) && nr > 2L) {
-        nnz.per.t <- base::diff(mr.c@p)
         tb <- base::numeric(nc)
         inv.s <- base::rep(1, nc)
-        # For a general dgCMatrix with > half entries zero, both median and MAD are exactly 0
-        n.non.self <- base::rep(nr, nc)
-        if (base::isTRUE(exclude.self) && base::any(!base::is.na(self.col))) {
-          sc.valid <- self.col[!base::is.na(self.col)]
-          n.non.self[sc.valid] <- n.non.self[sc.valid] - 1L
-        }
         dense.t <- base::which(nnz.per.t * 2L >= n.non.self & n.non.self > 0L)
         if (base::length(dense.t) > 0L) {
           for (tc in dense.t) {
@@ -1374,7 +1561,7 @@ calculate_regulator_reproducibility <- function(
               med.v <- stats::median(col.v)
               tb[tc] <- med.v
               mad.v <- stats::mad(col.v, center = med.v)
-              if (base::is.finite(mad.v) && mad.v > 1e-12) inv.s[tc] <- 1 / mad.v
+              if (base::is.finite(mad.v) && mad.v > 0) inv.s[tc] <- 1 / mad.v
             }
           }
           if (base::any(inv.s != 1)) {
@@ -1390,13 +1577,19 @@ calculate_regulator_reproducibility <- function(
     } else {
       dm <- base::as.matrix(mr)
       dm[!base::is.finite(dm)] <- 0
-      # Record original unscaled per-regulator nonzero counts and weight sums (excluding self)
+      nz.t.r <- base::colSums(dm != 0)
       for (i in base::seq_len(nr)) {
         sc <- self.col[i]
-        vv <- if (!base::is.na(sc)) dm[i, -sc] else dm[i, ]
+        if (!base::is.na(sc)) {
+          if (dm[i, sc] != 0) nz.t.r[sc] <- nz.t.r[sc] - 1
+          vv <- dm[i, -sc]
+        } else {
+          vv <- dm[i, ]
+        }
         mean.nz[i] <- mean.nz[i] + base::sum(vv != 0)
         mean.wsum[i] <- mean.wsum[i] + base::sum(base::abs(vv))
       }
+      tot.nnz.per.t <- tot.nnz.per.t + nz.t.r
       tm.r <- base::t(dm)
       if (base::isTRUE(center.targets) && nr > 2L) {
         tb <- base::numeric(nc)
@@ -1405,7 +1598,7 @@ calculate_regulator_reproducibility <- function(
         if (!has.self.t) {
           tb <- base::apply(dm, 2L, stats::median)
           mads <- base::vapply(base::seq_len(nc), function(tc) stats::mad(dm[, tc], center = tb[tc]), base::numeric(1))
-          ok.m <- base::is.finite(mads) & (mads > 1e-12)
+          ok.m <- base::is.finite(mads) & (mads > 0)
           inv.s[ok.m] <- 1 / mads[ok.m]
         } else {
           for (tc in base::seq_len(nc)) {
@@ -1416,7 +1609,7 @@ calculate_regulator_reproducibility <- function(
               med.v <- stats::median(col.v)
               tb[tc] <- med.v
               mad.v <- stats::mad(col.v, center = med.v)
-              if (base::is.finite(mad.v) && mad.v > 1e-12) inv.s[tc] <- 1 / mad.v
+              if (base::is.finite(mad.v) && mad.v > 0) inv.s[tc] <- 1 / mad.v
             }
           }
         }
@@ -1432,8 +1625,27 @@ calculate_regulator_reproducibility <- function(
     }
   }
 
-  # Helper: construct normalised unit vector u_i (length nc, with u_i[sc] == 0 AFTER
-  # genuinely dropping sc from rank/mean/norm) for a bounded block of regulator indices.
+  # Target-propensity stratification (fixes R1 sparse target-hub false positives):
+  # Uses leave-one-regulator-out background nonzero propensity p_bg so a single true
+  # regulator never creates its own stratum while shared target hubs cleanly stratify.
+  target.stratum <- base::rep(1L, nc)
+  if (base::isTRUE(center.targets) && nr >= 10L && nc >= 4L) {
+    p.bg <- base::pmax(0, tot.nnz.per.t - base::as.double(n.rep)) /
+      (base::as.double(n.rep) * base::pmax(1, base::as.double(n.non.self - 1L)))
+    p.bg <- base::pmin(1, base::pmax(0, p.bg))
+    if (base::any(p.bg < 1 - 1e-12)) {
+      theta.t <- base::asin(base::sqrt(p.bg))
+      se.theta <- 1 / (2 * base::sqrt(base::as.double(base::max(1L, nr - 1L)) * base::as.double(n.rep)))
+      th.rng <- base::max(theta.t) - base::min(theta.t)
+      if (th.rng > 3 * se.theta) {
+        bw <- base::max(3 * se.theta, th.rng / 32)
+        raw.bin <- base::as.integer(base::floor((theta.t - base::min(theta.t)) / bw))
+        target.stratum <- base::match(raw.bin, base::sort(base::unique(raw.bin)))
+      }
+    }
+  }
+
+  # Scale-safe unit vector builder for dense / Spearman path (handles 1e-200 .. 1e200 & 1e12 offsets)
   build_norm_block <- function(r, idx.regs) {
     tm <- t.mats[[r]]
     mu.t <- target.base[[r]]
@@ -1467,12 +1679,15 @@ calculate_regulator_reproducibility <- function(
         if (base::min(u.sub) == base::max(u.sub)) next
         u.sub <- u.sub - base::mean(u.sub)
       }
-      nrm <- base::sqrt(base::sum(u.sub * u.sub))
+      max.a <- base::max(base::abs(u.sub))
+      if (!base::is.finite(max.a) || max.a <= 0) next
+      u.sc <- u.sub / max.a
+      nrm <- base::sqrt(base::sum(u.sc * u.sc))
       if (base::is.finite(nrm) && nrm > 0) {
         if (!base::is.na(sc)) {
-          U[-sc, k] <- u.sub / nrm
+          U[-sc, k] <- u.sc / nrm
         } else {
-          U[, k] <- u.sub / nrm
+          U[, k] <- u.sc / nrm
         }
         act[k] <- TRUE
       }
@@ -1480,42 +1695,109 @@ calculate_regulator_reproducibility <- function(
     base::list(U = U, act = act, nz = nz.b, ws = ws.b)
   }
 
-  n.pairs.total <- base::as.integer(n.rep * (n.rep - 1L) / 2L)
+  n.pairs.total <- base::as.double(n.rep) * (n.rep - 1) / 2
   active.mat <- base::matrix(FALSE, nr, n.rep)
-  pair.sims <- base::matrix(NA_real_, nr, n.pairs.total)
+  pair.sims <- base::matrix(NA_real_, nr, base::as.integer(n.pairs.total))
 
-  # Fast sparse-native O(nnz) path for Pearson / Cosine (zero nc x nr dense allocation; fixes R4!)
+  # Fast scale- & offset-stable sparse-native O(nnz) path for Pearson / Cosine (fixes R3 & R4!)
   if (is.sparse && method %in% c("pearson", "cosine")) {
-    # Precompute per-replicate sparse sufficient statistics in O(nnz)
     sum.u <- base::matrix(0, nr, n.rep)
     ss.u  <- base::matrix(0, nr, n.rep)
     mu.self.vec <- base::matrix(0, nr, n.rep)
 
     for (r in base::seq_len(n.rep)) {
-      tm <- t.mats[[r]] # nc x nr dgCMatrix with self entries already removed
+      tm <- t.mats[[r]]
       mu <- target.base[[r]]
       nz.r <- base::diff(tm@p)
+      has.mu.r <- base::any(mu != 0)
 
-      sum.v <- base::as.numeric(Matrix::colSums(tm))
-      sum.v2 <- base::as.numeric(Matrix::colSums(tm * tm))
-      sum.vmu <- base::as.numeric(Matrix::crossprod(tm, mu))
-      sum.mu.all <- base::sum(mu)
-      sum.mu2.all <- base::sum(mu * mu)
-
-      mu.s <- base::ifelse(!base::is.na(self.col), mu[base::ifelse(base::is.na(self.col), 1L, self.col)], 0)
-      mu.self.vec[, r] <- mu.s
-      su <- sum.v - (sum.mu.all - mu.s)
-      su2 <- sum.v2 - 2 * sum.vmu + (sum.mu2.all - mu.s * mu.s)
-      if (method == "pearson") {
-        # Centered sum of squares = sum(u^2) - (sum u)^2 / n_elig
-        var.num <- su2 - (su * su) / base::pmax(1, n.elig.vec)
-        var.num[var.num < 0 & var.num > -1e-10 * base::pmax(1, su2)] <- 0
-        ss.u[, r] <- var.num
-      } else {
-        ss.u[, r] <- base::pmax(0, su2)
+      # 1. Eliminate large constant offsets (e.g. 1e12 + eps) on fully-populated sparse columns for Pearson
+      if (method == "pearson" && base::length(tm@x) > 0L) {
+        full.cols <- base::which(nz.r == n.elig.vec & n.elig.vec >= 2L)
+        if (base::length(full.cols) > 0L) {
+          xv <- tm@x
+          pp <- tm@p
+          for (fc in full.cols) {
+            i0 <- pp[fc] + 1L; i1 <- pp[fc + 1L]
+            if (i1 >= i0) {
+              seg <- xv[i0:i1]
+              xv[i0:i1] <- seg - base::mean(seg)
+            }
+          }
+          tm@x <- xv
+        }
       }
-      sum.u[, r] <- su
-      active.mat[, r] <- (n.elig.vec >= 2L) & (nz.r > 0L) & base::is.finite(ss.u[, r]) & (ss.u[, r] > 1e-24)
+
+      # 2. Scale-normalize sparse columns to O(1) to prevent 1e-14 underflow and 1e12+ overflow
+      if (!has.mu.r) {
+        if (base::length(tm@x) > 0L) {
+          col.id <- base::rep.int(base::seq_len(nr), nz.r)
+          max.abs <- base::numeric(nr)
+          # Fast O(nnz) per-column max(|x|) via pmax/tapply-free C-level grouping
+          ax <- base::abs(tm@x)
+          # Aggregate max per column without splitting into lists
+          o.c <- base::order(col.id, -ax)
+          first.c <- !base::duplicated(col.id[o.c])
+          max.abs[col.id[o.c][first.c]] <- ax[o.c][first.c]
+          pos.s <- max.abs > 0
+          if (base::any(pos.s)) {
+            inv.c <- base::ifelse(pos.s, 1 / max.abs, 1)
+            tm@x <- tm@x * inv.c[col.id]
+          }
+        }
+        t.mats[[r]] <- tm
+        sum.v <- base::as.numeric(Matrix::colSums(tm))
+        if (method == "pearson") {
+          # Exact non-negative Chan-Golub-LeVeque two-group SS (zero catastrophic cancellation!)
+          mean.nz.r <- base::ifelse(nz.r > 0L, sum.v / nz.r, 0)
+          if (base::length(tm@x) > 0L) {
+            col.id <- base::rep.int(base::seq_len(nr), nz.r)
+            diff.x <- tm@x - mean.nz.r[col.id]
+            tm.d <- tm
+            tm.d@x <- diff.x * diff.x
+            ss.within <- base::as.numeric(Matrix::colSums(tm.d))
+          } else {
+            ss.within <- base::numeric(nr)
+          }
+          n0 <- base::pmax(0, base::as.double(n.elig.vec) - base::as.double(nz.r))
+          ss.between <- (base::as.double(nz.r) * n0 / base::pmax(1, base::as.double(n.elig.vec))) * mean.nz.r * mean.nz.r
+          ss.u[, r] <- ss.within + ss.between
+        } else {
+          ss.u[, r] <- base::as.numeric(Matrix::colSums(tm * tm))
+        }
+        sum.u[, r] <- sum.v
+        mu.self.vec[, r] <- 0
+        # Since every active column is scaled to max(|x|) == 1, 1e-24 is a dimensionless relative tol
+        active.mat[, r] <- (n.elig.vec >= 2L) & (nz.r > 0L) & base::is.finite(ss.u[, r]) & (ss.u[, r] > 1e-24)
+      } else {
+        s.glob <- base::max(base::max(base::abs(mu)), if (base::length(tm@x) > 0L) base::max(base::abs(tm@x)) else 0)
+        if (base::is.finite(s.glob) && s.glob > 0 && (s.glob < 1e-6 || s.glob > 1e6)) {
+          if (base::length(tm@x) > 0L) tm@x <- tm@x / s.glob
+          mu <- mu / s.glob
+          target.base[[r]] <- mu
+        }
+        t.mats[[r]] <- tm
+        sum.v <- base::as.numeric(Matrix::colSums(tm))
+        sum.v2 <- base::as.numeric(Matrix::colSums(tm * tm))
+        sum.vmu <- base::as.numeric(Matrix::crossprod(tm, mu))
+        sum.mu.all <- base::sum(mu)
+        sum.mu2.all <- base::sum(mu * mu)
+
+        mu.s <- base::ifelse(!base::is.na(self.col), mu[base::ifelse(base::is.na(self.col), 1L, self.col)], 0)
+        mu.self.vec[, r] <- mu.s
+        su <- sum.v - (sum.mu.all - mu.s)
+        su2 <- sum.v2 - 2 * sum.vmu + (sum.mu2.all - mu.s * mu.s)
+        scale.sq <- base::pmax(sum.v2, sum.mu2.all, 1e-300)
+        if (method == "pearson") {
+          var.num <- su2 - (su * su) / base::pmax(1, n.elig.vec)
+          var.num[var.num < 0 & var.num > -1e-10 * scale.sq] <- 0
+          ss.u[, r] <- base::pmax(0, var.num)
+        } else {
+          ss.u[, r] <- base::pmax(0, su2)
+        }
+        sum.u[, r] <- su
+        active.mat[, r] <- (n.elig.vec >= 2L) & (nz.r > 0L) & base::is.finite(ss.u[, r]) & (ss.u[, r] > 1e-24 * scale.sq)
+      }
     }
 
     p.idx <- 0L
@@ -1542,7 +1824,6 @@ calculate_regulator_reproducibility <- function(
       }
     }
   } else {
-    # Bounded-block path for dense inputs or Spearman (peak RAM <= R * nc * block.size * 8 bytes)
     starts <- base::seq.int(1L, nr, by = block.size)
     for (b.s in starts) {
       b.e <- base::min(nr, b.s + block.size - 1L)
@@ -1586,11 +1867,11 @@ calculate_regulator_reproducibility <- function(
     max.sim[i] <- base::max(fin)
   }
 
-  # Empirical null calibration (fixes R1 & R5: ZERO 0-p-values, exact finite-sample
-  # Phipson-Smyth tails, bounded memory, explicit calibration_status!)
   p.val <- base::rep(NA_real_, nr)
   q.val <- base::rep(NA_real_, nr)
   n.null.pairs <- base::integer(nr)
+  mc.min.p <- base::rep(NA_real_, nr)
+  exact.min.p <- base::rep(NA_real_, nr)
   min.att.p <- base::rep(NA_real_, nr)
   cal.status <- base::rep("uncalibrated", nr)
   eval.ok <- base::is.finite(mean.sim)
@@ -1607,7 +1888,6 @@ calculate_regulator_reproducibility <- function(
 
         if (is.sparse && method %in% c("pearson", "cosine") &&
             base::exists(".C_noisyr_sparse_perm_null_c", inherits = TRUE)) {
-          # Fast O(B * (R*nc + R^2*nr + R*nnz)) C99 sparse conditional permutation null
           p.list <- base::lapply(t.mats, function(m) m@p)
           i.list <- base::lapply(t.mats, function(m) m@i)
           x.list <- base::lapply(t.mats, function(m) m@x)
@@ -1618,10 +1898,10 @@ calculate_regulator_reproducibility <- function(
             p.list, i.list, x.list, mu.mat,
             sum.u, ss.u, active.mat, base::as.integer(self.col),
             base::as.integer(n.elig.vec), base::as.double(mean.sim),
-            base::identical(method, "pearson"), B, base::as.integer(seed.use)
+            base::identical(method, "pearson"), B, base::as.integer(seed.use),
+            base::as.integer(target.stratum)
           )
         } else {
-          # Exact bounded-block conditional target-permutation null using O(R) sum-of-squares
           if (!base::is.null(seed)) {
             has.seed <- base::exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
             if (has.seed) old.seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
@@ -1635,13 +1915,22 @@ calculate_regulator_reproducibility <- function(
             base::set.seed(seed.use)
           }
 
+          st.groups <- base::split(base::seq_len(nc), target.stratum)
+          n.st <- base::length(st.groups)
           perm.list <- base::vector("list", B)
           inv.list <- base::vector("list", B)
           for (b in base::seq_len(B)) {
             pr.b <- base::vector("list", n.rep - 1L)
             ir.b <- base::vector("list", n.rep - 1L)
             for (r in 2L:n.rep) {
-              pr <- base::sample.int(nc)
+              if (n.st == 1L) {
+                pr <- base::sample.int(nc)
+              } else {
+                pr <- base::seq_len(nc)
+                for (st.idx in st.groups) {
+                  if (base::length(st.idx) > 1L) pr[st.idx] <- base::sample(st.idx)
+                }
+              }
               pr.b[[r - 1L]] <- pr
               ir <- base::integer(nc)
               ir[pr] <- base::seq_len(nc)
@@ -1685,15 +1974,24 @@ calculate_regulator_reproducibility <- function(
           }
         }
 
+        st.sizes <- base::tabulate(target.stratum)
+        base.log.space <- base::sum(base::lgamma(st.sizes + 1))
         for (i in act.idx) {
           n.null.pairs[i] <- B
           ne <- n.elig.vec[i]
-          # Finite permutation-space lower bound when target count is tiny
-          max.perm.space <- if (ne <= 10L) base::factorial(ne)^(n.rep - 1L) else Inf
-          min.p.i <- base::max(1 / (B + 1), 1 / max.perm.space)
-          min.att.p[i] <- min.p.i
-          if (B >= 20L && ne >= 3L) {
-            p.val[i] <- (1 + exceed[i]) / (B + 1)
+          sc.i <- self.col[i]
+          log.sp <- base.log.space
+          if (!base::is.na(sc.i)) {
+            st.sc <- target.stratum[sc.i]
+            sz.sc <- st.sizes[st.sc]
+            if (sz.sc >= 1L) log.sp <- log.sp - base::log(sz.sc)
+          }
+          log.sp.tot <- base::as.double(n.rep - 1L) * log.sp
+          mc.min.p[i] <- 1 / (base::as.double(B) + 1)
+          exact.min.p[i] <- if (log.sp.tot > 700) 0 else base::exp(-log.sp.tot)
+          min.att.p[i] <- mc.min.p[i]
+          if (B >= 20L && ne >= 3L && log.sp.tot > 0) {
+            p.val[i] <- (1 + exceed[i]) / (base::as.double(B) + 1)
             cal.status[i] <- "calibrated"
           } else {
             cal.status[i] <- "insufficient_null_support"
@@ -1714,7 +2012,7 @@ calculate_regulator_reproducibility <- function(
         reprod <- base::rep(FALSE, nr)
       }
     } else {
-      # Degree-matched cross-regulator empirical null
+      # Symmetrized, replicate-order-invariant degree-matched cross-regulator empirical null (fixes R5)
       n.act.regs <- base::length(act.idx)
       if (n.act.regs >= 3L) {
         deg.ord <- act.idx[base::order(mean.nz[act.idx], reg.names[act.idx])]
@@ -1731,7 +2029,8 @@ calculate_regulator_reproducibility <- function(
         C.null.sum <- base::matrix(0, n.null.r, n.null.r)
         for (a in base::seq_len(n.rep - 1L)) {
           for (b in (a + 1L):n.rep) {
-            C.null.sum <- C.null.sum + base::crossprod(U.null[[a]], U.null[[b]])
+            cab <- base::crossprod(U.null[[a]], U.null[[b]])
+            C.null.sum <- C.null.sum + 0.5 * (cab + base::t(cab))
           }
         }
         C.null.mean <- C.null.sum / n.pairs.total
@@ -1740,17 +2039,22 @@ calculate_regulator_reproducibility <- function(
         stratum.w <- base::min(n.null.r, base::max(25L, base::as.integer(base::ceiling(n.null.r / 4L))))
         for (i in act.idx) {
           d.dist <- base::abs(null.deg - mean.nz[i])
-          nbr <- base::order(d.dist)[base::seq_len(stratum.w)]
+          nbr <- base::order(d.dist, reg.names[null.idx])[base::seq_len(stratum.w)]
           sub.c <- C.null.mean[nbr, nbr, drop = FALSE]
-          ns <- sub.c[base::is.finite(sub.c)]
+          ns <- sub.c[base::upper.tri(sub.c)]
+          ns <- ns[base::is.finite(ns)]
           B <- base::length(ns)
           n.null.pairs[i] <- B
           if (B >= 20L) {
-            min.att.p[i] <- 1 / (B + 1)
-            p.val[i] <- (1 + base::sum(ns >= mean.sim[i] - 1e-12)) / (B + 1)
+            mc.min.p[i] <- 1 / (base::as.double(B) + 1)
+            exact.min.p[i] <- mc.min.p[i]
+            min.att.p[i] <- mc.min.p[i]
+            p.val[i] <- (1 + base::sum(ns >= mean.sim[i] - 1e-12)) / (base::as.double(B) + 1)
             cal.status[i] <- "calibrated"
           } else {
-            min.att.p[i] <- if (B > 0L) 1 / (B + 1) else NA_real_
+            mc.min.p[i] <- if (B > 0L) 1 / (base::as.double(B) + 1) else NA_real_
+            exact.min.p[i] <- mc.min.p[i]
+            min.att.p[i] <- mc.min.p[i]
             cal.status[i] <- "insufficient_null_support"
           }
         }
@@ -1790,6 +2094,8 @@ calculate_regulator_reproducibility <- function(
     p_value = p.val,
     q_value = q.val,
     n_null_pairs = n.null.pairs,
+    mc_min_p = mc.min.p,
+    exact_min_p = exact.min.p,
     min_attainable_p = min.att.p,
     calibration_status = cal.status,
     reproducible = reprod

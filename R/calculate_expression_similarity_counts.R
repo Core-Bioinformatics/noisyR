@@ -239,7 +239,8 @@ calculate_expression_similarity_counts <- function(
       similarity.vector <- base::suppressWarnings(
         fun_corr_dist(window[, jj], window[, -jj, drop = FALSE])
       )
-      similarity[idx] <- base::mean(similarity.vector)
+      fin.sv <- base::is.finite(similarity.vector)
+      similarity[idx] <- if (base::any(fin.sv)) base::mean(similarity.vector[fin.sv]) else NA_real_
       levels[idx] <- base::mean(window[, jj])
     }
     base::list(levels = levels, similarity = similarity)

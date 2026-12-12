@@ -76,7 +76,7 @@ First, load *noisyR*:
 library(noisyr)
 ```
 
-For this demonstration we will be using a subset of the count matrix for an experiment included in [a 2019 paper by Yang et al](https://www.sciencedirect.com/science/article/pii/S2405471219301152). Rows represent genes/features and columns represent samples:
+For this demonstration we will be using a subset of the count matrix for an experiment included in [a 2019 paper by Yang et al](https://doi.org/10.1016/j.cels.2019.04.006). Rows represent genes/features and columns represent samples:
 
 ```{r read}
 counts.in <- system.file("extdata", "counts_raw.csv", package = "noisyr")
@@ -270,7 +270,7 @@ identical(expression.matrix.denoised,
 
 The denoised matrix can be used instead of the raw count matrix for downstream analysis. Here we present a simple example of a differential expression (DE) analysis and compare the two.
 
-We create a function to perform the same DE pipeline on raw versus noisyR-filtered raw counts using [the edgeR package](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC2796818/). For count-based negative-binomial DE models (`edgeR`, `DESeq2`), pass `filter.only = TRUE` (or subset raw counts by `res$feature_mask` from `noisyr_counts(..., return.details = TRUE)`) so the count mean-variance relationship is preserved without adding a constant offset or quantile-normalising counts.
+We create a function to perform the same DE pipeline on raw versus noisyR-filtered raw counts using [the edgeR package](https://doi.org/10.1093/bioinformatics/btp616). For count-based negative-binomial DE models (`edgeR`, `DESeq2`), pass `filter.only = TRUE` (or subset raw counts by `res$feature_mask` from `noisyr_counts(..., return.details = TRUE)`) so the count mean-variance relationship is preserved without adding a constant offset or quantile-normalising counts.
 
 ```{r edgeR, eval = FALSE}
 DE_edgeR <- function(expression.matrix, metadata) {

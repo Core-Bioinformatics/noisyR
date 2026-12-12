@@ -119,15 +119,46 @@ noisyr_counts <- function(
     SummarizedExperiment::rowData(se.obj)[[rowdata.col]] <- mask
     prev <- S4Vectors::metadata(se.obj)[[metadata.key]]
     if (!base::is.null(prev)) {
-      hist.list <- if (!base::is.null(prev$history)) prev$history else base::list(prev)
-      meta.payload$history <- base::c(hist.list, base::list(prev[base::setdiff(base::names(prev), "history")]))
+      if (base::is.list(prev)) {
+        hist.list <- if (!base::is.null(prev$history)) prev$history else base::list()
+        prev.entry <- prev[base::setdiff(base::names(prev), "history")]
+        meta.payload$history <- base::c(hist.list, base::list(prev.entry))
+      } else {
+        meta.payload$history <- base::list(base::list(previous_value = prev))
+      }
     }
     S4Vectors::metadata(se.obj)[[metadata.key]] <- meta.payload
     se.obj
   }
 
+  # Helper: map cell-level condition to pseudobulk sample-level condition with strict consistency check
+  map_pb_condition <- function(pb.mat, s.vec.cells, cond.cells) {
+    if (base::is.null(cond.cells)) return(NULL)
+    pb.s <- base::colnames(pb.mat)
+    s.chr <- base::as.character(s.vec.cells)
+    c.chr <- base::as.character(cond.cells)
+    out.c <- base::character(base::length(pb.s))
+    for (k in base::seq_along(pb.s)) {
+      u <- base::unique(c.chr[!base::is.na(s.chr) & (s.chr == pb.s[k])])
+      if (base::length(u) != 1L || base::anyNA(u)) {
+        base::stop("Pseudobulk sample '", pb.s[k], "' maps to ", base::length(u),
+                   " distinct condition values; each sample.id must belong to a single condition")
+      }
+      out.c[k] <- u[1L]
+    }
+    base::names(out.c) <- pb.s
+    out.c
+  }
+
   # Single-cell / spatial pseudobulk mode when sample.id is supplied
   if (!base::is.null(sample.id)) {
+    raw.for.id <- .extract_counts_matrix(orig.obj, assay = assay, layer = layer, layer.policy = layer.policy)
+    cell.names <- base::colnames(raw.for.id)
+    s.vec.cells <- .resolve_cell_vector(orig.obj, sample.id, "sample.id", cell.names = cell.names)
+    cond.cells <- if (!base::is.null(condition)) {
+      .resolve_cell_vector(orig.obj, condition, "condition", cell.names = cell.names)
+    } else NULL
+
     pb <- pseudobulk_aggregate(
       orig.obj, sample.id = sample.id, group.by = group.by,
       assay = assay, min.cells = min.cells, layer = layer,
@@ -138,6 +169,7 @@ noisyr_counts <- function(
         base::stop("No cell groups retained >= 2 pseudobulk samples with min.cells = ", min.cells)
       }
       group.results <- base::lapply(pb, function(pb.mat) {
+        pb.cond <- map_pb_condition(pb.mat, s.vec.cells, cond.cells)
         base::do.call(noisyr_counts, base::c(base::list(
           expression.matrix = pb.mat,
           n.elements.per.window = n.elements.per.window,
@@ -147,16 +179,19 @@ noisyr_counts <- function(
           return.details = TRUE,
           filter.only = TRUE,
           min.replicates = min.replicates,
+          condition = pb.cond,
+          threshold.scope = threshold.scope,
           na.policy = na.policy
         ), dots))
       })
-      raw.mat <- .extract_counts_matrix(orig.obj, assay = assay, layer = layer, layer.policy = layer.policy)
+      raw.mat <- raw.for.id
       feat.names <- base::rownames(raw.mat)
       union.mask <- base::Reduce(`|`, base::lapply(group.results, `[[`, "feature_mask"))
       if (!base::is.null(feat.names)) base::names(union.mask) <- feat.names
       denoised.raw <- raw.mat[union.mask, , drop = FALSE]
       out <- base::list(
         denoised = denoised.raw,
+        raw_counts = raw.mat,
         feature_mask = union.mask,
         thresholds = base::lapply(group.results, `[[`, "thresholds"),
         by.group = group.results,
@@ -174,9 +209,9 @@ noisyr_counts <- function(
         return(annotate_se(orig.obj, union.mask, out[c("thresholds", "n_features_in", "n_features_eligible",
                                                        "n_features_kept", "n_features_removed", "mode", "status")]))
       }
-      # B5: Consistent return contract — return denoised matrix when return.details = FALSE
       return(if (base::isTRUE(return.details)) out else out$denoised)
     }
+    pb.cond <- map_pb_condition(pb, s.vec.cells, cond.cells)
     pb.res <- base::do.call(noisyr_counts, base::c(base::list(
       expression.matrix = pb,
       n.elements.per.window = n.elements.per.window,
@@ -185,7 +220,10 @@ noisyr_counts <- function(
       method.chosen = method.chosen,
       return.details = TRUE,
       filter.only = filter.only,
+      output = output,
       min.replicates = min.replicates,
+      condition = pb.cond,
+      threshold.scope = threshold.scope,
       na.policy = na.policy
     ), dots))
     if (is.se && !base::isTRUE(return.details)) {
@@ -270,6 +308,7 @@ noisyr_counts <- function(
     }
     res <- base::list(
       denoised = denoised.mat,
+      raw_counts = work.mat,
       feature_mask = union.mask,
       thresholds = thr.all,
       by.group = cond.results,
@@ -372,13 +411,20 @@ noisyr_counts <- function(
   )
   base::message(">>> Done! <<<")
 
-  status <- if (base::any(base::is.finite(thr.vec))) "ok" else "insufficient_evidence"
+  status <- if (base::any(base::is.finite(thr.vec))) {
+    "ok"
+  } else if (base::any(base::is.infinite(thr.vec))) {
+    "no_crossing"
+  } else {
+    "insufficient_evidence"
+  }
   n.elig <- base::sum(feature.mask)
   n.ret <- base::nrow(expression.matrix.denoised)
 
   if (base::isTRUE(return.details)) {
     res <- base::list(
       denoised = expression.matrix.denoised,
+      raw_counts = work.mat,
       feature_mask = feature.mask,
       thresholds = noise.thresholds,
       sample_status = curves$sample.status,

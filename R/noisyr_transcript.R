@@ -77,6 +77,29 @@ noisyr_transcript <- function(
   }
   if (base::length(bams) < 2L) base::stop("Please provide at least 2 BAM files")
 
+  # Validate BAM vs supplied expression.matrix sample alignment BEFORE both feature-only & BAM-writing paths (T4)
+  if (!base::is.null(expression.matrix)) {
+    if (!base::is.matrix(expression.matrix) && !base::is.data.frame(expression.matrix)) {
+      base::stop("expression.matrix must be a matrix or data.frame")
+    }
+    if (base::ncol(expression.matrix) != base::length(bams)) {
+      base::stop(
+        "Number of BAM files (", base::length(bams), ") must match ncol(expression.matrix) (",
+        base::ncol(expression.matrix), ")"
+      )
+    }
+    expr.cn <- base::colnames(expression.matrix)
+    bam.base <- base::basename(bams)
+    if (!base::is.null(expr.cn)) {
+      if (base::all(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
+        base::stop("Order of bams does not match colnames(expression.matrix); align inputs before transcript analysis")
+      }
+      if (base::all(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
+        base::stop("Order of basename(bams) does not match colnames(expression.matrix); align inputs before transcript analysis")
+      }
+    }
+  }
+
   if (base::is.null(genes)) {
     base::message("Creating gene table from gtf file...")
     genes <- .call_with_matched_args(

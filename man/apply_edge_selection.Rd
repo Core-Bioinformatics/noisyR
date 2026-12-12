@@ -17,9 +17,10 @@ or edge-list \code{data.frame})}
 A \code{noisyr_adjacency_result} with \code{selected.edges} drawn from \code{full.adj}.
 }
 \description{
-Re-applies the calibrated edge count \eqn{K} and reproducibility
-diagnostics from a \code{noisyr_adjacency_result} or \code{noisyr_adjacency_fit}
-to a full-data adjacency matrix, sparse matrix, or edge list.
+Re-applies the exact stored selection contract (including cutoff,
+FWER, sign agreement, unresolved-sign policy, and tie policy) from a
+\code{noisyr_adjacency_result} to a full-data adjacency matrix, sparse matrix,
+or edge list.
 }
 \seealso{
 \code{\link{fit_noisyr_adjacency}}, \code{\link{select_edges}}

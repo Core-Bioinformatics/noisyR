@@ -820,11 +820,248 @@ test_that("Wave 4 GRN parity, canonical IDs, streaming, signed strictness, regul
       shiny::shinyOptions(noisyr_functions = asNamespace("noisyr"))
       on.exit(shiny::shinyOptions(noisyr_functions = old_opt), add = TRUE)
       source(app_file, local = env)
-      df_csv <- data.frame(from = c("TF1", "=CMD()", "+1", "-2", "@sum"), to = c("G1", "G2", "G3", "G4", "G5"),
-                           score = 1:5, stringsAsFactors = FALSE)
+      df_csv <- data.frame(from = c("TF1", "=CMD()", "+1", "-2", "@sum", "\n=EVIL"),
+                           to = c("G1", "G2", "G3", "G4", "G5", "G6"),
+                           score = 1:6, stringsAsFactors = FALSE)
       san <- env$sanitize_csv_strings(df_csv)
       expect_equal(san$from[1], "TF1")
-      expect_true(all(startsWith(san$from[2:5], "'")))
+      expect_true(all(startsWith(san$from[2:6], "'")))
     }
   }
+})
+
+test_that("Wave 5 GRN statistical, structural, replay, Arrow, and regulator QC regressions", {
+  skip_if_not_installed("Matrix")
+
+  # G1/G3: Log-space exact signed tail recovers 1.304816e-83 (never underflows to 0!)
+  xs <- matrix(0, 1000, 1, dimnames = list(paste0("TF", 1:1000), "G"))
+  xs[1:40] <- rep(c(-1, 1), 20)
+  es_s <- prepare_adjacency_edges(list(xs, xs), weight.mode = "signed")
+  ts_s <- calculate_edge_topset(es_s, grid.k = 40)
+  exact_p <- 1 / choose(1000, 40) / choose(40, 20)
+  expect_equal(ts_s$cum_p[1, 1], exact_p, tolerance = 1e-10)
+  expect_equal(ts_s$log_cum_p[1, 1], log(exact_p), tolerance = 1e-10)
+
+  # G2 CRITICAL: Stratified deterministic-plus-Bernoulli(0.01) returns EXACT 0.01 (not 4.2e-7!)
+  x_det <- matrix(0, 100, 2, dimnames = list(paste0("TF", 1:100), c("G1", "G2")))
+  x_det[, 1] <- 1; x_det[1, 2] <- 1
+  z_det <- suppressMessages(noisyr_adjacency(
+    list(x_det, x_det), null.model = "within_target", similarity.threshold = 0, warn.overlap = FALSE
+  ))
+  expect_equal(z_det$curves$cum_p[nrow(z_det$curves$cum_p), 1], 0.01, tolerance = 1e-12)
+
+  # G2 CRITICAL: Threshold graphs (undirected i+j<=20 & directed i+j<=50) have p == 1.0, K == 0 under Curveball
+  xt_u <- 1 * (outer(1:20, 1:20, "+") <= 20)
+  diag(xt_u) <- 0
+  dimnames(xt_u) <- list(paste0("g", 1:20), paste0("g", 1:20))
+  zt_u <- suppressMessages(noisyr_adjacency(
+    rep(list(xt_u), 3), null.model = "degree_preserving", similarity.threshold = "auto",
+    n.perm = 199L, seed = 1L, warn.overlap = FALSE
+  ))
+  expect_equal(zt_u$n.edges, 0L)
+  expect_equal(zt_u$global.p.value, 1, tolerance = 1e-12)
+  expect_equal(zt_u$curves$n_accepted_swaps, 0)
+
+  xt_d <- 1 * (outer(1:30, 1:30, "+") <= 30)
+  dimnames(xt_d) <- list(paste0("TF", 1:30), paste0("G", 1:30))
+  zt_d <- suppressMessages(noisyr_adjacency(
+    rep(list(xt_d), 2), symmetric = FALSE, null.model = "degree_preserving",
+    similarity.threshold = 0.05, n.perm = 199L, seed = 1L, warn.overlap = FALSE
+  ))
+  expect_equal(zt_d$n.edges, 0L)
+  expect_equal(zt_d$global.p.value, 1, tolerance = 1e-12)
+  expect_equal(zt_d$curves$n_accepted_swaps, 0)
+
+  # Exploratory expected_degree exposes Sinkhorn-Knopp max_marginal_residual cleanly
+  zt_exp <- suppressMessages(noisyr_adjacency(
+    rep(list(xt_u), 3), null.model = "expected_degree", warn.overlap = FALSE
+  ))
+  expect_true(is.finite(zt_exp$curves$max_marginal_residual))
+
+  # G4 HIGH: Shell-CUSUM competes against J(0) = 0 -> isolated late band (ranks 90..107) returns K = 0
+  a_b <- matrix(1000:1, 20, 50, dimnames = list(paste0("TF", 1:20), paste0("G", 1:50)))
+  b_b <- a_b; b_b[-(90:107)] <- rev(a_b[-(90:107)])
+  z_band <- suppressMessages(noisyr_adjacency(list(a_b, b_b), warn.overlap = FALSE))
+  expect_equal(z_band$n.edges, 0L)
+
+  # G1/G15 HIGH: Truncated and full permutation & joint calibration sample over full universe n (not M!)
+  a10 <- matrix(1:100, 10, 10, dimnames = list(paste0("TF", 1:10), paste0("G", 1:10)))
+  p_full <- suppressMessages(noisyr_adjacency(list(a10, a10), calibration = "permutation", n.perm = 99L, seed = 30L, warn.overlap = FALSE))
+  expect_lte(p_full$global.p.value, 0.05)
+  expect_gt(p_full$n.edges, 0L)
+  f_trunc_p <- fit_noisyr_adjacency(list(a10, a10), top.m = 10L, calibration = "permutation", n.perm = 99L, seed = 30L)
+  expect_true(f_trunc_p$valid_domain$is_truncated)
+  expect_lte(f_trunc_p$curves$global_p_value, 0.05)
+  p_trunc <- suppressMessages(noisyr_adjacency(list(a10, a10), top.m = 10L, calibration = "permutation", n.perm = 99L, seed = 30L, warn.overlap = FALSE))
+  expect_lte(p_trunc$global.p.value, 0.05)
+  expect_gt(p_trunc$n.edges, 0L)
+  j_trunc <- suppressMessages(noisyr_adjacency(list(a10, a10), top.m = 10L, calibration = "joint", n.perm = 99L, seed = 30L, warn.overlap = FALSE))
+  expect_lte(j_trunc$global.p.value, 0.05)
+  expect_gt(j_trunc$n.edges, 0L)
+  # Truncated fit with top.m = 2 strictly respects valid_domain$k_max == 1
+  f_tm2 <- fit_noisyr_adjacency(list(a10, a10), top.m = 2L)
+  expect_equal(f_tm2$valid_domain$k_max, 1)
+  expect_true(all(f_tm2$curves$grid.k <= f_tm2$valid_domain$k_max))
+  # Fractional top.m rejected in streaming wrapper
+  expect_error(
+    noisyr_adjacency_streaming(lapply(list(a10, a10), stream_dense_blocks, symmetric = FALSE), top.m = 10.5),
+    "integer >= 2"
+  )
+
+  # G6-G9 HIGH: Heavy ties (a[1:7] <- 2, rest 1) -> exact 7 supported edges across dense, reversed EL, streaming
+  a_tie <- matrix(1, 20, 50, dimnames = list(paste0("TF", 1:20), paste0("G", 1:50)))
+  a_tie[1:7] <- 2
+  z_td <- suppressMessages(noisyr_adjacency(list(a_tie, a_tie), warn.overlap = FALSE))
+  el_t <- expand.grid(from = rownames(a_tie), to = colnames(a_tie), stringsAsFactors = FALSE)
+  el_t$weight <- as.numeric(a_tie)
+  el_rev <- el_t[rev(seq_len(nrow(el_t))), ]
+  z_te <- suppressMessages(noisyr_adjacency(list(el_rev, el_rev), symmetric = FALSE, warn.overlap = FALSE))
+  z_ts <- suppressMessages(noisyr_adjacency_streaming(
+    lapply(list(a_tie, a_tie), stream_dense_blocks, symmetric = FALSE),
+    top.m = 60L, symmetric = FALSE, deduplicate = "exact", warn.overlap = FALSE
+  ))
+  expect_equal(z_td$n.edges, 7L)
+  expect_true(all(z_td$selected.edges$support_n == 2L))
+  expect_identical(z_td$selected.edges$from, z_te$selected.edges$from)
+  expect_identical(z_td$selected.edges$to, z_te$selected.edges$to)
+  expect_identical(z_td$selected.edges$from, z_ts$selected.edges$from)
+  expect_identical(z_td$selected.edges$to, z_ts$selected.edges$to)
+
+  # G10-G12 HIGH: Scalar n.total rejected under within_target; exclude.self=FALSE honored; out-of-universe rejected;
+  # unnamed rectangular 3x4 == 12 edges; lower-tri forced symmetric dense == sparse (45); ntCMatrix works;
+  # reordered symmetric star == 14 canonical edges; equal-mag +3/-3 duplicates order-invariant
+  m_1t <- matrix(0, 10, 20, dimnames = list(paste0("TF", 1:10), paste0("G", 1:20)))
+  m_1t[, 1] <- 1
+  st_1t <- lapply(list(m_1t, m_1t), stream_dense_blocks, symmetric = FALSE)
+  expect_error(
+    noisyr_adjacency_streaming(st_1t, top.m = 50L, n.total = 200, null.model = "within_target", warn.overlap = FALSE),
+    "grn_universe"
+  )
+  u2 <- grn_universe(c("A", "B"), c("A", "B"), symmetric = FALSE, exclude.self = FALSE)
+  m2 <- matrix(1, 2, 2, dimnames = list(c("A", "B"), c("A", "B")))
+  expect_equal(prepare_adjacency_edges(list(m2, m2), n.total = u2)$active.counts, c(4, 4))
+  u_small <- grn_universe(c("A"), c("B"), symmetric = FALSE, n.total = 2)
+  expect_error(prepare_adjacency_edges(list(m2, m2), n.total = u_small), "outside")
+  m34 <- matrix(1:12, 3, 4)
+  e34_d <- prepare_adjacency_edges(list(m34, m34), symmetric = FALSE)
+  e34_s <- prepare_adjacency_edges_streaming(lapply(list(m34, m34), stream_dense_blocks, symmetric = FALSE), top.m = 20L, symmetric = FALSE)
+  expect_equal(e34_d$active.counts, c(12, 12))
+  expect_equal(e34_s$active.counts, c(12, 12))
+  lt10 <- matrix(0, 10, 10); lt10[lower.tri(lt10)] <- seq_len(45)
+  expect_equal(
+    prepare_adjacency_edges(list(lt10, lt10), symmetric = TRUE)$active.counts,
+    prepare_adjacency_edges(list(Matrix::Matrix(lt10, sparse = TRUE), Matrix::Matrix(lt10, sparse = TRUE)), symmetric = TRUE)$active.counts
+  )
+  ntm <- methods::as(Matrix::Matrix(lt10 > 0, sparse = TRUE), "nsparseMatrix")
+  expect_equal(prepare_adjacency_edges(list(ntm, ntm), symmetric = TRUE)$active.counts, c(45, 45))
+  star <- matrix(0, 15, 15, dimnames = list(paste0("G", 1:15), paste0("G", 1:15)))
+  star[1, 2:15] <- 1; star[2:15, 1] <- 1
+  star_perm <- star[, rev(colnames(star))]
+  expect_equal(nrow(prepare_adjacency_edges(list(star_perm, star_perm), symmetric = TRUE)$edge.table), 14L)
+  el_opp1 <- data.frame(from = c("A", "A", "B"), to = c("X", "X", "Y"), weight = c(3, -3, 1), stringsAsFactors = FALSE)
+  el_opp2 <- data.frame(from = c("A", "A", "B"), to = c("X", "X", "Y"), weight = c(-3, 3, 1), stringsAsFactors = FALSE)
+  expect_identical(
+    prepare_adjacency_edges(list(el_opp1, el_opp1), weight.mode = "signed")$signs,
+    prepare_adjacency_edges(list(el_opp2, el_opp2), weight.mode = "signed")$signs
+  )
+
+  # G13 HIGH: apply_edge_selection() preserves min.sign.agreement & rejects NA / unsupported full-only edges
+  a_rp <- matrix(1:100, 10, 10, dimnames = list(paste0("TF", 1:10), paste0("G", 1:10)))
+  a_rp[1, ] <- 1000
+  b_rp <- a_rp; b_rp[1, 1] <- -1000
+  f_rp <- fit_noisyr_adjacency(list(a_rp, a_rp, b_rp), weight.mode = "signed")
+  s_rp <- select_edges(f_rp, full.adj = a_rp, min.sign.agreement = 1)
+  s_rp2 <- apply_edge_selection(s_rp, a_rp)
+  expect_identical(s_rp$n.edges, s_rp2$n.edges)
+  expect_identical(s_rp$selected.edges, s_rp2$selected.edges)
+  expect_error(select_edges(f_rp, min.sign.agreement = NA_real_), "min.sign.agreement")
+
+  # A2 HIGH: keep.extra = TRUE preserves selected weight & namespaces colliding raw_weight; celloracle rejects pvalue-only
+  tf_a2 <- tempfile(fileext = ".csv")
+  on.exit(unlink(tf_a2), add = TRUE)
+  utils::write.csv(data.frame(
+    TF = "TF1", Gene = "G1", importance = 1, importance_x_rho = -2,
+    coef_mean = -3, coef_abs = 4, score = -5, weight = 6, stringsAsFactors = FALSE
+  ), tf_a2, row.names = FALSE)
+  r_sc <- read_grn_edges(tf_a2, tool = "scenicplus", keep.extra = TRUE)
+  r_co <- read_grn_edges(tf_a2, tool = "celloracle", keep.extra = TRUE)
+  expect_equal(r_sc$weight, -2)
+  expect_equal(r_sc$raw_weight, 6)
+  expect_equal(r_co$weight, -3)
+  tf_pv <- tempfile(fileext = ".csv")
+  on.exit(unlink(tf_pv), add = TRUE)
+  utils::write.csv(data.frame(source = "TF1", target = "G1", pvalue = 0.01), tf_pv, row.names = FALSE)
+  expect_error(read_grn_edges(tf_pv, tool = "celloracle"), "missing a supported")
+
+  # Multi-omic drops NA region_id cleanly; spatial blocks shared_coordinates vs independent_slides
+  mo_na <- replicate(2, data.frame(from = c("TF1", "TF2"), to = c("G1", "G2"),
+                                   region_id = c(NA_character_, "E1"), weight = c(5, 5), stringsAsFactors = FALSE),
+                     simplify = FALSE)
+  mo_out <- suppressMessages(noisyr_adjacency_multiomic(mo_na, warn.overlap = FALSE))
+  expect_equal(mo_out$n_dropped_invalid, c(1L, 1L))
+  expect_false(any(grepl("::NA", mo_out$tf_region_gene$edges$edge.table$from, fixed = TRUE)))
+  expect_error(
+    split_spatial_blocks(cbind(1:4, 1:4), n.rep = 2L, groups = c(1, 2, 1, 2), buffer = 100,
+                         group.scope = "shared_coordinates"),
+    "emptied"
+  )
+  sp_ind <- split_spatial_blocks(cbind(1:4, 1:4), n.rep = 2L, groups = c(1, 2, 1, 2), buffer = 100,
+                                 group.scope = "independent_slides", seed = 1L)
+  expect_length(sp_ind, 2L)
+
+  # R1 CRITICAL: Target-propensity-stratified regulator QC collapses sparse target-hub false positives!
+  set.seed(612)
+  hub_fp <- replicate(8, {
+    nets <- replicate(3, {
+      x <- matrix(0, 100, 1000)
+      for (j in 1:20) x[sample.int(100, 40), j] <- 1
+      Matrix::Matrix(x, sparse = TRUE)
+    }, simplify = FALSE)
+    sum(calculate_regulator_reproducibility(nets, n.perm = 199L, seed = 1L)$reproducible)
+  })
+  expect_lte(mean(hub_fp), 1.0)
+
+  # R3 HIGH: Stored explicit sparse zeros == dense NA; 1e-14 scale & 1e12 offset sparse == dense 1.0
+  s_z0 <- Matrix::sparseMatrix(i = 1:20, j = rep(1L, 20), x = c(0, rep(1, 19)), dims = c(20L, 1000L))
+  qc_z0 <- calculate_regulator_reproducibility(rep(list(s_z0), 3), n.perm = 50L)
+  expect_true(is.na(qc_z0$mean_similarity[1]))
+  expect_false(qc_z0$reproducible[1])
+  set.seed(11)
+  base_m <- matrix(stats::rnorm(10 * 50), 10, 50)
+  for (sc_m in list(base_m * 1e-14, base_m + 1e12)) {
+    sp_m <- Matrix::Matrix(sc_m, sparse = TRUE)
+    q_d <- calculate_regulator_reproducibility(list(sc_m, sc_m), center.targets = FALSE, calibrate.null = FALSE)
+    q_s <- calculate_regulator_reproducibility(list(sp_m, sp_m), center.targets = FALSE, calibrate.null = FALSE)
+    expect_equal(q_s$mean_similarity, q_d$mean_similarity, tolerance = 1e-9)
+  }
+
+  # R5 MEDIUM: Symmetrized cross-regulator null is replicate-order invariant; mc_min_p <= p_value
+  set.seed(9)
+  reps_r5 <- replicate(3, matrix(stats::rnorm(30 * 8), 30, 8), simplify = FALSE)
+  q5_a <- calculate_regulator_reproducibility(reps_r5, null.method = "cross_regulator")
+  q5_b <- calculate_regulator_reproducibility(reps_r5[c(2, 1, 3)], null.method = "cross_regulator")
+  expect_equal(q5_a$p_value, q5_b$p_value, tolerance = 1e-12)
+  q5_p <- calculate_regulator_reproducibility(reps_r5, n.perm = 30L)
+  ok_p <- is.finite(q5_p$p_value)
+  expect_true(all(q5_p$p_value[ok_p] >= q5_p$mc_min_p[ok_p] - 1e-12))
+
+  # R6 & R7 HIGH: Unseeded infer_grn_replicates preserves RNGkind; named groups vector aligns by rownames!
+  old_kind <- RNGkind()
+  infer_grn_replicates(matrix(stats::rnorm(40), 20, 2), function(x) stats::cor(x),
+                       n.rep = 2L, seed = NULL, include.full = TRUE)
+  expect_identical(RNGkind(), old_kind)
+
+  x_nm <- matrix(1:24, 12, 2, dimnames = list(paste0("c", 1:12), c("g1", "g2")))
+  g_orig <- stats::setNames(rep(1:4, each = 3), rownames(x_nm))
+  g_perm <- g_orig[c(1, 4, 7, 10, 2, 5, 8, 11, 3, 6, 9, 12)]
+  f_nm <- split_cells_for_grn(x_nm, n.rep = 2L, groups = g_perm, seed = 5L)
+  for (d in 1:4) {
+    don_cells <- which(g_orig == d)
+    in_folds <- which(vapply(f_nm, function(idx) any(don_cells %in% idx), logical(1)))
+    expect_length(in_folds, 1L)
+  }
+
+  # P1: Positional seed argument order restored in streaming functions
+  expect_identical(names(formals(prepare_adjacency_edges_streaming))[8L], "seed")
+  expect_identical(names(formals(noisyr_adjacency_streaming))[19L], "seed")
 })

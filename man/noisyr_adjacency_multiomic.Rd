@@ -17,15 +17,18 @@ noisyr_adjacency_multiomic(tables, ...)
 \value{
 A list of class \code{noisyr_multiomic_result} containing
 \code{tf_gene}, \code{tf_region}, \code{region_gene}, \code{tf_region_gene},
-and a summary \code{tibble}.
+\code{n_dropped_invalid}, \code{weight_provenance}, and a summary \code{tibble}.
 }
 \description{
-Evaluates reproducibility across replicate multi-omic GRN tables
-containing \code{from} (TF), \code{region_id} (regulatory element/enhancer),
-\code{to} (target gene), and \code{weight} (plus optional
-\code{regulator_region_score} and \code{region_target_score}). Separately
-quantifies TF-to-gene, TF-to-region, region-to-gene, and joint TF-region-gene
-path reproducibility using \code{\link{noisyr_adjacency}}.
+Evaluates marginal layer-wise reproducibility across replicate
+multi-omic GRN tables containing \code{from} (TF), \code{region_id}
+(regulatory element/enhancer), \code{to} (target gene), and \code{weight}
+(plus optional \code{regulator_region_score} and \code{region_target_score}).
+Drops rows with missing or blank \code{region_id}, \code{from}, \code{to}, or
+non-finite scores before scoring, uses collision-safe composite keys for the
+triplet path layer, and records explicit weight provenance. Note that each
+layer is tested marginally; separate \code{regulator_region_score} and
+\code{region_target_score} columns are recommended when available.
 }
 \seealso{
 \code{\link{read_grn_edges}}, \code{\link{noisyr_adjacency}}

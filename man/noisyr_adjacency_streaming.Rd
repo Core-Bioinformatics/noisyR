@@ -23,16 +23,20 @@ noisyr_adjacency_streaming(
   null.adjust = TRUE,
   n.cores = 1L,
   warn.overlap = TRUE,
+  seed = NULL,
   weight.mode = c("magnitude", "signed", "positive"),
-  z.min = 3,
+  z.min = 0,
   alpha = 0.05,
   null.model = c("exchangeable", "within_target", "within_regulator",
-    "degree_preserving"),
+    "degree_preserving", "expected_degree"),
+  calibration = c("exact", "joint", "permutation"),
+  n.perm = 199L,
   selection.rule = c("shell", "lcb"),
   min.sign.agreement = 0.6,
   tool = "auto",
-  seed = NULL,
-  deduplicate = c("buffer", "exact")
+  deduplicate = c("buffer", "exact"),
+  allow.unresolved.sign = FALSE,
+  tie.policy = c("exclude", "include", "break")
 )
 }
 \arguments{
@@ -82,15 +86,28 @@ default \code{"Boxplot-IQR"}}
 \item{warn.overlap}{logical; warn when replicate top-edge Jaccard overlap
 exceeds 0.98; default \code{TRUE}}
 
+\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
+
 \item{weight.mode}{weight ranking and sign handling: \code{"magnitude"}
 (default), \code{"signed"}, or \code{"positive"}}
 
-\item{z.min}{minimum analytical Z-score gate alongside exact FWER calibration; default 3.0}
+\item{z.min}{optional minimum analytical Z-score gate alongside exact FWER
+calibration; default \code{0}}
 
 \item{alpha}{global family-wise error rate level under \code{null.adjust = TRUE}; default 0.05}
 
 \item{null.model}{statistical null model: \code{"exchangeable"} (default),
-\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
+\code{"within_target"}, \code{"within_regulator"}, \code{"degree_preserving"},
+or \code{"expected_degree"}}
+
+\item{calibration}{global calibration method: \code{"exact"} (default; exact
+discrete Bonferroni FWER, or exact Curveball joint FWER for
+\code{"degree_preserving"}), \code{"joint"} (replicate-confirmed minP joint
+FWER calibration across the full universe for higher weak-signal power), or
+\code{"permutation"} (full-universe max-statistic permutation calibration)}
+
+\item{n.perm}{number of Monte Carlo / permutation draws for \code{"joint"},
+\code{"permutation"}, or \code{null.model = "degree_preserving"}; default 199}
 
 \item{selection.rule}{cutoff estimator: \code{"shell"} (default) or \code{"lcb"}}
 
@@ -99,12 +116,16 @@ exceeds 0.98; default \code{TRUE}}
 \item{tool}{optional external tool schema passed to \code{\link{read_grn_edges}}
 for file paths; default \code{"auto"}}
 
-\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
-
 \item{deduplicate}{duplicate-handling mode across stream chunks: \code{"buffer"}
 (default bounded-memory contract assuming unique edges per stream while still
 deduplicating edges inside or at the top-\code{top.m} buffer) or \code{"exact"}
-(maintains exact per-replicate cross-chunk deduplication for moderate streams)}
+(fast vectorized per-replicate cross-chunk deduplication for moderate streams)}
+
+\item{allow.unresolved.sign}{logical; allow unresolved/unobserved replicate signs
+in signed mode; default \code{FALSE}}
+
+\item{tie.policy}{tie handling at cutoff \eqn{K}: \code{"exclude"} (default),
+\code{"include"}, or \code{"break"}}
 }
 \value{
 A \code{noisyr_adjacency_result} list (with \code{n.passes} diagnostic).

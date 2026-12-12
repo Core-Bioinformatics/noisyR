@@ -19,9 +19,9 @@ fit_noisyr_adjacency(
   n.cores = 1L,
   weight.mode = c("magnitude", "signed", "positive"),
   null.model = c("exchangeable", "within_target", "within_regulator",
-    "degree_preserving"),
-  calibration = c("exact", "permutation"),
-  n.perm = 200L,
+    "degree_preserving", "expected_degree"),
+  calibration = c("exact", "joint", "permutation"),
+  n.perm = 199L,
   seed = NULL
 )
 }
@@ -62,14 +62,19 @@ default \code{"Boxplot-IQR"}}
 or \code{"positive"}}
 
 \item{null.model}{statistical null model: \code{"exchangeable"} (default),
-\code{"within_target"}, \code{"within_regulator"}, or \code{"degree_preserving"}}
+\code{"within_target"}, \code{"within_regulator"}, \code{"degree_preserving"},
+or \code{"expected_degree"}}
 
-\item{calibration}{global calibration method: \code{"exact"} (default, exact discrete
-hypergeometric FWER) or \code{"permutation"} (max-statistic permutation p-value)}
+\item{calibration}{global calibration method: \code{"exact"} (default; exact
+discrete Bonferroni FWER, or exact Curveball joint FWER for
+\code{"degree_preserving"}), \code{"joint"} (replicate-confirmed minP joint
+FWER calibration across the full universe for higher weak-signal power), or
+\code{"permutation"} (full-universe max-statistic permutation calibration)}
 
-\item{n.perm}{number of permutations when \code{calibration = "permutation"}; default 200}
+\item{n.perm}{number of Monte Carlo / permutation draws for \code{"joint"},
+\code{"permutation"}, or \code{null.model = "degree_preserving"}; default 199}
 
-\item{seed}{optional integer seed for permutation calibration}
+\item{seed}{optional integer seed for stochastic calibration / Curveball nulls}
 }
 \value{
 An object of class \code{noisyr_adjacency_fit}.
@@ -79,7 +84,7 @@ Separates model fitting from edge selection and application
 (\code{fit_noisyr_adjacency()} -> \code{\link{select_edges}()} ->
 \code{\link{apply_edge_selection}()}). Produces a self-describing
 \code{noisyr_adjacency_fit} object recording schema version, universe,
-valid rank domain, calibration diagnostics, and provenance.
+valid rank domain, censoring mode, calibration diagnostics, and provenance.
 }
 \seealso{
 \code{\link{select_edges}}, \code{\link{apply_edge_selection}},

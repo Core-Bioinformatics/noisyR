@@ -6,10 +6,9 @@
   if (!base::requireNamespace("Matrix", quietly = TRUE)) {
     base::stop("Package 'Matrix' is required to process sparse matrices")
   }
-  m <- methods::as(methods::as(x, "generalMatrix"), "CsparseMatrix")
-  if (!base::inherits(m, "dMatrix")) {
-    m <- methods::as(m, "dMatrix")
-  }
+  # Convert pattern (nsparseMatrix) and logical (lsparseMatrix) first so @x always exists
+  m <- if (!base::inherits(x, "dMatrix")) methods::as(x, "dMatrix") else x
+  m <- methods::as(methods::as(m, "generalMatrix"), "CsparseMatrix")
   bad <- !base::is.finite(m@x)
   if (base::any(bad)) {
     if (na.policy == "error") {
@@ -17,9 +16,9 @@
     }
     base::warning("Count matrix contains non-finite values: converted to 0.")
     m@x[bad] <- 0
-    m <- Matrix::drop0(m)
   }
-  m
+  # Always drop explicitly stored zeros so diff(m@p) reflects mathematical nonzeros (fixes R3!)
+  Matrix::drop0(m)
 }
 
 # Internal helper: extract a 2D counts matrix (genes x observations) from raw matrices,
@@ -363,17 +362,51 @@ as_noisyr_sce <- function(counts.res, raw.counts = NULL, col.data = NULL) {
   }
   mat <- raw.counts
   if (base::is.null(mat)) {
-    mat <- if (!base::is.null(counts.res$summary$expression.matrix)) {
-      counts.res$summary$expression.matrix
+    if (!base::is.null(counts.res$raw_counts)) {
+      mat <- counts.res$raw_counts
+    } else if (!base::is.null(counts.res$summary$expression.matrix)) {
+      mat <- counts.res$summary$expression.matrix
+    } else if (!base::isTRUE(counts.res$adjusted) &&
+               !base::is.null(counts.res$denoised) &&
+               base::nrow(counts.res$denoised) == base::length(counts.res$feature_mask)) {
+      mat <- counts.res$denoised
     } else {
-      counts.res$denoised
+      base::stop(
+        "Unadjusted raw counts are not stored in counts.res; supply raw.counts explicitly ",
+        "(adjusted counts are never placed into the SingleCellExperiment 'counts' assay)."
+      )
     }
   }
   if (base::nrow(mat) != base::length(counts.res$feature_mask)) {
     base::stop("nrow(raw.counts) must match length(counts.res$feature_mask)")
   }
+  # Ensure stable row/col names even for unnamed matrices
+  if (base::is.null(base::rownames(mat))) {
+    base::rownames(mat) <- if (!base::is.null(base::names(counts.res$feature_mask))) {
+      base::names(counts.res$feature_mask)
+    } else {
+      base::paste0("feature_", base::seq_len(base::nrow(mat)))
+    }
+  }
+  if (base::is.null(base::colnames(mat))) {
+    thr.nms <- if (base::is.numeric(counts.res$thresholds)) base::names(counts.res$thresholds) else NULL
+    base::colnames(mat) <- if (!base::is.null(thr.nms) && base::length(thr.nms) == base::ncol(mat)) {
+      thr.nms
+    } else {
+      base::paste0("sample_", base::seq_len(base::ncol(mat)))
+    }
+  }
+  # Strictly align feature_mask by feature identity when both are named (fixes B5!)
+  fmask <- base::as.logical(counts.res$feature_mask)
+  fmask.nms <- base::names(counts.res$feature_mask)
+  if (!base::is.null(fmask.nms) && !base::is.null(base::rownames(mat))) {
+    if (!base::setequal(fmask.nms, base::rownames(mat))) {
+      base::stop("rownames(raw.counts) do not match names(counts.res$feature_mask)")
+    }
+    fmask <- fmask[base::match(base::rownames(mat), fmask.nms)]
+  }
   rd <- S4Vectors::DataFrame(
-    noisyr_pass = base::as.logical(counts.res$feature_mask),
+    noisyr_pass = fmask,
     row.names = base::rownames(mat)
   )
   cd <- S4Vectors::DataFrame(row.names = base::colnames(mat))
@@ -390,21 +423,50 @@ as_noisyr_sce <- function(counts.res, raw.counts = NULL, col.data = NULL) {
     cd <- S4Vectors::DataFrame(col.data, row.names = base::colnames(mat))
   }
   if (base::is.numeric(counts.res$thresholds) && base::length(counts.res$thresholds) == base::ncol(mat)) {
-    cd$noisyr_threshold <- base::as.numeric(counts.res$thresholds)
+    thr.aligned <- .align_sample_thresholds(counts.res$thresholds, base::ncol(mat), base::colnames(mat))
+    cd$noisyr_threshold <- base::as.numeric(thr.aligned)
+  }
+  assay.list <- base::list(counts = mat)
+  if (base::isTRUE(counts.res$adjusted) && !base::is.null(counts.res$denoised)) {
+    den.m <- counts.res$denoised
+    if (base::identical(base::dim(den.m), base::dim(mat))) {
+      if (!base::is.null(base::rownames(den.m)) && base::setequal(base::rownames(den.m), base::rownames(mat))) {
+        den.m <- den.m[base::rownames(mat), , drop = FALSE]
+      }
+      if (!base::is.null(base::colnames(den.m)) && base::setequal(base::colnames(den.m), base::colnames(mat))) {
+        den.m <- den.m[, base::colnames(mat), drop = FALSE]
+      }
+      assay.list$denoised <- den.m
+    } else if (base::ncol(den.m) == base::ncol(mat) && base::nrow(den.m) <= base::nrow(mat)) {
+      if (!base::is.null(base::colnames(den.m)) && base::setequal(base::colnames(den.m), base::colnames(mat))) {
+        den.m <- den.m[, base::colnames(mat), drop = FALSE]
+      }
+      den.full <- base::matrix(NA_real_, nrow = base::nrow(mat), ncol = base::ncol(mat),
+                               dimnames = base::list(base::rownames(mat), base::colnames(mat)))
+      if (base::nrow(den.m) > 0L) {
+        if (!base::is.null(base::rownames(den.m)) && base::all(base::rownames(den.m) %in% base::rownames(mat))) {
+          den.full[base::match(base::rownames(den.m), base::rownames(mat)), ] <- base::as.matrix(den.m)
+        } else if (base::sum(fmask) == base::nrow(den.m)) {
+          den.full[fmask, ] <- base::as.matrix(den.m)
+        }
+      }
+      assay.list$denoised <- den.full
+    }
   }
   sce <- SingleCellExperiment::SingleCellExperiment(
-    assays = base::list(counts = mat),
+    assays = assay.list,
     rowData = rd,
     colData = cd
   )
   S4Vectors::metadata(sce)$noisyr <- base::list(
-    schema_version = "1.0",
+    schema_version = "1.1",
     mode = counts.res$mode,
     method.chosen = counts.res$method.chosen,
     similarity.threshold = counts.res$similarity.threshold,
     thresholds = counts.res$thresholds,
     n_features_in = counts.res$n_features_in,
     n_features_eligible = counts.res$n_features_kept,
+    adjusted = base::isTRUE(counts.res$adjusted),
     status = counts.res$status
   )
   sce
@@ -444,9 +506,11 @@ export_noisyr_anndata <- function(
     if (!base::requireNamespace("anndataR", quietly = TRUE)) {
       base::stop("Package 'anndataR' is not installed")
     }
-    from_sce <- base::getExportedValue("anndataR", "from_SingleCellExperiment")
-    ad <- from_sce(sce)
-    ad$write_h5ad(file)
+    # Match upstream scverse/anndataR public API: as_AnnData() + write_h5ad()
+    as_ad <- base::getExportedValue("anndataR", "as_AnnData")
+    write_h5 <- base::getExportedValue("anndataR", "write_h5ad")
+    ad <- as_ad(sce)
+    write_h5(ad, path = file)
     return(base::invisible(file))
   }
   if (!base::requireNamespace("zellkonverter", quietly = TRUE)) {

@@ -1,5 +1,73 @@
 # noisyr 2.0.0.9000
 
+## Wave 5 — Exact Fixed-Degree & Stratified Nulls, Joint Power, C99 & Integrity Hardening
+
+* **Exact Stratified DP Convolution & Fixed-Degree Curveball MCMC (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Replaced normal/Poisson approximations in `noisyr_topset_stratified_c` with
+    deterministic-stratum stripping (`S_det`) plus exact shifted log-space DP
+    convolution over stochastic strata (`within_target` / `within_regulator`
+    400-trial null global rejections dropped from `14.75%` to `1.50%` / `0.75%`,
+    `0/400` false selections).
+  - Backed `null.model = "degree_preserving"` with a C99 fixed-degree-sequence
+    Curveball (directed bipartite) and Fosdick et al. (2018) 2-edge-swap MCMC
+    (undirected simple graphs) kernel (`noisyr_curveball_null_c`) paired with
+    pooled Westfall-Young `max-Z` FWER calibration: uniquely determined
+    threshold graphs now return exact `p = 1.0, K = 0` (`0` swaps), Rasch and
+    hub nulls stay `<= 3.3%` global rejection with `0` false selections, and
+    planted signal under 10x hot targets achieves `F1 = 0.951`. Exposed the
+    exploratory Sinkhorn-Knopp baseline transparently as
+    `null.model = "expected_degree"` (reporting `max_marginal_residual`).
+* **Joint Replicate-Confirmed Power & Exact Log-Space Signed Tails:**
+  - Added `calibration = c("exact", "joint", "permutation")` with full-universe
+    null sampling (exact even when `is.truncated = TRUE`) and default
+    `z.min = 0`: `calibration = "joint"` preserves strict null FWER (`0.025` at
+    `d = 0`) while lifting weak-signal global detection (`+17.0 pp` at
+    `d = 1.5`), selection power (`+13.0 pp` at `d = 2.0`), and recall
+    (`+17.0 pp` at `d = 2.5`).
+  - Rewrote exact signed hypergeometric tails using exact `U`-conditioned
+    factorization with O(1) log-ratio recurrences (at most 2 `phyper` calls per
+    `u`, zero absolute pruning): recovers `1.304816e-83` at `N = 1000, k = 40`
+    (`abs_err = 2.84e-14`), matches exhaustive small-network permutation
+    enumeration to `<= 5.55e-17`, and runs `14.1x` faster on balanced signed
+    `N = 10,000` (`1.02s` vs `14.4s`).
+  - Enforced the `J(0) = 0` Shell-CUSUM baseline (eliminating isolated late
+    rank-band false positives), explicit `tie.policy = c("exclude", "include",
+    "break")` with canonical lexicographic ordering, strict `min.sign.agreement`
+    and `eligible_n > 0` sign certification, and complete selection-contract
+    replay in `select_edges()` / `apply_edge_selection()`.
+* **Target-Propensity-Stratified Regulator QC & Canonical Edge Integrity (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
+  - Added leave-one-regulator-out target-propensity stratification to
+    `calculate_regulator_reproducibility()` (both C99 `noisyr_sparse_perm_null_c`
+    and dense/Spearman fallback): collapsed sparse target-hub null false
+    discoveries from `50/50` (`80.2/100`) and `24/30` down to `0/50` and `0/30`
+    while keeping `100%` (`3.00/3`) planted-TF power; hardened explicit sparse
+    zero stripping (`Matrix::drop0()`), `1e-14` / `1e12` scale/offset precision,
+    symmetrized replicate-order-invariant cross-regulator null, and separate
+    `mc_min_p` / `exact_min_p`.
+  - Protected reserved canonical fields (`from`/`to`/`weight`) when
+    `read_grn_edges(..., keep.extra = TRUE)`, disabled unsafe positional fallback
+    for recognized tool schemas, added vectorized tie-checked exact streaming
+    deduplication, restored positional `seed` order in streaming wrappers,
+    aligned named `groups`/`strata` in `split_cells_for_grn()`, and added
+    `group.scope = c("shared_coordinates", "independent_slides")` in
+    `split_spatial_blocks()`.
+* **BAM/GTF/CIGAR, Counts/Containers & Shiny Hardening:**
+  - Hardened `remove_noise_from_bams()` with lexical + symlink canonical path
+    resolution before directory creation (blocking `missing/../a.bam` alias
+    overwrite), `.bai` sidecar protection when `overwrite = FALSE`, and
+    transactional BAM+index backup/rollback; enforced full-record SAMv1 CIGAR
+    end-only clipping validation without early-hit bypass; dropped blank GTF
+    `gene_id` records cleanly.
+  - Hardened C99 sliding Pearson/Euclidean for subnormals (`1e-310`) and
+    near-overflow (`1.7e308`), isolated locally constant/non-finite partner
+    samples via finite-partner averaging, fixed unattainable Quantile thresholds
+    to `Inf` and `Density_based-No_normalisation` per-sample failure isolation,
+    forwarded `condition`/`threshold.scope` through pseudobulk, kept raw counts
+    distinct from `denoised` in `as_noisyr_sce()`, aligned `anndataR` calls to
+    `as_AnnData()`/`write_h5ad()`, fixed canonical DOIs in counts vignette, and
+    updated the Shiny app with `expected_degree` + `calibration` controls,
+    raw TSV download, and newline CSV-formula sanitization.
+
 ## Wave 4 — Statistical Calibration, Data Integrity, Scalability & 2027 Interop
 
 * **Exact GRN Calibration, Degree-Conditioned Nulls & Change-Point Selection:**

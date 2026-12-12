@@ -12,9 +12,9 @@ prepare_adjacency_edges_streaming(
   sketch.size = 10000L,
   two.pass = FALSE,
   chunk.rows = 200000L,
+  seed = NULL,
   weight.mode = c("magnitude", "signed", "positive"),
   tool = "auto",
-  seed = NULL,
   deduplicate = c("buffer", "exact")
 )
 }
@@ -38,18 +38,18 @@ edges below a replicate's \code{top.m}; default \code{FALSE}}
 
 \item{chunk.rows}{lines/rows per chunk for file/Parquet sources; default \code{200000L}}
 
+\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
+
 \item{weight.mode}{weight ranking and sign handling: \code{"magnitude"}
 (default), \code{"signed"}, or \code{"positive"}}
 
 \item{tool}{optional external tool schema passed to \code{\link{read_grn_edges}}
 for file paths; default \code{"auto"}}
 
-\item{seed}{optional integer seed for reservoir sampling when \code{two.pass = TRUE}}
-
 \item{deduplicate}{duplicate-handling mode across stream chunks: \code{"buffer"}
 (default bounded-memory contract assuming unique edges per stream while still
 deduplicating edges inside or at the top-\code{top.m} buffer) or \code{"exact"}
-(maintains exact per-replicate cross-chunk deduplication for moderate streams)}
+(fast vectorized per-replicate cross-chunk deduplication for moderate streams)}
 }
 \value{
 A \code{noisyr_adjacency_edges} object.
@@ -58,12 +58,13 @@ A \code{noisyr_adjacency_edges} object.
 Bounded-memory alternative to \code{\link{prepare_adjacency_edges}}
 for very large networks (e.g. 20k x 20k genes, 40M-400M edges). Uses canonical
 undirected edge endpoints, tracks exact boundary-tie multiplicity without
-cross-chunk duplicate inflation for buffered edges, estimates the candidate
-TF-by-target universe consistently with in-memory edge lists (or validates
-an explicit \code{n.total} / \code{\link{grn_universe}}), skips reservoir
-sketching when \code{two.pass = FALSE}, and matches in-memory top-set overlap
-curves, \eqn{K}, consensus rankings, and annotations when both paths share the
-same universe and \code{top.m}.
+cross-chunk duplicate inflation for buffered edges, validates endpoints against
+an explicit \code{\link{grn_universe}}, skips reservoir sketching when
+\code{two.pass = FALSE}, and records explicit censoring provenance
+(\code{censoring.mode}: \code{"none"}, \code{"top_m"}, or
+\code{"two_pass_recovered"}). Note that \code{two.pass = TRUE} recovers
+tail weights and signs below \code{top.m} for union edges, whereas
+\code{two.pass = FALSE} treats ranks beyond \code{top.m} as censored.
 }
 \seealso{
 \code{\link{stream_dense_blocks}}, \code{\link{read_grn_edges}},

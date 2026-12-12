@@ -172,13 +172,13 @@ calculate_expression_similarity_transcript <- function(
   base::rownames(expression.levels) <- genes.subset$gene_id
   expression.levels.similarity <- base::do.call(base::rbind, base::lapply(by.batch, `[[`, "similarity"))
 
-  # T2: Diagnose zero-read MAPQ mismatch cleanly instead of silently passing all-zero tables
+  # T2: Diagnose zero-read MAPQ mismatch cleanly via bounded chunk scan (never loads whole BAM)
   if (base::all(expression.levels == 0, na.rm = TRUE) && base::isTRUE(unique.only)) {
     obs.mq <- base::tryCatch({
-      mq <- Rsamtools::scanBam(
-        Rsamtools::BamFile(bams[1L], base::paste0(bams[1L], ".bai")),
-        param = Rsamtools::ScanBamParam(what = "mapq")
-      )[[1L]]$mapq
+      bf <- Rsamtools::BamFile(bams[1L], base::paste0(bams[1L], ".bai"), yieldSize = 50000L)
+      base::open(bf)
+      base::on.exit(base::close(bf), add = TRUE)
+      mq <- Rsamtools::scanBam(bf, param = Rsamtools::ScanBamParam(what = "mapq"))[[1L]]$mapq
       mq <- mq[!base::is.na(mq)]
       if (base::length(mq) > 0L) utils::head(base::sort(base::unique(mq), decreasing = TRUE), 8L) else base::integer(0)
     }, error = function(e) base::integer(0))

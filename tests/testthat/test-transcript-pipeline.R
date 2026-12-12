@@ -241,3 +241,96 @@ test_that("Wave 4 transcript/CIGAR hardening: deletions policy, malformed CIGARs
   ))
   expect_true(is.list(nt_ext) && nrow(nt_ext$genes.filtered) >= 1L)
 })
+
+test_that("Wave 5 BAM safety, transcript identity, GTF empty IDs, and strict CIGAR validation", {
+  # C3: Early overlap hit must NOT bypass malformed trailing CIGAR; SAMv1 end-only clipping enforced
+  expect_error(
+    .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "1M2Q", 1L, 1L, 10L, FALSE),
+    "unsupported|malformed"
+  )
+  expect_error(
+    .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "1M2", 1L, 1L, 10L, FALSE),
+    "malformed|trailing"
+  )
+  expect_error(
+    .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "1M0M", 1L, 1L, 10L, FALSE),
+    "zero|positive|malformed"
+  )
+  expect_error(
+    .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "1M2H1M", 1L, 1L, 10L, FALSE),
+    "Malformed|clip|SAMv1"
+  )
+  expect_error(
+    .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "5S10H20M", 1L, 1L, 50L, FALSE),
+    "Malformed|clip|SAMv1"
+  )
+  # Valid SAMv1 end clipping 5H3S10M4S2H passes cleanly
+  ov_ok <- .Call(noisyr:::.C_noisyr_cigar_overlaps_sorted_c, 1L, "5H3S10M4S2H", 10L, 5L, 15L, FALSE)
+  expect_identical(ov_ok, TRUE)
+
+  # T5: Empty gene_id attribute is cleanly dropped (never produces blank gene_id row)
+  tf_gtf <- tempfile(fileext = ".gtf")
+  on.exit(unlink(tf_gtf), add = TRUE)
+  writeLines(c(
+    'chr1\tsrc\texon\t1\t100\t.\t+\t.\tgene_id "";',
+    'chr1\tsrc\texon\t200\t300\t.\t+\t.\tgene_id "G1";'
+  ), tf_gtf)
+  expect_warning(
+    gt <- suppressMessages(cast_gtf_to_genes(tf_gtf)),
+    "lacked attribute"
+  )
+  expect_identical(gt$gene_id, "G1")
+
+  skip_if_not_installed("Rsamtools")
+  ex <- system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE)
+  td <- tempfile("noisyr_bam_w5_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  a_bam <- file.path(td, "a.bam")
+  b_bam <- file.path(td, "b.bam")
+  file.copy(ex, a_bam); file.copy(paste0(ex, ".bai"), paste0(a_bam, ".bai"))
+  file.copy(ex, b_bam); file.copy(paste0(ex, ".bai"), paste0(b_bam, ".bai"))
+  md5_before <- unname(tools::md5sum(c(a_bam, b_bam)))
+
+  genes_t <- data.frame(gene_id = c("g1", "g2"), seqid = c("seq1", "seq2"),
+                        start = c(1L, 100L), end = c(500L, 900L))
+  expr_t <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(a_bam, b_bam)))
+
+  # T1 CRITICAL: Unresolved non-existent parent alias `missing/../a.bam` MUST NOT overwrite input a.bam!
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(a_bam, b_bam), genes_t, expr_t, 1,
+      destination.files = c(file.path(td, "missing", "..", "a.bam"), file.path(td, "d.bam")),
+      mapq.unique = 99
+    )),
+    "collide|overwrite|input"
+  )
+  expect_identical(unname(tools::md5sum(c(a_bam, b_bam))), md5_before)
+  expect_false(dir.exists(file.path(td, "missing")))
+
+  # T1: Existing orphan .bai protected when overwrite = FALSE
+  c_bam <- file.path(td, "c.bam")
+  c_bai <- paste0(c_bam, ".bai")
+  writeLines("sentinel_bai", c_bai)
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(a_bam, b_bam), genes_t, expr_t, 1,
+      destination.files = c(c_bam, file.path(td, "d2.bam")),
+      mapq.unique = 99, overwrite = FALSE
+    )),
+    "already exist|overwrite"
+  )
+  expect_identical(readLines(c_bai), "sentinel_bai")
+
+  # T4: Misordered colnames(expression.matrix) vs bams rejected BEFORE write.bams = FALSE
+  expr_swapped <- expr_t[, c(2, 1)]
+  colnames(expr_swapped) <- c("b.bam", "a.bam")
+  expect_error(
+    suppressMessages(noisyr_transcript(
+      bams = c(a_bam, b_bam), genes = genes_t, expression.matrix = expr_swapped,
+      mapq.unique = 99, write.bams = FALSE
+    )),
+    "Order of"
+  )
+})

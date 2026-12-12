@@ -1,3 +1,57 @@
+# Strict canonical path resolver that eliminates lexical `.` and `..` segments
+# EVEN when intermediate parent directories do not yet exist (fixes T1 alias bypass:
+# e.g., `missing/../a.bam` resolves to `<cwd>/a.bam` BEFORE `dir.create("missing")`).
+.resolve_canonical_path <- function(paths) {
+  cwd <- base::normalizePath(base::getwd(), winslash = "/", mustWork = TRUE)
+  resolve_one <- function(p) {
+    p <- base::path.expand(p)
+    p <- base::gsub("\\\\", "/", p)
+    is.abs <- base::grepl("^(/|[A-Za-z]:/)", p)
+    full <- if (is.abs) p else base::paste0(cwd, "/", p)
+    # Walk segment-by-segment: resolve every existing prefix with normalizePath (honouring
+    # real POSIX symlinks!), and lexically collapse `.` and `..` across non-existent tails.
+    prefix <- if (base::grepl("^[A-Za-z]:/", full)) base::substr(full, 1L, 2L) else ""
+    rest <- if (base::nzchar(prefix)) base::substr(full, 4L, base::nchar(full)) else full
+    segs <- base::strsplit(rest, "/", fixed = TRUE)[[1L]]
+    cur <- if (base::nzchar(prefix)) base::paste0(prefix, "/") else "/"
+    pending <- base::character(0)
+    for (sg in segs) {
+      if (!base::nzchar(sg) || sg == ".") next
+      if (sg == "..") {
+        if (base::length(pending) > 0L) {
+          pending <- pending[-base::length(pending)]
+        } else {
+          cur <- base::dirname(cur)
+          if (base::dir.exists(cur)) cur <- base::normalizePath(cur, winslash = "/", mustWork = TRUE)
+        }
+      } else if (base::length(pending) == 0L) {
+        cand <- if (cur == "/" || base::grepl("^[A-Za-z]:/$", cur)) base::paste0(cur, sg) else base::file.path(cur, sg)
+        if (base::dir.exists(cand) || base::file.exists(cand)) {
+          cur <- base::normalizePath(cand, winslash = "/", mustWork = TRUE)
+        } else {
+          pending <- sg
+        }
+      } else {
+        pending <- base::c(pending, sg)
+      }
+    }
+    if (base::length(pending) == 0L) return(cur)
+    if (cur == "/" || base::grepl("^[A-Za-z]:/$", cur)) {
+      return(base::paste0(cur, base::paste(pending, collapse = "/")))
+    }
+    base::do.call(base::file.path, base::c(base::list(cur), base::as.list(pending)))
+  }
+  base::vapply(paths, resolve_one, base::character(1), USE.NAMES = FALSE)
+}
+
+# Return all canonical BAM + sidecar index paths (.bam.bai and .bai) for a vector of BAM paths
+.bam_and_sidecar_paths <- function(paths) {
+  c.paths <- .resolve_canonical_path(paths)
+  bai1 <- base::paste0(c.paths, ".bai")
+  bai2 <- base::sub("\\.bam$", ".bai", c.paths, ignore.case = TRUE)
+  base::unique(base::c(c.paths, bai1, bai2))
+}
+
 # Helper: safely sort & index a BAM without clobbering existing .sorted.bam files
 .ensure_bam_index <- function(bam.path, make.index = FALSE) {
   bam.index <- base::paste0(bam.path, ".bai")
@@ -14,7 +68,7 @@
   if (idx.ok && base::file.exists(bam.index)) return(bam.path)
   sorted.prefix <- base::paste0(bam.path, ".sorted")
   sorted.bam <- base::paste0(sorted.prefix, ".bam")
-  if (base::file.exists(sorted.bam)) {
+  if (base::file.exists(sorted.bam) || base::file.exists(base::paste0(sorted.bam, ".bai"))) {
     sorted.prefix <- base::tempfile(pattern = base::paste0(base::basename(bam.path), ".sorted_"),
                                     tmpdir = base::dirname(bam.path))
   }
@@ -120,41 +174,48 @@ remove_noise_from_bams <- function(
     base::stop("Input BAM file(s) not found: ", base::paste(missing.b, collapse = ", "))
   }
 
-  # Resolve canonical paths and prevent ANY input/output or duplicate-output collision (T1)
-  norm_path <- function(p) {
-    d <- base::dirname(p)
-    d.norm <- base::vapply(d, function(x) {
-      if (base::dir.exists(x)) base::normalizePath(x, winslash = "/", mustWork = TRUE)
-      else base::normalizePath(x, winslash = "/", mustWork = FALSE)
-    }, base::character(1))
-    base::file.path(d.norm, base::basename(p))
-  }
-  in.canon <- base::normalizePath(bams, winslash = "/", mustWork = TRUE)
-  out.canon <- norm_path(destination.files)
+  # Strict canonical path resolution BEFORE creating any directories (prevents alias bypass like missing/../a.bam; fixes T1)
+  in.protected <- .bam_and_sidecar_paths(bams)
+  out.canon <- .resolve_canonical_path(destination.files)
+  out.bai.canon <- base::paste0(out.canon, ".bai")
   if (base::anyDuplicated(out.canon)) {
     base::stop("destination.files contains duplicate paths; supply unique output filenames for each BAM")
   }
-  colliding <- base::intersect(out.canon, in.canon)
+  out.all <- base::unique(base::c(out.canon, out.bai.canon))
+  colliding <- base::intersect(out.all, in.protected)
   if (base::length(colliding) > 0L) {
     base::stop(
-      "destination.files collides with input BAM path(s) (refusing to overwrite input data): ",
+      "destination.files (or index sidecar) collides with input BAM/index path(s) (refusing to overwrite input data): ",
       base::paste(colliding, collapse = ", ")
     )
   }
   if (!base::isTRUE(overwrite)) {
-    existing <- destination.files[base::file.exists(destination.files)]
+    existing <- out.canon[base::file.exists(out.canon)]
     if (base::length(existing) > 0L) {
       base::stop(
         "destination.files already exist (set overwrite = TRUE to replace): ",
         base::paste(existing, collapse = ", ")
       )
     }
+    existing.bai <- out.bai.canon[base::file.exists(out.bai.canon)]
+    if (base::length(existing.bai) > 0L) {
+      base::stop(
+        "destination BAM index sidecar(s) already exist (set overwrite = TRUE to replace): ",
+        base::paste(existing.bai, collapse = ", ")
+      )
+    }
   }
 
   # Validate BAM vs expression sample names when both are identifiable
   expr.cn <- base::colnames(expression.matrix)
-  if (!base::is.null(expr.cn) && base::all(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
-    base::stop("Order of bams does not match colnames(expression.matrix); align inputs before BAM filtering")
+  bam.base <- base::basename(bams)
+  if (!base::is.null(expr.cn)) {
+    if (base::all(expr.cn %in% bams) && !base::identical(expr.cn, bams)) {
+      base::stop("Order of bams does not match colnames(expression.matrix); align inputs before BAM filtering")
+    }
+    if (base::all(expr.cn %in% bam.base) && !base::identical(expr.cn, bam.base)) {
+      base::stop("Order of basename(bams) does not match colnames(expression.matrix); align inputs before BAM filtering")
+    }
   }
 
   thr.vec <- .align_sample_thresholds(noise.thresholds, base::ncol(expression.matrix), expr.cn)
@@ -171,11 +232,11 @@ remove_noise_from_bams <- function(
     bams[j] <- .ensure_bam_index(bams[j], make.index = make.index)
   }
 
-  # Re-check against any newly generated sorted BAMs
-  in.canon.post <- base::normalizePath(bams, winslash = "/", mustWork = TRUE)
-  colliding.post <- base::intersect(out.canon, in.canon.post)
+  # Re-check against any newly generated sorted BAMs + sidecars
+  in.protected <- base::unique(base::c(in.protected, .bam_and_sidecar_paths(bams)))
+  colliding.post <- base::intersect(out.all, in.protected)
   if (base::length(colliding.post) > 0L) {
-    base::stop("destination.files collides with sorted input BAM path(s): ", base::paste(colliding.post, collapse = ", "))
+    base::stop("destination.files collides with sorted input BAM/index path(s): ", base::paste(colliding.post, collapse = ", "))
   }
 
   # Reduce retained exons into sorted disjoint intervals per chromosome.
@@ -238,14 +299,45 @@ remove_noise_from_bams <- function(
     }
   ))
 
-  # Atomic staging per BAM: write to unique temp file in destination dir, verify, then rename
+  # Atomic staging & rollback-protected publication per BAM (fixes T1 completely)
+  publish_file <- function(src, dst) {
+    if (base::isTRUE(base::file.rename(src, dst))) return(TRUE)
+    # Cross-device fallback: copy to sibling temp next to dst first, then atomic rename
+    sib <- base::tempfile(pattern = ".noisyr_pub_", tmpdir = base::dirname(dst))
+    on.exit(if (base::file.exists(sib)) base::unlink(sib), add = TRUE)
+    if (!base::isTRUE(base::file.copy(src, sib, overwrite = TRUE))) return(FALSE)
+    if (!base::isTRUE(base::file.rename(sib, dst))) return(FALSE)
+    base::unlink(src)
+    TRUE
+  }
+
   filter_one <- function(j) {
     base::message("  denoising BAM file ", j, " of ", base::length(bams))
-    dest <- destination.files[j]
-    dest.dir <- base::dirname(dest)
-    if (!base::dir.exists(dest.dir)) base::dir.create(dest.dir, recursive = TRUE, showWarnings = FALSE)
-    stage <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = dest.dir, fileext = ".bam")
+    dest.raw <- out.canon[j]
+    dest.dir <- base::dirname(dest.raw)
+    if (!base::dir.exists(dest.dir)) {
+      base::dir.create(dest.dir, recursive = TRUE, showWarnings = FALSE)
+    }
+    # Re-resolve AFTER parent creation so symlinks/aliases are verified immediately before staging & publishing
+    real.dir <- base::normalizePath(dest.dir, winslash = "/", mustWork = TRUE)
+    dest <- base::file.path(real.dir, base::basename(dest.raw))
+    dest.bai <- base::paste0(dest, ".bai")
+    if (dest %in% in.protected || (base::isTRUE(make.index) && dest.bai %in% in.protected)) {
+      base::stop("Resolved destination path collides with protected input BAM/index: ", dest)
+    }
+    if (!base::isTRUE(overwrite)) {
+      if (base::file.exists(dest)) {
+        base::stop("Destination BAM already exists (overwrite = FALSE): ", dest)
+      }
+      if (base::isTRUE(make.index) && base::file.exists(dest.bai)) {
+        base::stop("Destination BAM index already exists (overwrite = FALSE): ", dest.bai)
+      }
+    }
+
+    stage <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = real.dir, fileext = ".bam")
     stage.bai <- base::paste0(stage, ".bai")
+    bak.bam <- NULL
+    bak.bai <- NULL
     base::on.exit({
       if (base::file.exists(stage)) base::unlink(stage)
       if (base::file.exists(stage.bai)) base::unlink(stage.bai)
@@ -261,24 +353,57 @@ remove_noise_from_bams <- function(
     if (!base::file.exists(stage)) {
       base::stop("Staged BAM output was not created: ", stage)
     }
-    if (base::file.exists(dest) && base::isTRUE(overwrite)) {
-      base::unlink(dest)
-      if (base::file.exists(base::paste0(dest, ".bai"))) base::unlink(base::paste0(dest, ".bai"))
+    if (base::isTRUE(make.index) && !base::file.exists(stage.bai)) {
+      base::stop("Staged BAM index was not created: ", stage.bai)
     }
-    ok.mv <- base::file.rename(stage, dest)
-    if (!base::isTRUE(ok.mv)) {
-      ok.cp <- base::file.copy(stage, dest, overwrite = TRUE)
-      if (!base::isTRUE(ok.cp)) base::stop("Failed to move staged BAM to destination: ", dest)
-      base::unlink(stage)
+
+    # Final pre-publication identity & no-clobber gate
+    dest.final <- .resolve_canonical_path(dest)
+    if (dest.final %in% in.protected || (base::isTRUE(make.index) && base::paste0(dest.final, ".bai") %in% in.protected)) {
+      base::stop("Pre-publication check blocked collision with input BAM/index: ", dest.final)
     }
-    if (base::isTRUE(make.index) && base::file.exists(stage.bai)) {
-      dest.bai <- base::paste0(dest, ".bai")
-      ok.mv.i <- base::file.rename(stage.bai, dest.bai)
-      if (!base::isTRUE(ok.mv.i)) {
-        base::file.copy(stage.bai, dest.bai, overwrite = TRUE)
-        base::unlink(stage.bai)
+    if (!base::isTRUE(overwrite)) {
+      if (base::file.exists(dest) || (base::isTRUE(make.index) && base::file.exists(dest.bai))) {
+        base::stop("Pre-publication check refused to overwrite existing output: ", dest)
       }
     }
+
+    # Recoverable backup when overwrite = TRUE so partial BAM/index publication never corrupts old files
+    if (base::isTRUE(overwrite)) {
+      if (base::file.exists(dest)) {
+        bak.bam <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".bam")
+        if (!base::isTRUE(base::file.rename(dest, bak.bam))) {
+          base::stop("Failed to back up existing destination BAM before replacement: ", dest)
+        }
+      }
+      if (base::file.exists(dest.bai)) {
+        bak.bai <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".bai")
+        if (!base::isTRUE(base::file.rename(dest.bai, bak.bai))) {
+          if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::file.rename(bak.bam, dest)
+          base::stop("Failed to back up existing destination BAM index before replacement: ", dest.bai)
+        }
+      }
+    }
+
+    rollback <- function() {
+      if (base::file.exists(dest)) base::unlink(dest)
+      if (base::file.exists(dest.bai)) base::unlink(dest.bai)
+      if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::file.rename(bak.bam, dest)
+      if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::file.rename(bak.bai, dest.bai)
+    }
+
+    if (!publish_file(stage, dest)) {
+      rollback()
+      base::stop("Failed to publish staged BAM to destination: ", dest)
+    }
+    if (base::isTRUE(make.index)) {
+      if (!publish_file(stage.bai, dest.bai)) {
+        rollback()
+        base::stop("Failed to publish staged BAM index to destination: ", dest.bai)
+      }
+    }
+    if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::unlink(bak.bam)
+    if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::unlink(bak.bai)
     dest
   }
 

@@ -185,16 +185,42 @@ eval_selection <- function(selected, truth.lin){
              F1 = if(k > 0 && tp > 0) 2 * p * rcl / (p + rcl) else 0)
 }
 
-## Precision-recall curve of an edge ranking; n.true is the total number of true
-## edges, if some are missing from `score` (e.g. outside the top.m pre-filter)
+## Tie-averaged precision-recall curve of an edge ranking; n.true is the total
+## number of true edges. Averages precision/recall across tied score blocks so
+## AUPR and best F1 never depend on arbitrary tie order.
 pr_curve <- function(score, is.true, n.true = sum(is.true)){
+  if(n.true <= 0 || length(score) == 0) {
+    return(list(aupr = 0, best.k = 0L, best.f1 = 0,
+                curve = data.frame(k = integer(0), precision = numeric(0), recall = numeric(0))))
+  }
   o <- order(score, decreasing = TRUE)
-  tp <- cumsum(is.true[o])
-  k <- seq_along(o)
-  prec <- tp / k
-  rec <- tp / n.true
-  f1 <- ifelse(tp > 0, 2 * prec * rec / (prec + rec), 0)
-  list(aupr = sum(prec[is.true[o]]) / n.true,   # average precision
-       best.k = which.max(f1), best.f1 = max(f1),
+  sc <- score[o]
+  tr <- as.logical(is.true[o])
+  # Collapse tied score blocks cleanly (exact Davis-Goadrich / tie-averaged AP)
+  n <- length(sc)
+  blk_end <- which(c(sc[-n] != sc[-1L], TRUE))
+  blk_start <- c(1L, blk_end[-length(blk_end)] + 1L)
+  blk_n <- blk_end - blk_start + 1L
+  cum_tp <- cumsum(tr)
+  blk_tp_end <- cum_tp[blk_end]
+  blk_tp_prev <- c(0, blk_tp_end[-length(blk_tp_end)])
+  blk_tp <- blk_tp_end - blk_tp_prev
+  # Expected precision across random tie-breaking within each block
+  aupr <- 0
+  for(b in seq_along(blk_end)) {
+    if(blk_tp[b] <= 0) next
+    p_blk <- blk_tp[b] / blk_n[b]
+    k_seq <- blk_start[b]:blk_end[b]
+    tp_exp <- blk_tp_prev[b] + p_blk * seq_len(blk_n[b])
+    aupr <- aupr + sum((tp_exp / k_seq) * p_blk)
+  }
+  aupr <- aupr / n.true
+  k <- blk_end
+  prec <- blk_tp_end / k
+  rec <- blk_tp_end / n.true
+  f1 <- ifelse(blk_tp_end > 0, 2 * prec * rec / (prec + rec), 0)
+  best_i <- which.max(f1)
+  list(aupr = aupr,
+       best.k = k[best_i], best.f1 = f1[best_i],
        curve = data.frame(k = k, precision = prec, recall = rec))
 }

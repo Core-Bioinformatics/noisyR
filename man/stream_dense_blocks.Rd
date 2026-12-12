@@ -4,7 +4,12 @@
 \alias{stream_dense_blocks}
 \title{Create a column-block edge stream over a dense adjacency matrix}
 \usage{
-stream_dense_blocks(mat, symmetric = NULL, block.cols = 250L)
+stream_dense_blocks(
+  mat,
+  symmetric = NULL,
+  block.cols = 250L,
+  exclude.self = TRUE
+)
 }
 \arguments{
 \item{mat}{numeric adjacency matrix (square or rectangular)}
@@ -13,6 +18,8 @@ stream_dense_blocks(mat, symmetric = NULL, block.cols = 250L)
 entries only (if \code{NULL}, inferred via symmetry check)}
 
 \item{block.cols}{number of target columns emitted per chunk; default 250}
+
+\item{exclude.self}{logical; exclude self-loop entries; default \code{TRUE}}
 }
 \value{
 A function \code{function(callback)} that invokes
@@ -21,7 +28,9 @@ A function \code{function(callback)} that invokes
 \description{
 Wraps a numeric adjacency matrix into a zero-copy chunk iterator
 compatible with \code{\link{prepare_adjacency_edges_streaming}} and
-\code{\link{noisyr_adjacency_streaming}}.
+\code{\link{noisyr_adjacency_streaming}}. Uses distinct \code{R}/\code{C}
+axis IDs for unnamed rectangular matrices and handles forced
+\code{symmetric = TRUE} consistently with \code{\link{prepare_adjacency_edges}}.
 }
 \examples{
 set.seed(1)

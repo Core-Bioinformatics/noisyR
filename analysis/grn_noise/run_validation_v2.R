@@ -1,17 +1,17 @@
-## Wave 4 GRN validation, calibration & stress-gate suite:
-## Evaluates noisyr::noisyr_adjacency() (top-set overlap default, exact FWER
-## calibration, within_target & degree_preserving nulls, lcb rule, streaming)
-## against IDR (Li et al. 2011), Empirical-Bayes locfdr, pooled Permutation FDR (5%),
-## Stability Selection, and Oracle across:
+## Wave 5 GRN validation, calibration & stress-gate suite:
+## Evaluates noisyr::noisyr_adjacency() (top-set overlap default, exact & joint FWER
+## calibration, within_target / Curveball degree_preserving / expected_degree nulls,
+## lcb rule, streaming) against IDR (Li et al. 2011), Empirical-Bayes locfdr,
+## pooled Permutation FDR (5%), Stability Selection, and Oracle across:
 ##   0. Quantitative Stress & Calibration Gates: C1 density tracking (200..20,000),
 ##      C2 independent per-fold strengths, G1 multi-trial null FWER, G2 target-hub
-##      degree-heterogeneity null, R1 sparse regulator FDR.
+##      degree-heterogeneity null (Curveball degree_preserving vs expected_degree).
 ##   1. Nonlinear Hill-kinetics + Negative-Binomial + scRNA-seq dropout (G=400 & G=1500)
 ##      with real GENIE3-RF (bounded thread budget), Ridge, and CLR — evaluating
-##      streaming on actual selected edge identities and comparing exchangeable vs
-##      within_target nulls.
-##   2. Independent TF Perturbation-Response Validation (simulated TF knock-down
-##      differential-expression ground truth decoupled from observational noise).
+##      streaming on actual selected edge identities and its own consensus ranking AUPR.
+##   2. Simulated Intervention-Response Sensitivity (synthetic knock-down response
+##      generated from the simulation's true weight matrix W_true with independent
+##      observation noise — NOT real experimental Perturb-seq data).
 ##   3. Matched-distribution Regulator QC (cell-permuted decoy TFs passing through
 ##      the exact same preprocessing and inference pipeline).
 ##
@@ -134,11 +134,12 @@ g2_res <- vapply(seq_len(20L), function(t) {
   c(
     exch = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "exchangeable", warn.overlap = FALSE)$n.edges),
     wt   = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "within_target", warn.overlap = FALSE)$n.edges),
-    deg  = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "degree_preserving", warn.overlap = FALSE)$n.edges)
+    deg  = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "degree_preserving", n.perm = 199L, seed = t, warn.overlap = FALSE)$n.edges),
+    expd = suppressMessages(noisyr::noisyr_adjacency(rr, symmetric = FALSE, null.model = "expected_degree", warn.overlap = FALSE)$n.edges)
   )
-}, numeric(3))
-cat(sprintf("  G2 target-hub null (20 trials): mean K exchangeable=%.1f | within_target=%.1f | degree_preserving=%.1f\n",
-            mean(g2_res["exch", ]), mean(g2_res["wt", ]), mean(g2_res["deg", ])))
+}, numeric(4))
+cat(sprintf("  G2 target-hub null (20 trials): mean K exchangeable=%.1f | within_target=%.1f | degree_preserving=%.1f | expected_degree=%.1f\n",
+            mean(g2_res["exch", ]), mean(g2_res["wt", ]), mean(g2_res["deg", ]), mean(g2_res["expd", ])))
 stopifnot(mean(g2_res["wt", ]) <= 5, mean(g2_res["deg", ]) <= 5)
 
 stress_df <- do.call(rbind, c1_rows)
@@ -219,17 +220,26 @@ run_scenario <- function(label, expr, net, infer.fn, symmetric, top.m, n.rep = 3
           eval_selection(res_wt$selected, truth.lin),
           sprintf("status=%s", res_wt$status))
 
-  # 4. noisyR single-pass streaming evaluated on ACTUAL selected edge identities!
+  # 4. noisyR single-pass streaming evaluated on ACTUAL selected edge identities & OWN consensus ranking AUPR!
   streams <- lapply(reps$adj.list, noisyr::stream_dense_blocks, symmetric = symmetric, block.cols = 100L)
   t_st <- system.time(
     res_st <- suppressMessages(suppressWarnings(
       noisyr::noisyr_adjacency_streaming(streams, top.m = top.m, symmetric = symmetric,
-                                         full.adj = full.adj, two.pass = FALSE,
+                                         full.adj = NULL, two.pass = FALSE,
                                          similarity.measure = "topset", similarity.threshold = "auto",
                                          n.cores = n.cores, seed = 1L)
     ))
   )[3]
-  add_row("noisyR-streaming (actual IDs)", "stream_full", pr.full$aupr,
+  st.et <- res_st$edges$edge.table
+  st.ri <- match(st.et$from, rownames(full.adj))
+  st.cj <- match(st.et$to, colnames(full.adj))
+  st.lin <- if (symmetric) pmin(st.ri, st.cj) + (pmax(st.ri, st.cj) - 1L) * nrow(full.adj) else st.ri + (st.cj - 1L) * nrow(full.adj)
+  st.w <- numeric(length(idx))
+  st.pos <- match(st.lin, idx)
+  st.ok <- !is.na(st.pos)
+  st.w[st.pos[st.ok]] <- res_st$edges$consensus.score[st.ok]
+  pr.st <- pr_curve(st.w, idx %in% truth.lin)
+  add_row("noisyR-streaming (own ranking)", "stream_cons", pr.st$aupr,
           eval_edge_table(res_st$selected.edges, full.adj, symmetric, truth.lin),
           sprintf("t=%.2fs", t_st))
 
@@ -336,18 +346,17 @@ cat(sprintf("  Calibrated (thr=0.30 & q<=0.05): TPR=%.3f, FPR=%.3f\n",
             mean(reg_qc$reproducible[reg_qc$is_active]),
             mean(reg_qc$reproducible[!reg_qc$is_active])))
 
-## 2b. Independent TF Perturbation-Response Validation -------------------------
-cat("\n=== Independent TF Perturbation-Response Validation (G=400, Ridge GRN) ===\n")
+## 2b. Simulated Intervention-Response Sensitivity (synthetic W_true knock-down) --
+cat("\n=== Simulated Intervention-Response Sensitivity (G=400, synthetic W_true knock-down) ===\n")
 set.seed(808L)
-# Simulate independent Perturb-seq knock-down experiments for all 40 TFs (completely
-# decoupled from the observational scRNA-seq noise used to infer the GRN).
+# Note: synthetic intervention response derived from the simulation's true weight
+# matrix W_true with independent Gaussian noise (tests sensitivity to simulated
+# causal cascade under observational GRN noise; not real experimental Perturb-seq).
 reps_p <- infer_grn_replicates(expr_nl, function(x) infer_ridge(x, n.tf = net400$n.tf),
                                n.rep = 3L, seed = 42L, include.full = TRUE, n.cores = n.cores)
 res_p <- suppressMessages(suppressWarnings(
   noisyr::noisyr_adjacency(reps_p, symmetric = FALSE, top.m = 10L * net400$G, similarity.threshold = 0.30)
 ))
-# Independent causal perturbation evidence: knock down each TF by 80% and compute
-# direct + noise-corrupted differential-expression z-scores across 200 perturbed vs 200 control cells
 W_true <- matrix(0, net400$G, net400$G)
 W_true[cbind(net400$edges$from, net400$edges$to)] <- net400$edges$beta
 pert_hits <- matrix(FALSE, net400$n.tf, net400$G)
@@ -358,13 +367,12 @@ for (tf_i in seq_len(net400$n.tf)) {
   pert_hits[tf_i, ] <- stats::p.adjust(p_pert, method = "BH") <= 0.05
 }
 pert_hits[cbind(seq_len(net400$n.tf), seq_len(net400$n.tf))] <- FALSE
-# Compare perturbation-response validation rate of noisyR selected edges vs background
 sel_tf <- match(res_p$selected.edges$from, paste0("g", seq_len(net400$G)))
 sel_tg <- match(res_p$selected.edges$to, paste0("g", seq_len(net400$G)))
 ok_p <- !is.na(sel_tf) & sel_tf <= net400$n.tf & !is.na(sel_tg)
 sel_hit_rate <- mean(pert_hits[cbind(sel_tf[ok_p], sel_tg[ok_p])])
 bg_hit_rate <- mean(pert_hits[row(pert_hits) != col(pert_hits)])
-cat(sprintf("  noisyR selected K=%d -> independent Perturb-seq validation rate=%.3f vs background=%.3f (enrichment=%.1fx)\n",
+cat(sprintf("  noisyR selected K=%d -> simulated intervention-response rate=%.3f vs background=%.3f (enrichment=%.1fx)\n",
             res_p$n.edges, sel_hit_rate, bg_hit_rate, sel_hit_rate / max(bg_hit_rate, 1e-6)))
 
 summary_df <- do.call(rbind, all.res)

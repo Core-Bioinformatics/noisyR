@@ -92,7 +92,7 @@ cast_gtf_to_genes <- function(
         first.match <- matches[base::match(base::seq_len(base::nrow(gtf)), att.row[matches])]
         raw.vals <- base::sub(pattern, "", att.flat[first.match], perl = TRUE)
         gene_id <- base::gsub('^"|"$|;$', "", base::trimws(raw.vals))
-        gene_id[base::is.na(first.match)] <- NA_character_
+        gene_id[base::is.na(first.match) | !base::nzchar(gene_id)] <- NA_character_
         # Decode GFF3 percent-encoding if present
         pct <- !base::is.na(gene_id) & base::grepl("%[0-9A-Fa-f]{2}", gene_id)
         if (base::any(pct)) {

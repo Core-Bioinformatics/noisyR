@@ -9,7 +9,8 @@ split_spatial_blocks(
   n.rep = 4L,
   groups = NULL,
   buffer = 0,
-  seed = NULL
+  seed = NULL,
+  group.scope = c("shared_coordinates", "independent_slides")
 )
 }
 \arguments{
@@ -24,6 +25,13 @@ split_spatial_blocks(
 no exclusions)}
 
 \item{seed}{optional integer seed for reproducible partitioning}
+
+\item{group.scope}{coordinate-system relationship across \code{groups} when
+\code{groups} is supplied and \code{buffer > 0}: \code{"shared_coordinates"}
+(default; groups share one physical coordinate frame such as spatial tiles on
+a tissue slide, so buffer distances are enforced across folds) or
+\code{"independent_slides"} (each group has its own local coordinate origin
+and no cross-slide spatial distance is computed)}
 }
 \value{
 A list of length \code{n.rep} containing disjoint integer index vectors,
