@@ -107,19 +107,23 @@ sparse-native \eqn{O(\text{nnz})} sufficient statistics and cancellation-free
 direct centering of occupied target columns, and computes
 representation-, name-, and replicate-order-invariant finite-sample empirical
 tail p-values with BH \code{q_value} and explicit \code{calibration_status}.
-By default (\code{null.method = "permutation"}), partitions active regulators
-into disjoint, gap-aware degree-matched equivalence strata (never splitting
-tied degrees) and tests regulator-specific target-profile reproducibility
-conditional on regulator degree under the finite relabelling group
-\eqn{S_P^R} (all \eqn{m^R} ordered \eqn{R}-tuples across intact replicate
-matrices; Hemerik & Goeman 2018), using exact enumeration when
-\eqn{m^R \le \min(B_{\max}, 10000)} and uniform Monte Carlo (or exact
-Besag-Clifford 1991 sequential stopping when \code{adaptive.perm = TRUE})
-otherwise. Because inference is conditional on degree, persistent degree
-alone without regulator-specific target preference does not generate false
-discoveries, and an entire degree stratum composed solely of identical
+By default (\code{null.method = "permutation"}), tests regulator-specific
+target-profile reproducibility conditional on exact per-replicate active
+degree under the finite relabelling group
+\eqn{\mathcal{G}_{\mathrm{deg}} = \prod_{r=1}^R \prod_d S_{C_r(d)}} (all
+\eqn{\prod_{r=1}^R |C_r(d_{i,r})|} ordered \eqn{R}-tuples permuting
+regulators strictly within their exact replicate-\eqn{r} degree class
+\eqn{C_r(d)} across intact replicate matrices; Hemerik & Goeman 2018), using
+exact mixed-radix enumeration when \eqn{\prod_r |C_r(d_{i,r})| \le
+\min(B_{\max}, 10000)} and uniform Monte Carlo (or exact Besag-Clifford 1991
+sequential stopping when \code{adaptive.perm = TRUE}) otherwise. Regulators
+whose exact degree-conditioned orbit has fewer than 20 elements report
+\code{calibration_status = "insufficient_null_support"} and abstain unless
+\code{allow.uncalibrated = TRUE}. Because inference conditions on exact
+replicate-level degree, persistent degree heterogeneity alone does not
+generate false discoveries, and a degree class composed solely of identical
 co-regulated regulators conservatively abstains; \code{null.method =
-"cross_regulator"} compares against symmetrised degree-matched
+"cross_regulator"} compares against symmetrised exact-degree-matched
 cross-regulator pairs.
 }
 \examples{

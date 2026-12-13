@@ -1320,13 +1320,17 @@ test_that("Wave 7 release-gate: regulator permutation R1/R3, nested Curveball G2
   expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = TRUE, n.perm = 500L, seed = 1L)$reproducible), 0L)
   expect_equal(sum(calculate_regulator_reproducibility(reps_blk, center.targets = FALSE, n.perm = 500L, seed = 1L)$reproducible), 0L)
 
-  # 1d. Co-regulated 10-TF module power (degree-matched background) + adaptive_perm + replicate-order invariance
+  # 1d. Co-regulated 10-TF module power (exact degree-matched background with heavy decoys) + adaptive_perm + order invariance
   set.seed(704)
   reps_mod <- replicate(3, {
     x <- matrix(0, 100, 300)
-    for (j in 1:20) x[sample.int(100, 40), j] <- if (j <= 5) 100 else 1
+    # Give every regulator exactly 8 random hits in the 20 shared decoy columns (heavy 100 in 1:5, 1 in 6:20)
+    for (i in 1:100) {
+      dj <- sample.int(20L, 8L)
+      x[i, dj] <- ifelse(dj <= 5L, 100, 1)
+    }
     x[1:10, 21:50] <- matrix(runif(300, 0.9, 1.1), 10, 30)
-    # Give null background TFs (11..100) comparable random degree (~30) so module is tested against degree-matched peers
+    # Give null background TFs (11..100) exact matching degree (30 + 8 = 38) so module is tested in exact degree group
     for (i in 11:100) x[i, sample(51:300, 30L)] <- runif(30, 0.9, 1.1)
     Matrix::Matrix(x, sparse = TRUE)
   }, simplify = FALSE)
@@ -1678,4 +1682,208 @@ test_that("Wave 8 release-gate hardening: S_P^R regulator null, complete Curveba
   expect_equal(attr(sp_1e9, "min_cross_fold_dist"), 1, tolerance = 1e-10)
   expect_error(split_spatial_blocks(cbind(1:4, 0), groups = c("", "a", "a", "b"), leave.one.slide.out = TRUE), "empty or whitespace")
   expect_error(split_spatial_blocks(cbind(1:6, 0), n.rep = 2.5), "integer")
+})
+
+test_that("Wave 9: exact degree-group regulator QC, watched Curveball, parity-split saddlepoint, universe/provenance/log-p", {
+  skip_if_not_installed("Matrix")
+
+  # 1. Exact per-replicate degree-conditioned null eliminates 25-vs-15 and 1-vs-19 hot-target-pool FDR inflation
+  set.seed(901)
+  make_deg_pool <- function(degs, n_t = 200L, pool = 40L, R = 3L) {
+    nr <- length(degs)
+    lapply(seq_len(R), function(r) {
+      m <- matrix(0, nr, n_t, dimnames = list(paste0("R", seq_len(nr)), paste0("G", seq_len(n_t))))
+      for (i in seq_len(nr)) {
+        idx <- sample(seq_len(pool), degs[i])
+        m[i, idx] <- stats::runif(degs[i], 0.5, 1.5)
+      }
+      Matrix::Matrix(m, sparse = TRUE)
+    })
+  }
+  reps_25_15 <- make_deg_pool(c(rep(25L, 12L), rep(15L, 12L)), n_t = 200L, pool = 40L, R = 3L)
+  qc_25_15 <- calculate_regulator_reproducibility(reps_25_15, method = "cosine", center.targets = FALSE,
+                                                  similarity.threshold = 0.2, n.perm = 300L, seed = 1L)
+  expect_equal(sum(qc_25_15$reproducible), 0L)
+
+  # 1 vs 19 (saturated vs sparse): exact degree classes keep 0 false discoveries
+  set.seed(902)
+  reps_1_19 <- lapply(1:3, function(r) {
+    m <- matrix(0, 20, 20, dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
+    for (i in 1:10) {
+      elig <- setdiff(1:20, i)
+      m[i, elig] <- stats::runif(length(elig), 1, 2)
+    }
+    for (i in 11:20) {
+      elig <- setdiff(1:20, i)
+      m[i, sample(elig, 1L)] <- stats::runif(1L, 1, 2)
+    }
+    Matrix::Matrix(m, sparse = TRUE)
+  })
+  qc_1_19 <- calculate_regulator_reproducibility(reps_1_19, method = "cosine", center.targets = FALSE,
+                                                 similarity.threshold = 0.2, n.perm = 300L, seed = 2L)
+  expect_equal(sum(qc_1_19$reproducible), 0L)
+
+  # 2. Sparse 1-coordinate cosine parity (1 - diag(3)) == dense (0/3 discoveries, p = 1)
+  m3 <- 1 - diag(3)
+  dimnames(m3) <- list(paste0("G", 1:3), paste0("G", 1:3))
+  qc_c_d <- calculate_regulator_reproducibility(list(m3, m3), method = "cosine", center.targets = FALSE,
+                                                exclude.self = TRUE, similarity.threshold = 0.1, n.perm = 100L, seed = 1L)
+  qc_c_s <- calculate_regulator_reproducibility(list(Matrix::Matrix(m3, sparse = TRUE), Matrix::Matrix(m3, sparse = TRUE)),
+                                                method = "cosine", center.targets = FALSE,
+                                                exclude.self = TRUE, similarity.threshold = 0.1, n.perm = 100L, seed = 1L)
+  expect_equal(qc_c_s$p_value, qc_c_d$p_value, tolerance = 1e-12)
+  expect_equal(sum(qc_c_s$reproducible), 0L)
+
+  # 3. Exact common-support Spearman removes 20/20 self-excluded rank-shift phantom discoveries
+  m_sp20 <- matrix(1:20, 20, 20, byrow = TRUE, dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
+  qc_sp20 <- calculate_regulator_reproducibility(list(m_sp20, m_sp20), method = "spearman",
+                                                 center.targets = FALSE, exclude.self = TRUE,
+                                                 similarity.threshold = 0.1, n.perm = 200L, seed = 1L)
+  expect_equal(sum(qc_sp20$reproducible), 0L)
+  expect_true(all(qc_sp20$p_value == 1))
+
+  # 4. Exact IEEE-754 replicate-reversal invariance under 1e-13 perturbations (dense & sparse)
+  set.seed(904)
+  m_p1 <- matrix(1 + sample(1:20, 400, replace = TRUE) * 1e-13, 20, 20,
+                 dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
+  m_p2 <- matrix(1 + sample(1:20, 400, replace = TRUE) * 1e-13, 20, 20,
+                 dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
+  qc_rev_a <- calculate_regulator_reproducibility(list(m_p1, m_p2), method = "pearson", n.perm = 200L, seed = 7L)
+  qc_rev_b <- calculate_regulator_reproducibility(list(m_p2, m_p1), method = "pearson", n.perm = 200L, seed = 7L)
+  expect_identical(qc_rev_a$p_value, qc_rev_b$p_value)
+  expect_identical(qc_rev_a$q_value, qc_rev_b$q_value)
+
+  # Continuous-degree hot-target-pool null: 0 false discoveries & honest restriction where exact support < 20
+  set.seed(903)
+  reps_cont <- make_deg_pool(sample(15:35, 100L, replace = TRUE), n_t = 300L, pool = 40L, R = 3L)
+  qc_cont <- calculate_regulator_reproducibility(reps_cont, method = "cosine", center.targets = FALSE,
+                                                 similarity.threshold = 0.2, n.perm = 300L, seed = 3L)
+  expect_equal(sum(qc_cont$reproducible), 0L)
+
+  # 5. Watched Auxiliary-State Curveball: Astra's exact 4x4 exclude.self = TRUE & 4-vertex undirected loopy
+  M4_ex <- rbind(
+    c( 0,  1, 0, 1),
+    c( 0,  0, 1, 0),
+    c(-1,  0, 0, 0),
+    c( 1, -1, 1, 0)
+  )
+  dimnames(M4_ex) <- list(LETTERS[1:4], LETTERS[1:4])
+  u4_ex <- grn_universe(LETTERS[1:4], LETTERS[1:4], symmetric = FALSE, exclude.self = TRUE)
+  e4_ex <- prepare_adjacency_edges(list(M4_ex, M4_ex), weight.mode = "signed", n.total = u4_ex)
+  cb4_ex <- calculate_edge_topset(e4_ex, grid.k = 7, delta = 0, sign.aware = TRUE,
+                                  null.model = "degree_preserving", n.perm = 1000L, seed = 9L)
+  expect_false(isTRUE(cb4_ex$chain_frozen))
+  expect_gt(cb4_ex$n_aux_excursions, 0)
+  h4 <- as.numeric(cb4_ex$null_cum_hits[, 1])
+  expect_equal(sort(unique(h4)), c(2, 5, 7))
+  expect_equal(mean(h4 == 2), 4 / 9, tolerance = 0.06)
+  expect_equal(mean(h4 == 5), 2 / 9, tolerance = 0.06)
+  expect_equal(mean(h4 == 7), 3 / 9, tolerance = 0.06)
+
+  # 4-vertex undirected loopy signed counterexample
+  M4_lp <- matrix(c(
+    1,  1, -1,  0,
+    1,  0,  0, -1,
+   -1,  0,  1,  0,
+    0, -1,  0, -1
+  ), 4, 4, byrow = TRUE, dimnames = list(paste0("V", 1:4), paste0("V", 1:4)))
+  u4_lp <- grn_universe(paste0("V", 1:4), symmetric = TRUE, exclude.self = FALSE)
+  e4_lp <- prepare_adjacency_edges(list(M4_lp, M4_lp), weight.mode = "signed", n.total = u4_lp)
+  cb4_lp <- calculate_edge_topset(e4_lp, grid.k = 6, delta = 0, sign.aware = TRUE,
+                                  null.model = "degree_preserving", n.perm = 500L, seed = 11L)
+  expect_false(isTRUE(cb4_lp$chain_frozen))
+  expect_gt(length(unique(as.numeric(cb4_lp$null_cum_hits[, 1]))), 1L)
+
+  # 6. Universal Parity-Split h = 2 Butler CC1 saddlepoint at q = 129 (beyond old S_cap_odd = 128 cliff!)
+  n_ev9 <- 8L; N_ev9 <- 310L; q_od9 <- 129L; N_od9 <- 310L
+  # 8 balanced spacing-2 strata (155+, 155-) matching 160 each -> 1280 hits + 129 Bernoulli(1/310) matching 0
+  sid9 <- c(rep(seq_len(n_ev9), each = N_ev9), rep(n_ev9 + seq_len(q_od9), each = 2L))
+  rk9 <- matrix(Inf, nrow = length(sid9), ncol = 2L)
+  sg9 <- matrix(0L, nrow = length(sid9), ncol = 2L)
+  # Fill 8 even strata (each has 155+ and 155- in both reps, 80+80=160 sign matches)
+  for (s in seq_len(n_ev9)) {
+    idx <- ((s - 1L) * N_ev9 + 1L):(s * N_ev9)
+    rk9[idx, ] <- 1.0
+    sg9[idx, 1] <- c(rep(1L, 155L), rep(-1L, 155L))
+    sg9[idx, 2] <- c(rep(1L, 80L), rep(-1L, 75L), rep(1L, 75L), rep(-1L, 80L))
+  }
+  # Fill 129 Bernoulli(1/310) odd strata (1 active + edge in rep 1 and 1 in rep 2 at distinct indices)
+  base_o <- n_ev9 * N_ev9
+  for (q in seq_len(q_od9)) {
+    i1 <- base_o + 2L * (q - 1L) + 1L
+    rk9[i1, 1] <- 1.0; sg9[i1, 1] <- 1L
+    rk9[i1 + 1L, 2] <- 1.0; sg9[i1 + 1L, 2] <- 1L
+  }
+  sn9 <- c(rep(as.double(N_ev9), n_ev9), rep(as.double(N_od9), q_od9))
+  out9 <- .Call(noisyr:::.C_noisyr_topset_stratified_c, rk9, sg9, as.double(length(sid9)), 1.0,
+                sid9, sn9, TRUE, TRUE)
+  # Exact truth via FFT/convolve of 8 exact hypergeometric U ~ HG(155, 155, 155) + Binom(129, 1/310)
+  pu <- stats::dhyper(0:155, 155, 155, 155)
+  p_u8 <- pu
+  for (k in 2:8) p_u8 <- stats::convolve(p_u8, rev(pu), type = "open")
+  # H_even = 8 * 310 - 2 * U8 = 2480 - 2 * U8; U8 = 0..1240
+  h_ev_vals <- 2480L - 2L * (0:1240)
+  p_od_all <- stats::dbinom(0:q_od9, q_od9, 1 / N_od9)
+  p_ex9 <- sum(vapply(0:q_od9, function(ho) {
+    if (p_od_all[ho + 1L] < 1e-18) return(0)
+    p_od_all[ho + 1L] * sum(p_u8[h_ev_vals + ho >= 1280L])
+  }, numeric(1)))
+  expect_gt(p_ex9, 0.05)
+  expect_gt(out9$cum_p[1, 1], 0.05)
+  expect_lt(abs(out9$cum_p[1, 1] - p_ex9), 1e-5)
+
+  # 7. Universe exclude.self & symmetric conflict errors
+  u_t <- grn_universe(paste0("G", 1:5), paste0("G", 1:5), symmetric = FALSE, exclude.self = TRUE)
+  m5 <- matrix(1:25, 5, 5, dimnames = list(paste0("G", 1:5), paste0("G", 1:5)))
+  expect_error(prepare_adjacency_edges(list(m5, m5), n.total = u_t, exclude.self = FALSE), "Conflicting exclude.self")
+  expect_error(prepare_adjacency_edges(list(m5, m5), n.total = u_t, symmetric = TRUE), "Conflicting symmetric")
+
+  # 8. True per-edge multi-omic score provenance on edge.table and selected.edges
+  mk_mo <- function(rr_vec) {
+    data.frame(
+      from = paste0("TF", 1:10), to = paste0("G", 1:10),
+      region_id = paste0("REG", 1:10),
+      weight = seq(10, 1),
+      regulator_region_score = rr_vec,
+      stringsAsFactors = FALSE
+    )
+  }
+  mo_a <- suppressMessages(noisyr_adjacency_multiomic(
+    list(mk_mo(c(10, rep(NA_real_, 9))), mk_mo(c(10, rep(NA_real_, 9)))), warn.overlap = FALSE
+  ))
+  mo_b <- suppressMessages(noisyr_adjacency_multiomic(
+    list(mk_mo(c(NA_real_, 9, rep(NA_real_, 8))), mk_mo(c(NA_real_, 9, rep(NA_real_, 8)))), warn.overlap = FALSE
+  ))
+  expect_true(all(c("n_explicit_reps", "n_inherited_reps", "score_provenance") %in% names(mo_a$tf_region$edges$edge.table)))
+  expect_true(all(c("n_explicit_reps", "n_inherited_reps", "score_provenance") %in% names(mo_a$tf_region$selected.edges)))
+  expect_false(identical(mo_a$tf_region$edges$edge.table, mo_b$tf_region$edges$edge.table))
+  expect_identical(
+    mo_a$tf_region$edges$edge.table$score_provenance[mo_a$tf_region$edges$edge.table$from == "TF1"],
+    "explicit"
+  )
+  expect_identical(
+    mo_a$tf_region$edges$edge.table$score_provenance[mo_a$tf_region$edges$edge.table$from == "TF2"],
+    "inherited_from_weight"
+  )
+
+  # 9. Centralized log.global.p.value across ALL finite shell + cum tests
+  set.seed(909)
+  reps_lp <- lapply(1:3, function(r) {
+    m <- matrix(stats::rexp(400), 20, 20, dimnames = list(paste0("G", 1:20), paste0("G", 1:20)))
+    m[1:4, 1:4] <- m[1:4, 1:4] + 25
+    diag(m) <- 0
+    m
+  })
+  res_lp <- suppressMessages(noisyr_adjacency(reps_lp, symmetric = FALSE, warn.overlap = FALSE))
+  all_lp <- c(res_lp$curves$log_shell_p[!is.na(res_lp$curves$log_shell_p)],
+              res_lp$curves$log_cum_p[!is.na(res_lp$curves$log_cum_p)])
+  expect_equal(res_lp$log.global.p.value, min(0, min(all_lp) + log(length(all_lp))), tolerance = 1e-12)
+  if (res_lp$global.p.value > 0) {
+    expect_equal(res_lp$log.global.p.value, log(res_lp$global.p.value), tolerance = 1e-12)
+  }
+
+  # 10. split_spatial_blocks mixed-scale (0 vs 1e9) cancellation-free distance
+  coords_mix <- cbind(c(0, 1e9, 1e9 + 1, 1e9 + 2), 0)
+  sp_mix <- split_spatial_blocks(coords_mix, n.rep = 2L, groups = c("a", "a", "b", "b"), seed = 1L)
+  expect_equal(attr(sp_mix, "min_cross_fold_dist"), 1, tolerance = 1e-12)
 })

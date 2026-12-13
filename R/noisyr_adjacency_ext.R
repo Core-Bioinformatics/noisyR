@@ -432,9 +432,12 @@ read_grn_edges <- function(
 #' \code{entity_types} metadata, and use bijective length-prefixed keys
 #' (\code{.encode_edge_keys()}) for the triplet path layer. Strictly validates
 #' numeric/factor score columns (parsing factor labels rather than integer level
-#' codes) and reports exact edge-level weight provenance (\code{"explicit"},
-#' \code{"mixed"}, \code{"inherited_from_weight"}, or \code{"absent"}) in
-#' \code{weight_provenance} and \code{score_provenance_counts} alongside
+#' codes) and reports exact layer-level and per-edge weight provenance
+#' (\code{"explicit"}, \code{"mixed"}, \code{"inherited_from_weight"}, or
+#' \code{"absent"}) in \code{weight_provenance}, \code{score_provenance_counts},
+#' and per-edge \code{n_explicit_reps}, \code{n_inherited_reps}, and
+#' \code{score_provenance} columns attached to \code{tf_region} and
+#' \code{region_gene} \code{edges$edge.table} and \code{selected.edges} alongside
 #' per-replicate \code{modality_availability}.
 #' @param tables list of \code{>= 2} replicate data.frames (e.g. from
 #' \code{\link{read_grn_edges}(..., keep.extra = TRUE)}) containing \code{from},
@@ -540,6 +543,11 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
   rt.prov <- prov_state_counts(rt.explicit.cnt, rt.inherited.cnt)
 
   dots <- base::list(...)
+  wmode.eff <- if (!base::is.null(dots$weight.mode)) {
+    base::match.arg(dots$weight.mode, c("magnitude", "signed", "positive"))
+  } else {
+    "magnitude"
+  }
   run_layer <- function(el.list, force.bipartite = FALSE) {
     call.args <- dots
     call.args$adj.list <- el.list
@@ -551,6 +559,77 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
     }
     base::do.call(noisyr_adjacency, call.args)
   }
+
+  # Track exact per-edge replicate provenance (matching .dedup_edges_by_magnitude winning row per replicate)
+  build_layer_provenance <- function(from.list, to.list, w.list, ex.list) {
+    ex.counts <- base::new.env(hash = TRUE, parent = base::emptyenv())
+    inh.counts <- base::new.env(hash = TRUE, parent = base::emptyenv())
+    for (i in base::seq_len(n.rep)) {
+      fi <- from.list[[i]]
+      ti <- to.list[[i]]
+      wi <- w.list[[i]]
+      ei <- ex.list[[i]]
+      if (base::length(fi) == 0L) next
+      ki <- .encode_edge_keys(fi, ti)
+      ss <- .score_and_sign(wi, wmode.eff)
+      if (base::anyDuplicated(ki)) {
+        o <- base::order(ki, -ss$mag, method = "radix")
+        ks <- ki[o]
+        ms <- ss$mag[o]
+        es <- ei[o]
+        is.first <- base::c(TRUE, ks[-1L] != ks[-base::length(ks)])
+        fidx <- base::which(is.first)
+        ki <- ks[fidx]
+        ms <- ms[fidx]
+        ei <- es[fidx]
+      } else {
+        ms <- ss$mag
+      }
+      act <- base::which(ms > 0)
+      if (base::length(act) == 0L) next
+      for (j in act) {
+        kj <- ki[j]
+        if (base::isTRUE(ei[j])) {
+          prev <- if (base::exists(kj, envir = ex.counts, inherits = FALSE)) base::get(kj, envir = ex.counts, inherits = FALSE) else 0L
+          base::assign(kj, prev + 1L, envir = ex.counts)
+        } else {
+          prev <- if (base::exists(kj, envir = inh.counts, inherits = FALSE)) base::get(kj, envir = inh.counts, inherits = FALSE) else 0L
+          base::assign(kj, prev + 1L, envir = inh.counts)
+        }
+      }
+    }
+    base::list(ex = ex.counts, inh = inh.counts)
+  }
+
+  attach_edge_provenance <- function(tbl, prov.map) {
+    if (base::is.null(tbl) || !base::is.data.frame(tbl)) return(tbl)
+    nr.t <- base::nrow(tbl)
+    if (nr.t == 0L) {
+      tbl$n_explicit_reps <- base::integer(0)
+      tbl$n_inherited_reps <- base::integer(0)
+      tbl$score_provenance <- base::character(0)
+      return(tbl)
+    }
+    ks <- .encode_edge_keys(base::as.character(tbl$from), base::as.character(tbl$to))
+    nex <- base::vapply(ks, function(k) {
+      if (base::exists(k, envir = prov.map$ex, inherits = FALSE)) base::get(k, envir = prov.map$ex, inherits = FALSE) else 0L
+    }, base::integer(1), USE.NAMES = FALSE)
+    ninh <- base::vapply(ks, function(k) {
+      if (base::exists(k, envir = prov.map$inh, inherits = FALSE)) base::get(k, envir = prov.map$inh, inherits = FALSE) else 0L
+    }, base::integer(1), USE.NAMES = FALSE)
+    lbl <- base::ifelse(
+      nex > 0L & ninh == 0L, "explicit",
+      base::ifelse(
+        nex == 0L & ninh > 0L, "inherited_from_weight",
+        base::ifelse(nex > 0L & ninh > 0L, "mixed", "absent")
+      )
+    )
+    tbl$n_explicit_reps <- nex
+    tbl$n_inherited_reps <- ninh
+    tbl$score_provenance <- lbl
+    tbl
+  }
+
   # 1. Lossless TF -> gene (preserves direct TF-gene rows even when region_id is NA)
   tf.gene.el <- base::lapply(base.tables, function(tb) {
     tibble::tibble(from = base::as.character(tb$from), to = base::as.character(tb$to), weight = base::as.double(tb$weight))
@@ -558,33 +637,65 @@ noisyr_adjacency_multiomic <- function(tables, ...) {
   res.tf.gene <- run_layer(tf.gene.el, force.bipartite = FALSE)
   res.tf.gene$entity_types <- c(from = "regulator", to = "gene")
 
-  # 2. TF -> region (heterogeneous bipartite; preserves TF/region name equality + edge-level provenance)
+  # 2. TF -> region (heterogeneous bipartite; preserves TF/region name equality + exact per-edge provenance)
+  tf.reg.from <- base::vector("list", n.rep)
+  tf.reg.to <- base::vector("list", n.rep)
+  tf.reg.w <- base::vector("list", n.rep)
+  tf.reg.ex <- base::vector("list", n.rep)
   tf.reg.el <- base::lapply(base::seq_len(n.rep), function(i) {
     tb <- enh.tables[[i]]
-    w <- if ("regulator_region_score" %in% base::names(tb)) {
+    if ("regulator_region_score" %in% base::names(tb)) {
       w.ex <- tb$regulator_region_score
-      base::ifelse(base::is.finite(w.ex), w.ex, tb$weight)
+      is.ex <- base::is.finite(w.ex)
+      w <- base::ifelse(is.ex, w.ex, tb$weight)
     } else {
-      tb$weight
+      is.ex <- base::rep(FALSE, base::nrow(tb))
+      w <- tb$weight
     }
-    tibble::tibble(from = base::as.character(tb$from), to = base::as.character(tb$region_id), weight = base::as.double(w))
+    tf.reg.from[[i]] <<- base::as.character(tb$from)
+    tf.reg.to[[i]] <<- base::as.character(tb$region_id)
+    tf.reg.w[[i]] <<- base::as.double(w)
+    tf.reg.ex[[i]] <<- is.ex
+    tibble::tibble(from = tf.reg.from[[i]], to = tf.reg.to[[i]], weight = tf.reg.w[[i]])
   })
   res.tf.reg <- run_layer(tf.reg.el, force.bipartite = TRUE)
   res.tf.reg$entity_types <- c(from = "regulator", to = "region")
+  tf.reg.prov.map <- build_layer_provenance(tf.reg.from, tf.reg.to, tf.reg.w, tf.reg.ex)
+  res.tf.reg$edges$edge.table <- attach_edge_provenance(res.tf.reg$edges$edge.table, tf.reg.prov.map)
+  res.tf.reg$selected.edges <- attach_edge_provenance(res.tf.reg$selected.edges, tf.reg.prov.map)
+  if (!base::is.null(res.tf.reg$fit$edges$edge.table)) {
+    res.tf.reg$fit$edges$edge.table <- res.tf.reg$edges$edge.table
+  }
 
-  # 3. Region -> gene (heterogeneous bipartite; preserves region/gene name equality + edge-level provenance)
+  # 3. Region -> gene (heterogeneous bipartite; preserves region/gene name equality + exact per-edge provenance)
+  reg.gene.from <- base::vector("list", n.rep)
+  reg.gene.to <- base::vector("list", n.rep)
+  reg.gene.w <- base::vector("list", n.rep)
+  reg.gene.ex <- base::vector("list", n.rep)
   reg.gene.el <- base::lapply(base::seq_len(n.rep), function(i) {
     tb <- enh.tables[[i]]
-    w <- if ("region_target_score" %in% base::names(tb)) {
+    if ("region_target_score" %in% base::names(tb)) {
       w.ex <- tb$region_target_score
-      base::ifelse(base::is.finite(w.ex), w.ex, tb$weight)
+      is.ex <- base::is.finite(w.ex)
+      w <- base::ifelse(is.ex, w.ex, tb$weight)
     } else {
-      tb$weight
+      is.ex <- base::rep(FALSE, base::nrow(tb))
+      w <- tb$weight
     }
-    tibble::tibble(from = base::as.character(tb$region_id), to = base::as.character(tb$to), weight = base::as.double(w))
+    reg.gene.from[[i]] <<- base::as.character(tb$region_id)
+    reg.gene.to[[i]] <<- base::as.character(tb$to)
+    reg.gene.w[[i]] <<- base::as.double(w)
+    reg.gene.ex[[i]] <<- is.ex
+    tibble::tibble(from = reg.gene.from[[i]], to = reg.gene.to[[i]], weight = reg.gene.w[[i]])
   })
   res.reg.gene <- run_layer(reg.gene.el, force.bipartite = TRUE)
   res.reg.gene$entity_types <- c(from = "region", to = "gene")
+  reg.gene.prov.map <- build_layer_provenance(reg.gene.from, reg.gene.to, reg.gene.w, reg.gene.ex)
+  res.reg.gene$edges$edge.table <- attach_edge_provenance(res.reg.gene$edges$edge.table, reg.gene.prov.map)
+  res.reg.gene$selected.edges <- attach_edge_provenance(res.reg.gene$selected.edges, reg.gene.prov.map)
+  if (!base::is.null(res.reg.gene$fit$edges$edge.table)) {
+    res.reg.gene$fit$edges$edge.table <- res.reg.gene$edges$edge.table
+  }
 
   # 4. Complete TF -> region -> gene triplet path using bijective length-prefixed keys
   path.el <- base::lapply(enh.tables, function(tb) {
@@ -1486,7 +1597,10 @@ noisyr_adjacency_streaming <- function(
         )
         curves$calibration_method <- "curveball_maxz"
         curves$calibration_null <- cal.null
-        if (!base::is.null(cal.null)) curves$global_p_value <- cal.null$joint_p_value
+        if (!base::is.null(cal.null)) {
+          curves$global_p_value <- cal.null$joint_p_value
+          curves$log_global_p_value <- base::log(cal.null$joint_p_value)
+        }
       } else if (!base::isTRUE(curves$all.empty) && calibration %in% c("joint", "permutation")) {
         cal.null <- .calibrate_topset_null(
           edges, curves, delta = delta, sign.aware = (weight.mode == "signed"),
@@ -1496,6 +1610,7 @@ noisyr_adjacency_streaming <- function(
         curves$calibration_null <- cal.null
         if (!base::is.null(cal.null)) {
           curves$global_p_value <- if (calibration == "permutation") cal.null$perm_p_value else cal.null$joint_p_value
+          curves$log_global_p_value <- base::log(curves$global_p_value)
         }
       } else {
         curves$calibration_method <- "exact"
@@ -1626,19 +1741,23 @@ noisyr_adjacency_streaming <- function(
 #' direct centering of occupied target columns, and computes
 #' representation-, name-, and replicate-order-invariant finite-sample empirical
 #' tail p-values with BH \code{q_value} and explicit \code{calibration_status}.
-#' By default (\code{null.method = "permutation"}), partitions active regulators
-#' into disjoint, gap-aware degree-matched equivalence strata (never splitting
-#' tied degrees) and tests regulator-specific target-profile reproducibility
-#' conditional on regulator degree under the finite relabelling group
-#' \eqn{S_P^R} (all \eqn{m^R} ordered \eqn{R}-tuples across intact replicate
-#' matrices; Hemerik & Goeman 2018), using exact enumeration when
-#' \eqn{m^R \le \min(B_{\max}, 10000)} and uniform Monte Carlo (or exact
-#' Besag-Clifford 1991 sequential stopping when \code{adaptive.perm = TRUE})
-#' otherwise. Because inference is conditional on degree, persistent degree
-#' alone without regulator-specific target preference does not generate false
-#' discoveries, and an entire degree stratum composed solely of identical
+#' By default (\code{null.method = "permutation"}), tests regulator-specific
+#' target-profile reproducibility conditional on exact per-replicate active
+#' degree under the finite relabelling group
+#' \eqn{\mathcal{G}_{\mathrm{deg}} = \prod_{r=1}^R \prod_d S_{C_r(d)}} (all
+#' \eqn{\prod_{r=1}^R |C_r(d_{i,r})|} ordered \eqn{R}-tuples permuting
+#' regulators strictly within their exact replicate-\eqn{r} degree class
+#' \eqn{C_r(d)} across intact replicate matrices; Hemerik & Goeman 2018), using
+#' exact mixed-radix enumeration when \eqn{\prod_r |C_r(d_{i,r})| \le
+#' \min(B_{\max}, 10000)} and uniform Monte Carlo (or exact Besag-Clifford 1991
+#' sequential stopping when \code{adaptive.perm = TRUE}) otherwise. Regulators
+#' whose exact degree-conditioned orbit has fewer than 20 elements report
+#' \code{calibration_status = "insufficient_null_support"} and abstain unless
+#' \code{allow.uncalibrated = TRUE}. Because inference conditions on exact
+#' replicate-level degree, persistent degree heterogeneity alone does not
+#' generate false discoveries, and a degree class composed solely of identical
 #' co-regulated regulators conservatively abstains; \code{null.method =
-#' "cross_regulator"} compares against symmetrised degree-matched
+#' "cross_regulator"} compares against symmetrised exact-degree-matched
 #' cross-regulator pairs.
 #' @param adj.list list of \code{>= 2} dense or sparse replicate adjacency
 #' matrices (regulators x targets) or a \code{noisyr_grn_replicates} object
@@ -1784,6 +1903,7 @@ calculate_regulator_reproducibility <- function(
   is.sparse <- base::all(base::vapply(adj.list, base::inherits, base::logical(1), "sparseMatrix")) &&
     base::requireNamespace("Matrix", quietly = TRUE)
   t.mats <- base::vector("list", n.rep)
+  raw.t.mats <- base::vector("list", n.rep)
   target.base <- base::vector("list", n.rep)
   raw.nz.mat <- base::matrix(0L, nr, n.rep)
   mean.nz <- base::numeric(nr)
@@ -1811,6 +1931,7 @@ calculate_regulator_reproducibility <- function(
       mr.c <- Matrix::drop0(mr.c)
       nnz.per.t <- base::diff(mr.c@p)
       tm.raw <- Matrix::drop0(methods::as(Matrix::t(mr.c), "CsparseMatrix"))
+      raw.t.mats[[r]] <- tm.raw
       if (base::length(tm.raw@x) > 0L && base::any(tm.raw@x < 0)) has.neg <- TRUE
       raw.nz.r <- base::diff(tm.raw@p)
       raw.nz.mat[, r] <- raw.nz.r
@@ -1921,6 +2042,7 @@ calculate_regulator_reproducibility <- function(
         dm[base::cbind(si.s, self.col[si.s])] <- 0
       }
       if (base::any(dm < 0)) has.neg <- TRUE
+      raw.t.mats[[r]] <- base::t(dm)
       for (i in base::seq_len(nr)) {
         sc <- self.col[i]
         vv <- if (!base::is.na(sc)) dm[i, -sc] else dm[i, ]
@@ -1977,11 +2099,12 @@ calculate_regulator_reproducibility <- function(
     }
   }
 
-  # Canonical representation- and permutation-invariant replicate ordering with exact
-  # zero-collision lexicographic tie-breaking (identical across dense and sparse storage).
+  # Canonical representation- and permutation-invariant replicate ordering using
+  # exact unrounded IEEE-754 entries of raw self-zeroed matrices (zero ULP loss,
+  # identical across dense and sparse storage and across all R! replicate orders).
   extract_rep_nz <- function(r) {
+    tm <- raw.t.mats[[r]]
     if (is.sparse) {
-      tm <- t.mats[[r]]
       xv <- tm@x
       if (base::length(xv) == 0L) return(base::list(lin = base::numeric(0), val = base::numeric(0)))
       ii <- base::as.double(tm@i + 1L)
@@ -1992,7 +2115,7 @@ calculate_regulator_reproducibility <- function(
       }
       base::list(lin = (jj - 1) * base::as.double(nc) + ii, val = xv)
     } else {
-      vv <- base::as.numeric(t.mats[[r]])
+      vv <- base::as.numeric(tm)
       nz <- base::which(vv != 0)
       base::list(lin = base::as.double(nz), val = vv[nz])
     }
@@ -2012,7 +2135,6 @@ calculate_regulator_reproducibility <- function(
     }
   }
   rep.ord <- base::order(fp.mat[, 1L], fp.mat[, 2L], fp.mat[, 3L], fp.mat[, 4L], fp.mat[, 5L], fp.mat[, 6L])
-  # Break any remaining scalar-hash ties exactly by lexicographic (lin, val) comparison
   if (n.rep >= 2L) {
     cmp_rep_exact <- function(r1, r2) {
       e1 <- extract_rep_nz(r1); e2 <- extract_rep_nz(r2)
@@ -2024,11 +2146,10 @@ calculate_regulator_reproducibility <- function(
         k <- dl[1L]
         return(if (e1$lin[k] < e2$lin[k]) -1L else 1L)
       }
-      v1 <- base::signif(e1$val, 11L); v2 <- base::signif(e2$val, 11L)
-      dv <- base::which(v1 != v2)
+      dv <- base::which(e1$val != e2$val)
       if (base::length(dv) > 0L) {
         k <- dv[1L]
-        return(if (v1[k] < v2[k]) -1L else 1L)
+        return(if (e1$val[k] < e2$val[k]) -1L else 1L)
       }
       0L
     }
@@ -2053,26 +2174,32 @@ calculate_regulator_reproducibility <- function(
     }
   }
   t.mats <- t.mats[rep.ord]
+  raw.t.mats <- raw.t.mats[rep.ord]
   target.base <- target.base[rep.ord]
   raw.nz.mat <- raw.nz.mat[, rep.ord, drop = FALSE]
 
-  # Precompute representation- & name-invariant per-regulator content hash right after
-  # canonical replicate ordering (before sparse column rescaling) for exact dense==sparse order.
+  # Precompute representation- & name-invariant per-regulator content hashes on raw
+  # canonically-ordered matrices (bit-identical dense == sparse; full precision).
   reg.content.hash <- base::numeric(nr)
+  reg.content.hash2 <- base::numeric(nr)
   row.w.hash <- (base::seq_len(nc) %% 1000003) * 1e-6
+  row.w.hash2 <- ((base::seq_len(nc) * 7L + 13L) %% 999983) * 1e-6
   for (r in base::seq_len(n.rep)) {
-    tm <- t.mats[[r]]
+    tm <- raw.t.mats[[r]]
     if (is.sparse) {
       if (base::length(tm@x) > 0L) {
         tm.w <- tm
         tm.w@x <- tm@x * row.w.hash[tm@i + 1L]
         reg.content.hash <- reg.content.hash + base::as.double(r) * base::as.numeric(Matrix::colSums(tm.w))
+        tm.w@x <- tm@x * row.w.hash2[tm@i + 1L]
+        reg.content.hash2 <- reg.content.hash2 + base::as.double(r * r) * base::as.numeric(Matrix::colSums(tm.w))
       }
     } else {
       reg.content.hash <- reg.content.hash + base::as.double(r) * base::as.numeric(base::crossprod(row.w.hash, tm))
+      reg.content.hash2 <- reg.content.hash2 + base::as.double(r * r) * base::as.numeric(base::crossprod(row.w.hash2, tm))
     }
   }
-  reg.content.hash <- base::signif(reg.content.hash, 11L)
+  base::rm(raw.t.mats)
 
   # Scale-safe unit vector builder for dense / Spearman path (handles 1e-200 .. 1e200 & 1e12 offsets)
   build_norm_block <- function(r, idx.regs) {
@@ -2325,58 +2452,78 @@ calculate_regulator_reproducibility <- function(
     base::pmin(base::pmax(out, -1), 1)
   }
 
-  # Name-invariant, representation-invariant disjoint gap-aware degree stratum partitioner
-  # (never splits tied degrees; splits at >1.65x log1p gaps or >2x within-stratum span).
-  build_disjoint_degree_strata <- function(idx.vec, target.size = 250L) {
-    n.v <- base::length(idx.vec)
-    if (n.v == 0L) return(base::list())
-    # Representation- and name-invariant per-regulator content fingerprints across canonical reps
-    ch1 <- base::signif(mean.sim[idx.vec], 11L)
-    ch2 <- base::signif(min.sim[idx.vec], 11L)
-    ch3 <- base::signif(max.sim[idx.vec], 11L)
-    ch4 <- reg.content.hash[idx.vec]
-    d.v <- mean.nz[idx.vec]
-    ord.v <- base::order(d.v, ch1, ch2, ch3, ch4)
-    idx.s <- idx.vec[ord.v]
-    d.s <- d.v[ord.v]
+  # Exact per-replicate degree-conditioned finite group G_deg = prod_r prod_d S_{C_r(d)}
+  # with O(R * n_act) compact storage (zero quadratic peer expansion; exact Hemerik-Goeman validity).
+  canonical_reg_order <- function(idx.vec) {
+    if (base::length(idx.vec) <= 1L) return(idx.vec)
+    ord.v <- base::order(
+      mean.nz[idx.vec],
+      base::signif(mean.sim[idx.vec], 11L),
+      base::signif(min.sim[idx.vec], 11L),
+      base::signif(max.sim[idx.vec], 11L),
+      reg.content.hash[idx.vec],
+      reg.content.hash2[idx.vec]
+    )
+    idx.vec[ord.v]
+  }
 
-    # Collapse into contiguous exact-degree blocks (ties are NEVER split!)
-    blk.starts <- base::c(1L, base::which(d.s[-1L] != d.s[-n.v]) + 1L)
-    blk.ends <- base::c(blk.starts[-1L] - 1L, n.v)
-    n.blk <- base::length(blk.starts)
-    blk.deg <- d.s[blk.starts]
-    blk.sz <- blk.ends - blk.starts + 1L
-    blk.ld <- base::log1p(blk.deg)
-
-    # First split into gap-free segments whenever log1p(d_{u+1}) - log1p(d_u) > 0.5
-    seg.cuts <- base::which(base::diff(blk.ld) > 0.5)
-    seg.s <- base::c(1L, seg.cuts + 1L)
-    seg.e <- base::c(seg.cuts, n.blk)
-
-    strata <- base::list()
-    for (sg in base::seq_along(seg.s)) {
-      b0 <- seg.s[sg]; b1 <- seg.e[sg]
-      cur.s <- b0
-      cur.n <- 0L
-      for (b in b0:b1) {
-        if (cur.n > 0L) {
-          span.if.add <- blk.ld[b] - blk.ld[cur.s]
-          rem.n <- base::sum(blk.sz[b:b1])
-          split.span <- (span.if.add > 0.7)
-          split.size <- (cur.n >= target.size && rem.n >= target.size)
-          if (split.span || split.size) {
-            strata[[base::length(strata) + 1L]] <- idx.s[blk.starts[cur.s]:blk.ends[b - 1L]]
-            cur.s <- b
-            cur.n <- 0L
-          }
-        }
-        cur.n <- cur.n + blk.sz[b]
-      }
-      if (cur.s <= b1) {
-        strata[[base::length(strata) + 1L]] <- idx.s[blk.starts[cur.s]:blk.ends[b1]]
-      }
+  build_exact_deg_group <- function(deg.ord, global.ids = TRUE) {
+    n.v <- base::length(deg.ord)
+    cls.mem   <- base::matrix(0L, n.v, n.rep)
+    cls.start <- base::matrix(0L, n.v, n.rep)
+    cls.len   <- base::matrix(0L, n.v, n.rep)
+    deg.keys  <- base::matrix(0L, n.v, n.rep)
+    for (r in base::seq_len(n.rep)) {
+      nz.r <- raw.nz.mat[deg.ord, r]
+      act.r <- active.mat[deg.ord, r]
+      ne.r <- n.elig.vec[deg.ord]
+      # Saturated (all eligible targets nonzero) share key -1L even when self-exclusion
+      # shifts n_elig by 1; inactive regulators in replicate r get key -2L; sparse active
+      # regulators match their exact integer active target count nz.r!
+      dk <- base::ifelse(!act.r, -2L, base::ifelse(nz.r >= ne.r, -1L, nz.r))
+      deg.keys[, r] <- dk
+      ord.r <- base::order(dk, base::seq_len(n.v))
+      dk.s <- dk[ord.r]
+      cls.mem[, r] <- if (base::isTRUE(global.ids)) (deg.ord[ord.r] - 1L) else (ord.r - 1L)
+      b.st <- base::c(1L, base::which(dk.s[-1L] != dk.s[-n.v]) + 1L)
+      b.en <- base::c(b.st[-1L] - 1L, n.v)
+      b.ln <- b.en - b.st + 1L
+      pos.start <- base::rep.int(b.st - 1L, b.ln)
+      pos.len   <- base::rep.int(b.ln, b.ln)
+      cls.start[ord.r, r] <- pos.start
+      cls.len[ord.r, r]   <- pos.len
     }
-    strata
+    prof.keys <- base::apply(deg.keys, 1L, base::paste, collapse = ":")
+    base::list(
+      cls_members = cls.mem,
+      cls_start = cls.start,
+      cls_len = cls.len,
+      n_strata = base::as.integer(base::length(base::unique(prof.keys))),
+      prof_keys = prof.keys
+    )
+  }
+
+  compute_pair_C_matrix <- function(a, b, idx.regs, U.a, U.b) {
+    if (method == "spearman" && base::isTRUE(exclude.self) && base::any(!base::is.na(self.col[idx.regs]))) {
+      # Exact tie-aware common-support Spearman ranking in C99 (fixes P0.3B!)
+      Xa <- if (is.sparse) base::as.matrix(t.mats[[a]][, idx.regs, drop = FALSE]) else t.mats[[a]][, idx.regs, drop = FALSE]
+      Xb <- if (is.sparse) base::as.matrix(t.mats[[b]][, idx.regs, drop = FALSE]) else t.mats[[b]][, idx.regs, drop = FALSE]
+      base::storage.mode(Xa) <- "double"
+      base::storage.mode(Xb) <- "double"
+      sc.s <- base::as.integer(self.col[idx.regs])
+      C.ab <- .Call(.C_noisyr_spearman_common_c, Xa, Xb, sc.s, sc.s)
+      act.a <- active.mat[idx.regs, a]
+      act.b <- active.mat[idx.regs, b]
+      if (!base::all(act.a)) C.ab[!act.a, ] <- 0
+      if (!base::all(act.b)) C.ab[, !act.b] <- 0
+      base::storage.mode(C.ab) <- "double"
+      return(C.ab)
+    }
+    C.ab <- base::crossprod(U.a, U.b)
+    C.ab <- base::pmin(base::pmax(C.ab, -1), 1)
+    C.ab <- adjust_common_support_C(C.ab, U.a, U.b, idx.regs)
+    base::storage.mode(C.ab) <- "double"
+    C.ab
   }
 
   if (base::isTRUE(calibrate.null)) {
@@ -2401,28 +2548,13 @@ calculate_regulator_reproducibility <- function(
           base::sample.int(.Machine$integer.max, 1L)
         }
 
-        strata.list <- build_disjoint_degree_strata(act.idx, target.size = 250L)
-        n.deg.strata <- base::length(strata.list)
-        deg.ord <- base::unlist(strata.list, use.names = FALSE)
-
+        deg.ord <- canonical_reg_order(act.idx)
         use.sparse.c <- is.sparse && method %in% c("pearson", "cosine") &&
           base::exists(".C_noisyr_sparse_regperm_c", inherits = TRUE)
 
         if (use.sparse.c) {
-          # Build disjoint stratum CSR for all active regulators in one pass
-          peer.ptr <- base::integer(n.act + 1L)
-          peer.ids.list <- base::vector("list", n.act)
-          ei.pos <- 0L
-          for (s.idx in strata.list) {
-            s0 <- s.idx - 1L
-            ms <- base::length(s0)
-            for (k in base::seq_len(ms)) {
-              ei.pos <- ei.pos + 1L
-              peer.ptr[ei.pos + 1L] <- peer.ptr[ei.pos] + ms
-              peer.ids.list[[ei.pos]] <- s0
-            }
-          }
-          peer.ids <- base::unlist(peer.ids.list, use.names = FALSE)
+          grp <- build_exact_deg_group(deg.ord, global.ids = TRUE)
+          n.deg.strata <- grp$n_strata
           p.list <- base::lapply(t.mats, function(m) m@p)
           i.list <- base::lapply(t.mats, function(m) m@i)
           x.list <- base::lapply(t.mats, function(m) m@x)
@@ -2431,55 +2563,31 @@ calculate_regulator_reproducibility <- function(
           reg.res <- .Call(
             .C_noisyr_sparse_regperm_c,
             p.list, i.list, x.list,
-            base::as.integer(deg.ord), peer.ptr, peer.ids,
+            base::as.integer(deg.ord),
+            grp$cls_members, grp$cls_start, grp$cls_len,
             sum.u, ss.u, active.mat, base::as.integer(self.col),
             base::as.integer(n.elig.vec), base::as.double(mean.sim[deg.ord]), iprm
           )
         } else {
-          # Dense / Spearman path: exact per-stratum BLAS C_list + common-support self-exclusion
-          # with global ei_offset matching sparse C99 RNG stream bit-for-bit!
-          res.exc <- base::integer(n.act)
-          res.drw <- base::integer(n.act)
-          res.bc  <- base::logical(n.act)
-          res.mex <- base::numeric(n.act)
-          res.mod <- base::integer(n.act)
-          ei.off <- 0L
-          for (s.idx in strata.list) {
-            ms <- base::length(s.idx)
-            U.s <- base::lapply(base::seq_len(n.rep), function(r) build_norm_block(r, s.idx)$U)
-            C.list <- base::vector("list", base::as.integer(n.pairs.total))
-            pidx <- 0L
-            for (a in base::seq_len(n.rep - 1L)) {
-              Ua <- U.s[[a]]
-              for (c.rep in (a + 1L):n.rep) {
-                pidx <- pidx + 1L
-                C.ac <- base::crossprod(Ua, U.s[[c.rep]])
-                C.ac <- base::pmax(-1, base::pmin(1, C.ac))
-                C.ac <- adjust_common_support_C(C.ac, Ua, U.s[[c.rep]], s.idx)
-                base::storage.mode(C.ac) <- "double"
-                C.list[[pidx]] <- C.ac
-              }
+          grp <- build_exact_deg_group(deg.ord, global.ids = FALSE)
+          n.deg.strata <- grp$n_strata
+          U.all <- base::lapply(base::seq_len(n.rep), function(r) build_norm_block(r, deg.ord)$U)
+          C.list <- base::vector("list", base::as.integer(n.pairs.total))
+          pidx <- 0L
+          for (a in base::seq_len(n.rep - 1L)) {
+            Ua <- U.all[[a]]
+            for (c.rep in (a + 1L):n.rep) {
+              pidx <- pidx + 1L
+              C.list[[pidx]] <- compute_pair_C_matrix(a, c.rep, deg.ord, Ua, U.all[[c.rep]])
             }
-            p.ptr <- base::seq.int(0L, ms * ms, by = ms)
-            p.ids <- base::rep.int(base::seq.int(0L, ms - 1L), times = ms)
-            iprm <- base::as.integer(base::c(B, base::as.integer(do.adapt), b.max.use, h.stop.bc,
-                                             seed.use, n.rep, ms, ei.off))
-            sub.res <- .Call(
-              .C_noisyr_dense_regperm_c,
-              C.list, base::as.integer(s.idx), p.ptr, p.ids,
-              base::as.double(mean.sim[s.idx]), iprm
-            )
-            rng.idx <- (ei.off + 1L):(ei.off + ms)
-            res.exc[rng.idx] <- sub.res$exceed
-            res.drw[rng.idx] <- sub.res$n_draws
-            res.bc[rng.idx]  <- sub.res$bc_stopped
-            res.mex[rng.idx] <- sub.res$m_exact
-            res.mod[rng.idx] <- sub.res$perm_mode
-            ei.off <- ei.off + ms
           }
-          reg.res <- base::list(
-            exceed = res.exc, n_draws = res.drw, bc_stopped = res.bc,
-            m_exact = res.mex, perm_mode = res.mod
+          iprm <- base::as.integer(base::c(B, base::as.integer(do.adapt), b.max.use, h.stop.bc,
+                                           seed.use, n.rep, n.act, 0L))
+          reg.res <- .Call(
+            .C_noisyr_dense_regperm_c,
+            C.list, base::as.integer(deg.ord),
+            grp$cls_members, grp$cls_start, grp$cls_len,
+            base::as.double(mean.sim[deg.ord]), iprm
           )
         }
 
@@ -2560,10 +2668,12 @@ calculate_regulator_reproducibility <- function(
         reprod <- base::rep(FALSE, nr)
       }
     } else {
-      # Symmetrised, replicate-order- and name-invariant degree-matched cross-regulator empirical null
+      # Symmetrised, replicate-order- and name-invariant exact-degree-matched cross-regulator empirical null
       n.act.regs <- base::length(act.idx)
       if (n.act.regs >= 3L) {
-        strata.list <- build_disjoint_degree_strata(act.idx, target.size = max.null.regs)
+        deg.ord.cr <- canonical_reg_order(act.idx)
+        grp.cr <- build_exact_deg_group(deg.ord.cr, global.ids = FALSE)
+        strata.list <- base::unname(base::split(deg.ord.cr, grp.cr$prof_keys))
         n.deg.strata <- base::length(strata.list)
         for (s.idx in strata.list) {
           ms <- base::length(s.idx)
@@ -2583,8 +2693,7 @@ calculate_regulator_reproducibility <- function(
           C.null.sum <- base::matrix(0, n.null.r, n.null.r)
           for (a in base::seq_len(n.rep - 1L)) {
             for (b in (a + 1L):n.rep) {
-              cab <- base::crossprod(U.null[[a]], U.null[[b]])
-              cab <- adjust_common_support_C(cab, U.null[[a]], U.null[[b]], null.idx)
+              cab <- compute_pair_C_matrix(a, b, null.idx, U.null[[a]], U.null[[b]])
               C.null.sum <- C.null.sum + 0.5 * (cab + base::t(cab))
             }
           }

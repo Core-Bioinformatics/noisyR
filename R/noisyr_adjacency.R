@@ -467,23 +467,24 @@ split_spatial_blocks <- function(
       u.f <- base::unique(fold.ret[g.idx])
       if (base::length(u.f) < 2L) next
       any.spatial.cmp <- TRUE
-      # Subtract shared local origin before squaring to prevent catastrophic cancellation at large offsets (e.g. 1e9)
+      # Chunked direct coordinate differences avoid catastrophic cancellation at large coordinate offsets (e.g. 1e9)
       sub.c <- coords[g.idx, , drop = FALSE]
-      origin <- base::colMeans(sub.c)
-      sub.c <- base::sweep(sub.c, 2L, origin, "-")
       sub.f <- fold.ret[g.idx]
+      nd <- base::ncol(sub.c)
       for (fi in base::seq_len(base::length(u.f) - 1L)) {
         A <- sub.c[sub.f == u.f[fi], , drop = FALSE]
         for (fj in (fi + 1L):base::length(u.f)) {
           B <- sub.c[sub.f == u.f[fj], , drop = FALSE]
-          blk <- 512L
+          blk <- 256L
           for (s in base::seq.int(1L, base::nrow(A), by = blk)) {
             e <- base::min(base::nrow(A), s + blk - 1L)
             As <- A[s:e, , drop = FALSE]
-            aa <- base::rowSums(As * As)
-            bb <- base::rowSums(B * B)
-            d2m <- base::outer(aa, bb, "+") - 2 * base::tcrossprod(As, B)
-            m.d2 <- base::min(base::pmax(0, d2m))
+            d2m <- base::matrix(0, base::nrow(As), base::nrow(B))
+            for (d in base::seq_len(nd)) {
+              diff.d <- base::outer(As[, d], B[, d], "-")
+              d2m <- d2m + diff.d * diff.d
+            }
+            m.d2 <- base::min(d2m)
             if (base::sqrt(m.d2) < min.cross.dist) min.cross.dist <- base::sqrt(m.d2)
           }
         }
@@ -1037,11 +1038,10 @@ grn_universe <- function(
 #' \code{"signed"} (rank by \code{|weight|} and require sign agreement during
 #' reproducibility assessment), or \code{"positive"} (positive weights only;
 #' \code{<= 0} treated as inactive)
-#' @param weight.mode weight convention: \code{"magnitude"} (default),
-#' \code{"signed"}, or \code{"positive"}
 #' @param exclude.self optional logical override controlling whether \code{from == to}
 #' self-edges are excluded; \code{NULL} (default) honours \code{n.total$exclude.self}
-#' when a \code{\link{grn_universe}} is supplied and otherwise defaults to \code{TRUE}
+#' when a \code{\link{grn_universe}} is supplied (and errors if an explicit override
+#' conflicts with \code{n.total$exclude.self}), otherwise defaults to \code{TRUE}
 #' @return A list of class \code{noisyr_adjacency_edges}.
 #' @seealso \code{\link{calculate_edge_topset}}, \code{\link{calculate_edge_concordance}},
 #' \code{\link{noisyr_adjacency}}, \code{\link{grn_universe}}
@@ -1073,9 +1073,31 @@ prepare_adjacency_edges <- function(
   if (base::inherits(n.total, "noisyr_grn_universe")) {
     universe.obj <- n.total
     n.total <- universe.obj$n.total
-    if (base::is.null(symmetric)) symmetric <- universe.obj$symmetric
+    if (base::is.null(symmetric)) {
+      symmetric <- universe.obj$symmetric
+    } else if (base::isTRUE(symmetric) != base::isTRUE(universe.obj$symmetric)) {
+      base::stop(
+        "Conflicting symmetric (", base::isTRUE(symmetric), ") vs grn_universe$symmetric (",
+        base::isTRUE(universe.obj$symmetric), "); update grn_universe() so candidate universe matches."
+      )
+    }
+    if (!base::is.null(exclude.self)) {
+      if (!base::is.logical(exclude.self) || base::length(exclude.self) != 1L || base::is.na(exclude.self)) {
+        base::stop("exclude.self must be a single logical value (TRUE or FALSE)")
+      }
+      if (base::isTRUE(exclude.self) != base::isTRUE(universe.obj$exclude.self)) {
+        base::stop(
+          "Conflicting exclude.self (", base::isTRUE(exclude.self), ") vs grn_universe$exclude.self (",
+          base::isTRUE(universe.obj$exclude.self), "); update grn_universe() so candidate universe size matches."
+        )
+      }
+    }
   } else if (!base::is.null(n.total)) {
     scalar.n.supplied <- TRUE
+  }
+  if (!base::is.null(exclude.self) &&
+      (!base::is.logical(exclude.self) || base::length(exclude.self) != 1L || base::is.na(exclude.self))) {
+    base::stop("exclude.self must be a single logical value (TRUE or FALSE)")
   }
   exclude.self <- if (!base::is.null(exclude.self)) {
     base::isTRUE(exclude.self)
@@ -1977,7 +1999,7 @@ calculate_edge_topset <- function(
       grid.k = base::numeric(0), c.factor = c.factor, delta = delta,
       sign.aware = base::isTRUE(sign.aware), null.adjust = null.adj,
       null.model = null.model, n = n, n.rep = n.rep, all.empty = TRUE,
-      global_p_value = 1, n_tests = 0L,
+      global_p_value = 1, log_global_p_value = 0, n_tests = 0L,
       shell_overlap = empty.m, shell_excess = empty.m, shell_p0 = empty.m,
       shell_z = empty.m, shell_p = empty.m, shell_n = empty.m,
       cum_overlap = empty.m, cum_excess = empty.m, cum_p0 = empty.m,
@@ -2048,6 +2070,17 @@ calculate_edge_topset <- function(
   all.p <- base::c(out$shell_p[base::is.finite(out$shell_p)], out$cum_p[base::is.finite(out$cum_p)])
   n.tests <- base::length(all.p)
   global.p <- if (n.tests > 0L) base::min(1, base::as.double(n.tests) * base::min(all.p)) else 1
+  all.lp <- base::c(
+    if (!base::is.null(out$log_shell_p)) out$log_shell_p[!base::is.na(out$log_shell_p)] else base::numeric(0),
+    if (!base::is.null(out$log_cum_p)) out$log_cum_p[!base::is.na(out$log_cum_p)] else base::numeric(0)
+  )
+  log.global.p <- if (base::length(all.lp) > 0L) {
+    base::min(0, base::min(all.lp) + base::log(base::as.double(base::length(all.lp))))
+  } else if (n.tests > 0L) {
+    base::log(global.p)
+  } else {
+    0
+  }
   mc.n.perm.eff <- if (null.model == "degree_preserving") {
     if (!base::is.null(out$null_cum_hits)) base::as.integer(base::nrow(out$null_cum_hits)) else base::max(20L, base::as.integer(n.perm))
   } else {
@@ -2061,7 +2094,7 @@ calculate_edge_topset <- function(
       grid.k = grid.k, c.factor = c.factor, delta = delta,
       sign.aware = base::isTRUE(sign.aware), null.adjust = null.adj,
       null.model = null.model, n = n, n.rep = n.rep, all.empty = FALSE,
-      global_p_value = global.p, n_tests = n.tests,
+      global_p_value = global.p, log_global_p_value = log.global.p, n_tests = n.tests,
       mc_n_perm = mc.n.perm.eff,
       mc_min_p = if (!base::is.na(mc.n.perm.eff)) 1 / (base::as.double(mc.n.perm.eff) + 1) else NA_real_,
       joint_coherence = if (null.model == "degree_preserving") "exact_across_replicates_and_grid" else NA_character_
@@ -2519,6 +2552,7 @@ calculate_edge_concordance <- function(
       tau.used = base::rep(NA_real_, n.rep),
       peak.excess = base::rep(0, n.rep),
       global_p_value = 1,
+      log_global_p_value = 0,
       status = "insufficient_evidence"
     ))
   }
@@ -2552,6 +2586,7 @@ calculate_edge_concordance <- function(
     B.cal <- cal.obj$n_perm
     k.a <- base::as.integer(base::floor(alpha * (B.cal + 1)))
     global.p <- cal.obj$joint_p_value
+    log.global.p <- if (base::is.finite(global.p)) base::log(global.p) else NA_real_
     z.cal <- if (k.a >= 1L) base::sort(cal.obj$max_z_null, decreasing = TRUE)[k.a] else Inf
     cb.z.crit <- base::max(z.cal, z.min)
     log.p.crit <- stats::pnorm(cb.z.crit, lower.tail = FALSE, log.p = TRUE)
@@ -2566,11 +2601,19 @@ calculate_edge_concordance <- function(
       global.p <- cal.obj$perm_p_value
       log.p.cal <- if (k.a >= 1L) base::sort(cal.obj$t_min_null)[k.a] else -Inf
     }
+    log.global.p <- if (base::is.finite(global.p)) base::log(global.p) else NA_real_
     log.p.crit <- base::min(log.p.cal, log.p.z)
     z.eff <- stats::qnorm(log.p.crit, lower.tail = FALSE, log.p = TRUE)
     if (!base::is.finite(z.eff) || z.eff < 0) z.eff <- 0
   } else {
     global.p <- if (!base::is.null(curves$global_p_value)) curves$global_p_value else NA_real_
+    log.global.p <- if (!base::is.null(curves$log_global_p_value)) {
+      curves$log_global_p_value
+    } else if (base::is.finite(global.p)) {
+      base::log(global.p)
+    } else {
+      NA_real_
+    }
     log.p.crit <- base::min(log.p.bonf, log.p.z)
     z.eff <- stats::qnorm(log.p.crit, lower.tail = FALSE, log.p = TRUE)
     if (!base::is.finite(z.eff) || z.eff < 0) z.eff <- 0
@@ -2590,7 +2633,7 @@ calculate_edge_concordance <- function(
     }
     return(base::list(
       n.ge = n.ge, tau.used = tau.used, peak.excess = peak.excess,
-      global_p_value = global.p, status = "no_crossing"
+      global_p_value = global.p, log_global_p_value = log.global.p, status = "no_crossing"
     ))
   }
 
@@ -2706,7 +2749,8 @@ calculate_edge_concordance <- function(
   status <- if (n.pos < min.confirm) "no_crossing" else "ok"
   base::list(
     n.ge = n.ge, tau.used = tau.used, peak.excess = peak.excess,
-    global_p_value = global.p, min_confirm = min.confirm, n_confirmed = n.pos,
+    global_p_value = global.p, log_global_p_value = log.global.p,
+    min_confirm = min.confirm, n_confirmed = n.pos,
     status = status
   )
 }
@@ -2894,8 +2938,10 @@ adjacency_edges_from_curves <- function(
     peak.rep <- rd$peak.excess
     status <- rd$status
     global.p <- rd$global_p_value
+    log.global.p <- rd$log_global_p_value
     thr <- base::ifelse(n.ge > 0, n / n.ge - 1, Inf)
   } else {
+    log.global.p <- NA_real_
     if (base::identical(weight.mode, "signed")) {
       base::stop("weight.mode = 'signed' is supported only with similarity.measure = 'topset'")
     }
@@ -2976,7 +3022,7 @@ adjacency_edges_from_curves <- function(
     empty.tbl <- .annotate_selected_edges(empty.tbl, edges, curves, 0L)
     out.z <- base::list(
       status = st, n.edges = 0L, n.ge = n.ge, k.ci = base::c(lower = 0, upper = 0),
-      global.p.value = global.p,
+      global.p.value = global.p, log.global.p.value = log.global.p,
       tail.threshold = thr, weight.threshold = weight.thr,
       tau.used = tau.used, peak.reproducibility = peak.rep,
       tie.policy = tie.policy, boundary.tied = b.tied,
@@ -3057,7 +3103,7 @@ adjacency_edges_from_curves <- function(
       if (k.final == 0L) return(make_zero_result("no_crossing", TRUE, b.tied = tp$boundary.tied))
       return(base::list(
         status = status, n.edges = k.final, n.ge = n.ge, k.ci = k.ci,
-        global.p.value = global.p, tail.threshold = thr,
+        global.p.value = global.p, log.global.p.value = log.global.p, tail.threshold = thr,
         weight.threshold = weight.thr,
         full.weight.threshold = base::min(base::abs(sel.tbl$score)),
         tau.used = tau.used, peak.reproducibility = peak.rep,
@@ -3117,7 +3163,7 @@ adjacency_edges_from_curves <- function(
     if (k.final == 0L) return(make_zero_result("no_crossing", TRUE, b.tied = tp$boundary.tied))
     return(base::list(
       status = status, n.edges = k.final, n.ge = n.ge, k.ci = k.ci,
-      global.p.value = global.p, tail.threshold = thr,
+      global.p.value = global.p, log.global.p.value = log.global.p, tail.threshold = thr,
       weight.threshold = weight.thr,
       full.weight.threshold = base::min(base::abs(sel.tbl$score)),
       tau.used = tau.used, peak.reproducibility = peak.rep,
@@ -3158,7 +3204,7 @@ adjacency_edges_from_curves <- function(
 
   base::list(
     status = status, n.edges = k.eff, n.ge = n.ge, k.ci = k.ci,
-    global.p.value = global.p, tail.threshold = thr,
+    global.p.value = global.p, log.global.p.value = log.global.p, tail.threshold = thr,
     weight.threshold = weight.thr, tau.used = tau.used,
     peak.reproducibility = peak.rep,
     tie.policy = tie.policy, boundary.tied = tp$boundary.tied,
@@ -3275,6 +3321,7 @@ fit_noisyr_adjacency <- function(
       curves$calibration_null <- cal.null
       if (!base::is.null(cal.null)) {
         curves$global_p_value <- cal.null$joint_p_value
+        curves$log_global_p_value <- base::log(cal.null$joint_p_value)
         cal.n.perm.eff <- base::as.integer(cal.null$n_perm)
       }
     } else if (calibration %in% c("joint", "permutation")) {
@@ -3291,6 +3338,7 @@ fit_noisyr_adjacency <- function(
         } else {
           cal.null$joint_p_value
         }
+        curves$log_global_p_value <- base::log(curves$global_p_value)
         cal.n.perm.eff <- base::as.integer(cal.null$n_perm)
       }
     } else {
@@ -3324,6 +3372,7 @@ fit_noisyr_adjacency <- function(
       null_model = null.model,
       n_perm = cal.n.perm.eff,
       global_p_value = if (!base::is.null(curves$global_p_value)) curves$global_p_value else NA_real_,
+      log_global_p_value = if (!base::is.null(curves$log_global_p_value)) curves$log_global_p_value else NA_real_,
       null_draws = cal.null
     ),
     parameters = base::list(

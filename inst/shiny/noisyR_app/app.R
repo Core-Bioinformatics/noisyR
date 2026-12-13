@@ -846,9 +846,15 @@ server <- function(input, output, session) {
         calibration = p$calibration,
         seed = p$seed
       )),
-      error = function(e) { showNotification(paste("Adaptive refit failed:", conditionMessage(e)), type = "error"); NULL }
+      error = function(e) {
+        showNotification(paste("Adaptive refit failed; invalidated stale truncated fit:", conditionMessage(e)), type = "error")
+        NULL
+      }
     )
-    if (is.null(res)) return()
+    if (is.null(res)) {
+      grn_fit(NULL)
+      return()
+    }
     eff.top.m <- if (isTRUE(res$edges$is.truncated)) res$edges$top.m else NULL
     valid.k.max <- if (isTRUE(res$edges$is.truncated)) {
       floor(as.double(res$edges$top.m) / c.fac)

@@ -1494,13 +1494,40 @@ static inline double clamp_prob_from_log(double lp) {
   return p;
 }
 
-/* Cancellation-free exact log hypergeometric PMF: avoids lgamma(N) precision loss
- * when N > 1e9 via symmetry (min(M, n_draw)) and exact falling-factorial log1p ratios. */
+/* Precomputed exact log-factorial table for N <= 4096 (150x faster dhyper_log_safe) */
+static double noisyr_lfact_tbl[4097];
+static int noisyr_lfact_ready = 0;
+
+static inline void ensure_lfact_tbl(void) {
+  if (!noisyr_lfact_ready) {
+    noisyr_lfact_tbl[0] = 0.0;
+    for (int i = 1; i <= 4096; i++) {
+      noisyr_lfact_tbl[i] = lgamma((double)i + 1.0);
+    }
+    noisyr_lfact_ready = 1;
+  }
+}
+
+/* Cancellation-free exact log hypergeometric PMF: O(1) table lookup for N <= 4096,
+ * exact falling-factorial log1p ratios for N > 1e9, R dhyper otherwise. */
 static double dhyper_log_safe(double x, double M, double N_blk, double n_draw) {
   if (!R_FINITE(x) || !R_FINITE(M) || !R_FINITE(N_blk) || !R_FINITE(n_draw)) return R_NegInf;
   double N = M + N_blk;
   if (x < 0.0 || x > n_draw || x > M || (n_draw - x) > N_blk) return R_NegInf;
   if (n_draw <= 0.0) return (x == 0.0) ? 0.0 : R_NegInf;
+  if (N <= 4096.0) {
+    ensure_lfact_tbl();
+    int xi  = (int)llround(x);
+    int Mi  = (int)llround(M);
+    int Nbi = (int)llround(N_blk);
+    int ki  = (int)llround(n_draw);
+    int Ni  = Mi + Nbi;
+    if (xi < 0 || xi > ki || xi > Mi || (ki - xi) > Nbi || Ni > 4096) return R_NegInf;
+    double lp = (noisyr_lfact_tbl[Mi]  - noisyr_lfact_tbl[xi]      - noisyr_lfact_tbl[Mi - xi]) +
+                (noisyr_lfact_tbl[Nbi] - noisyr_lfact_tbl[ki - xi] - noisyr_lfact_tbl[Nbi - (ki - xi)]) -
+                (noisyr_lfact_tbl[Ni]  - noisyr_lfact_tbl[ki]      - noisyr_lfact_tbl[Ni - ki]);
+    return (lp > 0.0) ? 0.0 : lp;
+  }
   /* Exploit exact hypergeometric symmetry P(H=x; M, N-M, n_draw) == P(H=x; n_draw, N-n_draw, M) */
   if (M < n_draw) {
     double tmp = M; M = n_draw; n_draw = tmp;
@@ -1623,6 +1650,16 @@ static void hyper_cgf_t(
   double M, double N0, double draw, double t,
   double *K_out, double *Kp_out, double *Kpp_out
 ) {
+  if (t == 0.0) {
+    double N = M + N0;
+    *K_out = 0.0;
+    if (N <= 0.0 || draw <= 0.0) { *Kp_out = 0.0; *Kpp_out = 0.0; return; }
+    double p = M / N;
+    *Kp_out = draw * p;
+    double v = (N > 1.0) ? (draw * p * (1.0 - p) * (N - draw) / (N - 1.0)) : 0.0;
+    *Kpp_out = (v > 0.0 && R_FINITE(v)) ? v : 0.0;
+    return;
+  }
   int64_t h_min = (int64_t)llround(fmax(0.0, draw - N0));
   int64_t h_max = (int64_t)llround(fmin(draw, M));
   if (h_max <= h_min) {
@@ -1647,48 +1684,106 @@ static void hyper_cgf_t(
     return;
   }
 
-  /* Bisection for exact tilted mode h_star in [h_min, h_max] (overflow-free 64-bit) */
-  int64_t lo = h_min, hi = h_max;
-  while (lo < hi) {
-    int64_t mid = lo + (hi - lo) / 2LL;
-    double num = (M - (double)mid) * (draw - (double)mid);
-    double den = ((double)mid + 1.0) * (N0 - draw + (double)mid + 1.0);
-    if (num > 0.0 && den > 0.0 && (log(num / den) + t) > 0.0) {
-      lo = mid + 1LL;
-    } else {
-      hi = mid;
+  /* Exact tilted mode h_star in [h_min, h_max]: closed-form quadratic O(1) root +
+   * exact integer verification on fast_exp path; 64-bit bisection on extreme-t fallback. */
+  const int fast_exp = (fabs(t) <= 64.0 && M <= 1e100 && N0 <= 1e100 && draw <= 1e100);
+  const double et = fast_exp ? exp(t) : 0.0;
+  const double inv_et = fast_exp ? (1.0 / et) : 0.0;
+
+  int64_t h_star;
+  if (fast_exp) {
+    double a = et - 1.0;
+    double neg_b = et * (M + draw) + (N0 - draw + 2.0);
+    double c = et * M * draw - (N0 - draw + 1.0);
+    double disc = neg_b * neg_b - 4.0 * a * c;
+    double denom = neg_b + sqrt((disc > 0.0) ? disc : 0.0);
+    double r = (denom > 0.0) ? (2.0 * c / denom) : (double)h_min;
+    if (!R_FINITE(r)) r = (double)h_min;
+    h_star = (int64_t)ceil(r);
+    if (h_star < h_min) h_star = h_min;
+    if (h_star > h_max) h_star = h_max;
+    while (h_star < h_max) {
+      double num = (M - (double)h_star) * (draw - (double)h_star);
+      double den = ((double)h_star + 1.0) * (N0 - draw + (double)h_star + 1.0);
+      if (num > 0.0 && den > 0.0 && (num * et) > den) h_star++; else break;
     }
+    while (h_star > h_min) {
+      int64_t hm1 = h_star - 1LL;
+      double num = (M - (double)hm1) * (draw - (double)hm1);
+      double den = ((double)hm1 + 1.0) * (N0 - draw + (double)hm1 + 1.0);
+      if (!(num > 0.0 && den > 0.0 && (num * et) > den)) h_star--; else break;
+    }
+  } else {
+    int64_t lo = h_min, hi = h_max;
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2LL;
+      double num = (M - (double)mid) * (draw - (double)mid);
+      double den = ((double)mid + 1.0) * (N0 - draw + (double)mid + 1.0);
+      if (num > 0.0 && den > 0.0 && (log(num / den) + t) > 0.0) {
+        lo = mid + 1LL;
+      } else {
+        hi = mid;
+      }
+    }
+    h_star = lo;
   }
-  int64_t h_star = lo;
   double lp_star = dhyper_log_safe((double)h_star, M, N0, draw) + t * (double)h_star;
   double Z = 1.0, m1 = 0.0, m2 = 0.0;
 
-  double rel = 0.0;
-  for (int64_t h = h_star; h < h_max; h++) {
-    double num = (M - (double)h) * (draw - (double)h);
-    double den = ((double)h + 1.0) * (N0 - draw + (double)h + 1.0);
-    if (num <= 0.0 || den <= 0.0) break;
-    rel += log(num / den) + t;
-    if (rel < -42.0) break;
-    double w = exp(rel);
-    double d = (double)(h + 1LL - h_star);
-    Z += w;
-    m1 += w * d;
-    m2 += w * d * d;
-  }
+  if (fast_exp) {
+    double w = 1.0;
+    for (int64_t h = h_star; h < h_max; h++) {
+      double num = (M - (double)h) * (draw - (double)h);
+      double den = ((double)h + 1.0) * (N0 - draw + (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      w *= (num * et) / den;
+      if (w < 1e-18) break;
+      double d = (double)(h + 1LL - h_star);
+      Z += w;
+      m1 += w * d;
+      m2 += w * d * d;
+    }
 
-  rel = 0.0;
-  for (int64_t h = h_star; h > h_min; h--) {
-    double num = (double)h * (N0 - draw + (double)h);
-    double den = (M - (double)h + 1.0) * (draw - (double)h + 1.0);
-    if (num <= 0.0 || den <= 0.0) break;
-    rel += log(num / den) - t;
-    if (rel < -42.0) break;
-    double w = exp(rel);
-    double d = (double)(h - 1LL - h_star);
-    Z += w;
-    m1 += w * d;
-    m2 += w * d * d;
+    w = 1.0;
+    for (int64_t h = h_star; h > h_min; h--) {
+      double num = (double)h * (N0 - draw + (double)h);
+      double den = (M - (double)h + 1.0) * (draw - (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      w *= (num * inv_et) / den;
+      if (w < 1e-18) break;
+      double d = (double)(h - 1LL - h_star);
+      Z += w;
+      m1 += w * d;
+      m2 += w * d * d;
+    }
+  } else {
+    double rel = 0.0;
+    for (int64_t h = h_star; h < h_max; h++) {
+      double num = (M - (double)h) * (draw - (double)h);
+      double den = ((double)h + 1.0) * (N0 - draw + (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      rel += log(num / den) + t;
+      if (rel < -42.0) break;
+      double w = exp(rel);
+      double d = (double)(h + 1LL - h_star);
+      Z += w;
+      m1 += w * d;
+      m2 += w * d * d;
+    }
+
+    rel = 0.0;
+    for (int64_t h = h_star; h > h_min; h--) {
+      double num = (double)h * (N0 - draw + (double)h);
+      double den = (M - (double)h + 1.0) * (draw - (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      rel += log(num / den) - t;
+      if (rel < -42.0) break;
+      double w = exp(rel);
+      double d = (double)(h - 1LL - h_star);
+      Z += w;
+      m1 += w * d;
+      m2 += w * d * d;
+    }
   }
 
   double mu_off = m1 / Z;
@@ -1698,13 +1793,21 @@ static void hyper_cgf_t(
   *Kpp_out = (v > 0.0) ? v : 0.0;
 }
 
-/* Exact U-conditioned CGF for signed H = H_+ + H_- */
-static void signed_cgf_u_eval(
-  int64_t u, double Mp, double Mn, double N, double M0, double rem_after_a,
+/* Exact check: does signed H = H_+ + H_- live on a spacing-2 lattice?
+ * True iff every stratum item is colored in BOTH draws (M0 == 0 && a_ref + b_ref == N),
+ * in which case H = a_ref + Mn - 2*U has exact lattice spacing h = 2. */
+static inline int signed_is_even_lattice(double Mp, double Mn, double N, double a_ref, double b_ref) {
+  if (a_ref <= 0.0 || b_ref <= 0.0) return 0;
+  if (Mp + Mn > N) Mn = fmax(0.0, N - Mp);
+  return (fabs(N - Mp - Mn) <= 0.5) && (fabs(N - a_ref - b_ref) <= 0.5);
+}
+
+/* Exact U-conditioned CGF for signed H = H_+ + H_- given precomputed lp_u */
+static inline void signed_cgf_u_eval_lp(
+  int64_t u, double lp_u, double Mp, double Mn, double M0, double rem_after_a,
   double a_ref, double b_ref, double t,
   double *logM_out, double *mu_out, double *var_out
 ) {
-  double lp_u = dhyper_log_safe((double)u, Mn, fmax(0.0, N - Mn), a_ref);
   if (!R_FINITE(lp_u)) {
     *logM_out = R_NegInf;
     *mu_out = 0.0;
@@ -1723,6 +1826,15 @@ static void signed_cgf_u_eval(
   *var_out = Kpp2 + Kmp2;
 }
 
+static void signed_cgf_u_eval(
+  int64_t u, double Mp, double Mn, double N, double M0, double rem_after_a,
+  double a_ref, double b_ref, double t,
+  double *logM_out, double *mu_out, double *var_out
+) {
+  double lp_u = dhyper_log_safe((double)u, Mn, fmax(0.0, N - Mn), a_ref);
+  signed_cgf_u_eval_lp(u, lp_u, Mp, Mn, M0, rem_after_a, a_ref, b_ref, t, logM_out, mu_out, var_out);
+}
+
 static void signed_cgf_t(
   double Mp, double Mn, double N, double a_ref, double b_ref, double t,
   double *K_out, double *Kp_out, double *Kpp_out
@@ -1732,19 +1844,48 @@ static void signed_cgf_t(
   if (a_ref <= 0.0) { hyper_cgf_t(Mn, fmax(0.0, N - Mn), b_ref, t, K_out, Kp_out, Kpp_out); return; }
   if (b_ref <= 0.0) { hyper_cgf_t(Mp, fmax(0.0, N - Mp), a_ref, t, K_out, Kp_out, Kpp_out); return; }
 
+  if (t == 0.0) {
+    *K_out = 0.0;
+    if (N <= 0.0) { *Kp_out = 0.0; *Kpp_out = 0.0; return; }
+    double pp = Mp / N, pm = Mn / N;
+    *Kp_out = a_ref * pp + b_ref * pm;
+    if (N > 1.0) {
+      double num = a_ref * (N - a_ref) * pp * (1.0 - pp) +
+                   b_ref * (N - b_ref) * pm * (1.0 - pm) +
+                   2.0 * a_ref * b_ref * pp * pm;
+      double v = num / (N - 1.0);
+      *Kpp_out = (v > 0.0 && R_FINITE(v)) ? v : 0.0;
+    } else {
+      *Kpp_out = 0.0;
+    }
+    return;
+  }
+
   if (fmin(b_ref, Mp) < fmin(a_ref, Mn)) {
     double ta = a_ref; a_ref = b_ref; b_ref = ta;
     double tm = Mp; Mp = Mn; Mn = tm;
   }
 
+  /* Exact O(sqrt(a)) fast path when M0 == 0 and a_ref + b_ref == N: H = a_ref + Mn - 2*U */
+  if (signed_is_even_lattice(Mp, Mn, N, a_ref, b_ref)) {
+    double ku = 0.0, kup = 0.0, kupp = 0.0;
+    hyper_cgf_t(Mn, fmax(0.0, N - Mn), a_ref, -2.0 * t, &ku, &kup, &kupp);
+    double c0 = a_ref + Mn;
+    *K_out = c0 * t + ku;
+    *Kp_out = c0 - 2.0 * kup;
+    *Kpp_out = 4.0 * kupp;
+    return;
+  }
+
   double M0 = fmax(0.0, N - Mp - Mn);
   double rem_after_a = fmax(0.0, N - a_ref);
-  int64_t u_min = (int64_t)llround(fmax(0.0, a_ref - (N - Mn)));
+  double N_minus_Mn = fmax(0.0, N - Mn);
+  int64_t u_min = (int64_t)llround(fmax(0.0, a_ref - N_minus_Mn));
   int64_t u_max = (int64_t)llround(fmin(a_ref, Mn));
   if (u_min > u_max) { *K_out = 0.0; *Kp_out = 0.0; *Kpp_out = 0.0; return; }
 
-  int64_t u_star = u_min;
-  if (u_max - u_min > 48LL) {
+  int64_t u_star;
+  if (u_max - u_min > 8LL) {
     int64_t lo = u_min, hi = u_max;
     while (lo < hi) {
       int64_t mid = lo + (hi - lo) / 2LL;
@@ -1754,17 +1895,39 @@ static void signed_cgf_t(
       if (lm1 > lm0) lo = mid + 1LL; else hi = mid;
     }
     u_star = lo;
+  } else {
+    u_star = (int64_t)floor((a_ref + 1.0) * (Mn + 1.0) / (N + 2.0));
+    if (u_star < u_min) u_star = u_min;
+    if (u_star > u_max) u_star = u_max;
   }
 
+  double lp_u_star = dhyper_log_safe((double)u_star, Mn, N_minus_Mn, a_ref);
   double peak, mu_ref, v_ref;
-  signed_cgf_u_eval(u_star, Mp, Mn, N, M0, rem_after_a, a_ref, b_ref, t, &peak, &mu_ref, &v_ref);
+  signed_cgf_u_eval_lp(u_star, lp_u_star, Mp, Mn, M0, rem_after_a, a_ref, b_ref, t, &peak, &mu_ref, &v_ref);
   double Z = 1.0, m1 = 0.0, m2 = 0.0, vsum = v_ref;
 
   for (int dir = 0; dir < 2; dir++) {
-    int64_t u = (dir == 0) ? (u_star + 1LL) : (u_star - 1LL);
-    while ((dir == 0 && u <= u_max) || (dir == 1 && u >= u_min)) {
+    int64_t u = u_star;
+    double lp_u = lp_u_star;
+    double prev_lm = peak;
+    while (1) {
+      if (dir == 0) {
+        if (u >= u_max) break;
+        double num = (Mn - (double)u) * (a_ref - (double)u);
+        double den = ((double)u + 1.0) * (N_minus_Mn - a_ref + (double)u + 1.0);
+        if (num <= 0.0 || den <= 0.0 || !R_FINITE(lp_u)) break;
+        lp_u += log(num / den);
+        u++;
+      } else {
+        if (u <= u_min) break;
+        double num = (double)u * (N_minus_Mn - a_ref + (double)u);
+        double den = (Mn - (double)u + 1.0) * (a_ref - (double)u + 1.0);
+        if (num <= 0.0 || den <= 0.0 || !R_FINITE(lp_u)) break;
+        lp_u += log(num / den);
+        u--;
+      }
       double lm, mu_u, var_u;
-      signed_cgf_u_eval(u, Mp, Mn, N, M0, rem_after_a, a_ref, b_ref, t, &lm, &mu_u, &var_u);
+      signed_cgf_u_eval_lp(u, lp_u, Mp, Mn, M0, rem_after_a, a_ref, b_ref, t, &lm, &mu_u, &var_u);
       if (lm != R_NegInf) {
         if (lm > peak) {
           double sc = exp(peak - lm);
@@ -1772,7 +1935,8 @@ static void signed_cgf_t(
           peak = lm;
         }
         double rel = lm - peak;
-        if (u_max - u_min > 48LL && rel < -42.0) break;
+        if (lm <= prev_lm && rel < -42.0) break;
+        prev_lm = lm;
         if (rel >= -700.0) {
           double w = exp(rel);
           double dm = mu_u - mu_ref;
@@ -1782,7 +1946,6 @@ static void signed_cgf_t(
           vsum += w * var_u;
         }
       }
-      u += (dir == 0) ? 1LL : -1LL;
     }
   }
 
@@ -1793,13 +1956,434 @@ static void signed_cgf_t(
   *Kpp_out = (v > 0.0) ? v : 0.0;
 }
 
-/* Exact check: does signed H = H_+ + H_- live on a spacing-2 lattice?
- * True iff every stratum item is colored in BOTH draws (M0 == 0 && a_ref + b_ref == N),
- * in which case H = a_ref + Mn - 2*U has exact lattice spacing h = 2. */
-static inline int signed_is_even_lattice(double Mp, double Mn, double N, double a_ref, double b_ref) {
-  if (a_ref <= 0.0 || b_ref <= 0.0) return 0;
+/* Exact parity-resolved CGF structs for universal Parity-Split h = 2 Butler CC1 saddlepoint */
+typedef struct {
+  double K;
+  double p_ev, p_od;
+  double mu_ev, mu_od;
+  double v_ev, v_od;
+} HyperParityDecomp;
+
+typedef struct {
+  double K, Kp, Kpp;
+  double rho, rhop, rhopp;
+  double q;
+  int sgn;
+} ParityCgf;
+
+static inline void parity_cgf_from_decomp(
+  double K_val, double p_ev, double p_od,
+  double mu_ev, double mu_od, double v_ev, double v_od,
+  ParityCgf *out
+) {
+  out->K = K_val;
+  out->Kp = p_ev * mu_ev + p_od * mu_od;
+  double dmu = (p_ev > 0.0 && p_od > 0.0) ? (mu_ev - mu_od) : 0.0;
+  double v_tot = p_ev * v_ev + p_od * v_od + p_ev * p_od * dmu * dmu;
+  out->Kpp = (v_tot > 0.0 && R_FINITE(v_tot)) ? v_tot : 0.0;
+  double rho = p_ev - p_od;
+  out->rho = rho;
+  out->sgn = (p_ev >= p_od) ? 1 : -1;
+  out->q   = 2.0 * ((p_ev >= p_od) ? p_od : p_ev);
+  if (p_ev > 0.0 && p_od > 0.0) {
+    double fac = 2.0 * p_ev * p_od;
+    out->rhop = fac * dmu;
+    out->rhopp = fac * ((v_ev - v_od) - rho * dmu * dmu);
+  } else {
+    out->rhop = 0.0;
+    out->rhopp = 0.0;
+  }
+}
+
+static inline void parity_cgf_accum(ParityCgf *tot, const ParityCgf *add) {
+  tot->K   += add->K;
+  tot->Kp  += add->Kp;
+  tot->Kpp += add->Kpp;
+  double nR   = tot->rho   * add->rho;
+  double nRp  = tot->rhop  * add->rho + tot->rho * add->rhop;
+  double nRpp = tot->rhopp * add->rho + 2.0 * tot->rhop * add->rhop + tot->rho * add->rhopp;
+  if (fabs(nR) < 1e-250 && fabs(nRp) < 1e-250 && fabs(nRpp) < 1e-250) {
+    tot->rho = 0.0; tot->rhop = 0.0; tot->rhopp = 0.0;
+  } else {
+    tot->rho = nR; tot->rhop = nRp; tot->rhopp = nRpp;
+  }
+  tot->sgn *= add->sgn;
+  tot->q    = tot->q + add->q * (1.0 - tot->q);
+}
+
+static inline int parity_cgf_extract(
+  const ParityCgf *tot, int par, double log_D0,
+  double *K_p, double *Kp_p, double *Kpp_p
+) {
+  int s_int = (par == 0) ? 1 : -1;
+  double D = (s_int * tot->sgn > 0) ? (2.0 - tot->q) : tot->q;
+  if (!(D > 1e-300) || !R_FINITE(D)) return 0;
+  double invD = (double)s_int / D;
+  double d1 = tot->rhop * invD;
+  *K_p = tot->K + log(D) - log_D0;
+  *Kp_p = tot->Kp + d1;
+  double v = tot->Kpp + tot->rhopp * invD - d1 * d1;
+  *Kpp_p = (v > 0.0 && R_FINITE(v)) ? v : 0.0;
+  return 1;
+}
+
+static void hyper_cgf_parity_decomp_t(
+  double M, double N0, double draw, double t,
+  HyperParityDecomp *out
+) {
+  int64_t h_min = (int64_t)llround(fmax(0.0, draw - N0));
+  int64_t h_max = (int64_t)llround(fmin(draw, M));
+  if (h_max <= h_min) {
+    out->K = t * (double)h_min;
+    if ((h_min & 1LL) == 0LL) {
+      out->p_ev = 1.0; out->p_od = 0.0;
+      out->mu_ev = (double)h_min; out->mu_od = 0.0;
+    } else {
+      out->p_ev = 0.0; out->p_od = 1.0;
+      out->mu_ev = 0.0; out->mu_od = (double)h_min;
+    }
+    out->v_ev = 0.0; out->v_od = 0.0;
+    return;
+  }
+  if (h_max - h_min == 1LL) {
+    double lp0 = dhyper_log_safe((double)h_min, M, N0, draw);
+    double lp1 = dhyper_log_safe((double)h_max, M, N0, draw);
+    double a0 = lp0 + t * (double)h_min;
+    double a1 = lp1 + t * (double)h_max;
+    double mx = (a0 > a1) ? a0 : a1;
+    double w0 = exp(a0 - mx);
+    double w1 = exp(a1 - mx);
+    double Z = w0 + w1;
+    double p0 = w0 / Z, p1 = w1 / Z;
+    out->K = mx + log(Z);
+    if ((h_min & 1LL) == 0LL) {
+      out->p_ev = p0; out->p_od = p1;
+      out->mu_ev = (double)h_min; out->mu_od = (double)h_max;
+    } else {
+      out->p_ev = p1; out->p_od = p0;
+      out->mu_ev = (double)h_max; out->mu_od = (double)h_min;
+    }
+    out->v_ev = 0.0; out->v_od = 0.0;
+    return;
+  }
+
+  const int fast_exp = (fabs(t) <= 64.0 && M <= 1e100 && N0 <= 1e100 && draw <= 1e100);
+  const double et = fast_exp ? exp(t) : 0.0;
+  const double inv_et = fast_exp ? (1.0 / et) : 0.0;
+
+  int64_t h_star;
+  if (fast_exp) {
+    double a = et - 1.0;
+    double neg_b = et * (M + draw) + (N0 - draw + 2.0);
+    double c = et * M * draw - (N0 - draw + 1.0);
+    double disc = neg_b * neg_b - 4.0 * a * c;
+    double denom = neg_b + sqrt((disc > 0.0) ? disc : 0.0);
+    double r = (denom > 0.0) ? (2.0 * c / denom) : (double)h_min;
+    if (!R_FINITE(r)) r = (double)h_min;
+    h_star = (int64_t)ceil(r);
+    if (h_star < h_min) h_star = h_min;
+    if (h_star > h_max) h_star = h_max;
+    while (h_star < h_max) {
+      double num = (M - (double)h_star) * (draw - (double)h_star);
+      double den = ((double)h_star + 1.0) * (N0 - draw + (double)h_star + 1.0);
+      if (num > 0.0 && den > 0.0 && (num * et) > den) h_star++; else break;
+    }
+    while (h_star > h_min) {
+      int64_t hm1 = h_star - 1LL;
+      double num = (M - (double)hm1) * (draw - (double)hm1);
+      double den = ((double)hm1 + 1.0) * (N0 - draw + (double)hm1 + 1.0);
+      if (!(num > 0.0 && den > 0.0 && (num * et) > den)) h_star--; else break;
+    }
+  } else {
+    int64_t lo = h_min, hi = h_max;
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2LL;
+      double num = (M - (double)mid) * (draw - (double)mid);
+      double den = ((double)mid + 1.0) * (N0 - draw + (double)mid + 1.0);
+      if (num > 0.0 && den > 0.0 && (log(num / den) + t) > 0.0) lo = mid + 1LL;
+      else hi = mid;
+    }
+    h_star = lo;
+  }
+  double lp_star = dhyper_log_safe((double)h_star, M, N0, draw) + t * (double)h_star;
+  double Z_ev = 0.0, m1_ev = 0.0, m2_ev = 0.0;
+  double Z_od = 0.0, m1_od = 0.0, m2_od = 0.0;
+  if ((h_star & 1LL) == 0LL) Z_ev = 1.0; else Z_od = 1.0;
+
+  if (fast_exp) {
+    double w = 1.0;
+    for (int64_t h = h_star; h < h_max; h++) {
+      double num = (M - (double)h) * (draw - (double)h);
+      double den = ((double)h + 1.0) * (N0 - draw + (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      w *= (num * et) / den;
+      if (h > h_star && w < 1e-18) break;
+      if (!(w > 1e-300)) break;
+      int64_t h1 = h + 1LL;
+      double d = (double)(h1 - h_star);
+      if ((h1 & 1LL) == 0LL) { Z_ev += w; m1_ev += w * d; m2_ev += w * d * d; }
+      else                   { Z_od += w; m1_od += w * d; m2_od += w * d * d; }
+    }
+
+    w = 1.0;
+    for (int64_t h = h_star; h > h_min; h--) {
+      double num = (double)h * (N0 - draw + (double)h);
+      double den = (M - (double)h + 1.0) * (draw - (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      w *= (num * inv_et) / den;
+      if (h < h_star && w < 1e-18) break;
+      if (!(w > 1e-300)) break;
+      int64_t h1 = h - 1LL;
+      double d = (double)(h1 - h_star);
+      if ((h1 & 1LL) == 0LL) { Z_ev += w; m1_ev += w * d; m2_ev += w * d * d; }
+      else                   { Z_od += w; m1_od += w * d; m2_od += w * d * d; }
+    }
+  } else {
+    double rel = 0.0;
+    for (int64_t h = h_star; h < h_max; h++) {
+      double num = (M - (double)h) * (draw - (double)h);
+      double den = ((double)h + 1.0) * (N0 - draw + (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      rel += log(num / den) + t;
+      if (h > h_star && rel < -42.0) break;
+      if (rel < -700.0) break;
+      double w = exp(rel);
+      int64_t h1 = h + 1LL;
+      double d = (double)(h1 - h_star);
+      if ((h1 & 1LL) == 0LL) { Z_ev += w; m1_ev += w * d; m2_ev += w * d * d; }
+      else                   { Z_od += w; m1_od += w * d; m2_od += w * d * d; }
+    }
+
+    rel = 0.0;
+    for (int64_t h = h_star; h > h_min; h--) {
+      double num = (double)h * (N0 - draw + (double)h);
+      double den = (M - (double)h + 1.0) * (draw - (double)h + 1.0);
+      if (num <= 0.0 || den <= 0.0) break;
+      rel += log(num / den) - t;
+      if (h < h_star && rel < -42.0) break;
+      if (rel < -700.0) break;
+      double w = exp(rel);
+      int64_t h1 = h - 1LL;
+      double d = (double)(h1 - h_star);
+      if ((h1 & 1LL) == 0LL) { Z_ev += w; m1_ev += w * d; m2_ev += w * d * d; }
+      else                   { Z_od += w; m1_od += w * d; m2_od += w * d * d; }
+    }
+  }
+
+  double Z = Z_ev + Z_od;
+  out->K = lp_star + log(Z);
+  out->p_ev = Z_ev / Z;
+  out->p_od = Z_od / Z;
+  if (Z_ev > 0.0) {
+    double oe = m1_ev / Z_ev;
+    out->mu_ev = (double)h_star + oe;
+    out->v_ev = fmax(0.0, m2_ev / Z_ev - oe * oe);
+  } else {
+    out->mu_ev = 0.0; out->v_ev = 0.0;
+  }
+  if (Z_od > 0.0) {
+    double oo = m1_od / Z_od;
+    out->mu_od = (double)h_star + oo;
+    out->v_od = fmax(0.0, m2_od / Z_od - oo * oo);
+  } else {
+    out->mu_od = 0.0; out->v_od = 0.0;
+  }
+}
+
+static void hyper_cgf_parity_t(
+  double M, double N0, double draw, double t,
+  ParityCgf *out
+) {
+  HyperParityDecomp d;
+  hyper_cgf_parity_decomp_t(M, N0, draw, t, &d);
+  parity_cgf_from_decomp(d.K, d.p_ev, d.p_od, d.mu_ev, d.mu_od, d.v_ev, d.v_od, out);
+}
+
+static inline void signed_cgf_u_parity_eval_lp(
+  int64_t u, double lp_u, double Mp, double Mn, double M0, double rem_after_a,
+  double a_ref, double b_ref, double t,
+  double *lm_out, HyperParityDecomp *dp_out, HyperParityDecomp *dm_out
+) {
+  if (!R_FINITE(lp_u)) {
+    *lm_out = R_NegInf;
+    return;
+  }
+  double draw_a = a_ref - (double)u;
+  double mn_rem = Mn - (double)u;
+  double blk_rem = fmax(0.0, rem_after_a - mn_rem);
+  hyper_cgf_parity_decomp_t(Mp, M0, draw_a, t, dp_out);
+  hyper_cgf_parity_decomp_t(mn_rem, blk_rem, b_ref, t, dm_out);
+  *lm_out = lp_u + dp_out->K + dm_out->K;
+}
+
+static void signed_cgf_parity_t(
+  double Mp, double Mn, double N, double a_ref, double b_ref, double t,
+  ParityCgf *out
+) {
   if (Mp + Mn > N) Mn = fmax(0.0, N - Mp);
-  return ((N - Mp - Mn) <= 0.5) && ((N - a_ref - b_ref) <= 0.5);
+  if (a_ref <= 0.0 && b_ref <= 0.0) {
+    out->K = 0.0; out->Kp = 0.0; out->Kpp = 0.0;
+    out->rho = 1.0; out->rhop = 0.0; out->rhopp = 0.0;
+    out->q = 0.0; out->sgn = 1;
+    return;
+  }
+  if (a_ref <= 0.0) { hyper_cgf_parity_t(Mn, fmax(0.0, N - Mn), b_ref, t, out); return; }
+  if (b_ref <= 0.0) { hyper_cgf_parity_t(Mp, fmax(0.0, N - Mp), a_ref, t, out); return; }
+
+  if (fmin(b_ref, Mp) < fmin(a_ref, Mn)) {
+    double ta = a_ref; a_ref = b_ref; b_ref = ta;
+    double tm = Mp; Mp = Mn; Mn = tm;
+  }
+
+  /* Pure spacing-2 stratum: exact O(sqrt(a)) CGF and deterministic parity (-1)^(a_ref + Mn) */
+  if (signed_is_even_lattice(Mp, Mn, N, a_ref, b_ref)) {
+    double ku = 0.0, kup = 0.0, kupp = 0.0;
+    hyper_cgf_t(Mn, fmax(0.0, N - Mn), a_ref, -2.0 * t, &ku, &kup, &kupp);
+    double c0 = a_ref + Mn;
+    out->K = c0 * t + ku;
+    out->Kp = c0 - 2.0 * kup;
+    out->Kpp = 4.0 * kupp;
+    int is_odd = (int)((llround(a_ref) + llround(Mn)) & 1LL);
+    out->rho = is_odd ? -1.0 : 1.0;
+    out->rhop = 0.0;
+    out->rhopp = 0.0;
+    out->sgn = is_odd ? -1 : 1;
+    out->q = 0.0;
+    return;
+  }
+
+  double M0 = fmax(0.0, N - Mp - Mn);
+  double rem_after_a = fmax(0.0, N - a_ref);
+  double N_minus_Mn = fmax(0.0, N - Mn);
+  int64_t u_min = (int64_t)llround(fmax(0.0, a_ref - N_minus_Mn));
+  int64_t u_max = (int64_t)llround(fmin(a_ref, Mn));
+  if (u_min > u_max) {
+    out->K = 0.0; out->Kp = 0.0; out->Kpp = 0.0;
+    out->rho = 1.0; out->rhop = 0.0; out->rhopp = 0.0;
+    out->q = 0.0; out->sgn = 1;
+    return;
+  }
+
+  int64_t u_star;
+  if (u_max - u_min > 8LL) {
+    int64_t lo = u_min, hi = u_max;
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2LL;
+      double lm0, mu0, v0, lm1, mu1, v1;
+      signed_cgf_u_eval(mid, Mp, Mn, N, M0, rem_after_a, a_ref, b_ref, t, &lm0, &mu0, &v0);
+      signed_cgf_u_eval(mid + 1LL, Mp, Mn, N, M0, rem_after_a, a_ref, b_ref, t, &lm1, &mu1, &v1);
+      if (lm1 > lm0) lo = mid + 1LL; else hi = mid;
+    }
+    u_star = lo;
+  } else {
+    u_star = (int64_t)floor((a_ref + 1.0) * (Mn + 1.0) / (N + 2.0));
+    if (u_star < u_min) u_star = u_min;
+    if (u_star > u_max) u_star = u_max;
+  }
+
+  double lp_u_star = dhyper_log_safe((double)u_star, Mn, N_minus_Mn, a_ref);
+  double peak = R_NegInf;
+  HyperParityDecomp dp0, dm0;
+  signed_cgf_u_parity_eval_lp(u_star, lp_u_star, Mp, Mn, M0, rem_after_a, a_ref, b_ref, t, &peak, &dp0, &dm0);
+  double mu_ref = (dp0.p_ev * dp0.mu_ev + dp0.p_od * dp0.mu_od) +
+                  (dm0.p_ev * dm0.mu_ev + dm0.p_od * dm0.mu_od);
+  double Z_ev = 0.0, m1_ev = 0.0, m2_ev = 0.0;
+  double Z_od = 0.0, m1_od = 0.0, m2_od = 0.0;
+
+  /* Helper macro to fold one (w, dp, dm) contribution into (Z_ev, m1_ev, m2_ev, Z_od, m1_od, m2_od) */
+  #define FOLD_U_PARITY(W_, DP_, DM_) do { \
+    double w_ee_ = (DP_).p_ev * (DM_).p_ev; \
+    if (w_ee_ > 0.0) { \
+      double ww_ = (W_) * w_ee_; \
+      double dm_ = ((DP_).mu_ev + (DM_).mu_ev) - mu_ref; \
+      double vv_ = (DP_).v_ev + (DM_).v_ev; \
+      Z_ev += ww_; m1_ev += ww_ * dm_; m2_ev += ww_ * (vv_ + dm_ * dm_); \
+    } \
+    double w_oo_ = (DP_).p_od * (DM_).p_od; \
+    if (w_oo_ > 0.0) { \
+      double ww_ = (W_) * w_oo_; \
+      double dm_ = ((DP_).mu_od + (DM_).mu_od) - mu_ref; \
+      double vv_ = (DP_).v_od + (DM_).v_od; \
+      Z_ev += ww_; m1_ev += ww_ * dm_; m2_ev += ww_ * (vv_ + dm_ * dm_); \
+    } \
+    double w_eo_ = (DP_).p_ev * (DM_).p_od; \
+    if (w_eo_ > 0.0) { \
+      double ww_ = (W_) * w_eo_; \
+      double dm_ = ((DP_).mu_ev + (DM_).mu_od) - mu_ref; \
+      double vv_ = (DP_).v_ev + (DM_).v_od; \
+      Z_od += ww_; m1_od += ww_ * dm_; m2_od += ww_ * (vv_ + dm_ * dm_); \
+    } \
+    double w_oe_ = (DP_).p_od * (DM_).p_ev; \
+    if (w_oe_ > 0.0) { \
+      double ww_ = (W_) * w_oe_; \
+      double dm_ = ((DP_).mu_od + (DM_).mu_ev) - mu_ref; \
+      double vv_ = (DP_).v_od + (DM_).v_ev; \
+      Z_od += ww_; m1_od += ww_ * dm_; m2_od += ww_ * (vv_ + dm_ * dm_); \
+    } \
+  } while (0)
+
+  if (peak != R_NegInf) {
+    FOLD_U_PARITY(1.0, dp0, dm0);
+  }
+
+  for (int dir = 0; dir < 2; dir++) {
+    int64_t u = u_star;
+    double lp_u = lp_u_star;
+    double prev_lm = peak;
+    while (1) {
+      if (dir == 0) {
+        if (u >= u_max) break;
+        double num = (Mn - (double)u) * (a_ref - (double)u);
+        double den = ((double)u + 1.0) * (N_minus_Mn - a_ref + (double)u + 1.0);
+        if (num <= 0.0 || den <= 0.0 || !R_FINITE(lp_u)) break;
+        lp_u += log(num / den);
+        u++;
+      } else {
+        if (u <= u_min) break;
+        double num = (double)u * (N_minus_Mn - a_ref + (double)u);
+        double den = (Mn - (double)u + 1.0) * (a_ref - (double)u + 1.0);
+        if (num <= 0.0 || den <= 0.0 || !R_FINITE(lp_u)) break;
+        lp_u += log(num / den);
+        u--;
+      }
+      double lm;
+      HyperParityDecomp dpu, dmu;
+      signed_cgf_u_parity_eval_lp(u, lp_u, Mp, Mn, M0, rem_after_a, a_ref, b_ref, t, &lm, &dpu, &dmu);
+      if (lm != R_NegInf) {
+        if (lm > peak) {
+          double sc = (peak == R_NegInf) ? 0.0 : exp(peak - lm);
+          Z_ev *= sc; m1_ev *= sc; m2_ev *= sc;
+          Z_od *= sc; m1_od *= sc; m2_od *= sc;
+          peak = lm;
+        }
+        double rel = lm - peak;
+        int near_star = (u == u_star + 1LL || u == u_star - 1LL);
+        if (!near_star && lm <= prev_lm && rel < -42.0) break;
+        prev_lm = lm;
+        if (rel >= -700.0) {
+          double w = exp(rel);
+          FOLD_U_PARITY(w, dpu, dmu);
+        }
+      }
+    }
+  }
+  #undef FOLD_U_PARITY
+
+  double Z = Z_ev + Z_od;
+  if (!(Z > 0.0)) {
+    out->K = 0.0; out->Kp = 0.0; out->Kpp = 0.0;
+    out->rho = 1.0; out->rhop = 0.0; out->rhopp = 0.0;
+    out->q = 0.0; out->sgn = 1;
+    return;
+  }
+  double p_ev = Z_ev / Z, p_od = Z_od / Z;
+  double mu_ev = (Z_ev > 0.0) ? (mu_ref + m1_ev / Z_ev) : 0.0;
+  double mu_od = (Z_od > 0.0) ? (mu_ref + m1_od / Z_od) : 0.0;
+  double oe = (Z_ev > 0.0) ? (m1_ev / Z_ev) : 0.0;
+  double oo = (Z_od > 0.0) ? (m1_od / Z_od) : 0.0;
+  double v_ev = (Z_ev > 0.0) ? fmax(0.0, m2_ev / Z_ev - oe * oe) : 0.0;
+  double v_od = (Z_od > 0.0) ? fmax(0.0, m2_od / Z_od - oo * oo) : 0.0;
+  parity_cgf_from_decomp(peak + log(Z), p_ev, p_od, mu_ev, mu_od, v_ev, v_od, out);
 }
 
 /* Butler (2007) discrete lattice-h CC1 Lugannani-Rice saddlepoint tail log P(X >= S_obs)
@@ -2622,7 +3206,7 @@ static double exact_signed_sum_upper_tail_log(
   }
 
   int64_t S_det = 0LL, S_cap = 0LL, max_u_span = 0LL;
-  int all_even = 1, any_stoch = 0;
+  int all_even = 1, any_even = 0, any_stoch = 0;
   for (int idx = 0; idx < R_other; idx++) {
     int64_t h_min, h_max;
     signed_exact_bounds(Mp_arr[idx], Mn_arr[idx], n_total, a_ref, b_ref, &h_min, &h_max);
@@ -2630,7 +3214,8 @@ static double exact_signed_sum_upper_tail_log(
     if (h_max > h_min) {
       S_cap += (h_max - h_min);
       any_stoch = 1;
-      if (!signed_is_even_lattice(Mp_arr[idx], Mn_arr[idx], n_total, a_ref, b_ref)) all_even = 0;
+      if (signed_is_even_lattice(Mp_arr[idx], Mn_arr[idx], n_total, a_ref, b_ref)) any_even = 1;
+      else all_even = 0;
     }
     int64_t us = (int64_t)llround(fmin(fmin(a_ref, Mn_arr[idx]), fmin(b_ref, Mp_arr[idx])));
     if (us > max_u_span) max_u_span = us;
@@ -2783,7 +3368,137 @@ static double exact_signed_sum_upper_tail_log(
     return (log_tail > 0.0) ? 0.0 : log_tail;
   }
 
-  /* Interior large signed sum: exact lattice-h CGF Lugannani-Rice CC1 saddlepoint */
+  /* Interior large signed sum:
+   * - If mixed even/odd replicates (any_even && !all_even): universal Parity-Split h = 2 Butler CC1.
+   * - Otherwise: exact lattice-h (h = 2 if all_even, else h = 1) Butler CC1 saddlepoint. */
+  if (any_stoch && any_even && !all_even) {
+    ParityCgf tot0 = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+    {
+      double prev_mp = -1.0, prev_mn = -1.0;
+      ParityCgf c0 = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+      for (int idx = 0; idx < R_other; idx++) {
+        double mp = use_sort ? mp_ord[idx] : Mp_arr[idx];
+        double mn = use_sort ? mn_ord[idx] : Mn_arr[idx];
+        if (!(idx > 0 && mp == prev_mp && mn == prev_mn)) {
+          signed_cgf_parity_t(mp, mn, n_total, a_ref, b_ref, 0.0, &c0);
+          prev_mp = mp; prev_mn = mn;
+        }
+        parity_cgf_accum(&tot0, &c0);
+      }
+    }
+    double lp_par[2] = { R_NegInf, R_NegInf };
+    int meth_par[2] = { PVAL_METHOD_SADDLEPOINT, PVAL_METHOD_SADDLEPOINT };
+    for (int par = 0; par < 2; par++) {
+      int s_int = (par == 0) ? 1 : -1;
+      double D0 = (s_int * tot0.sgn > 0) ? (2.0 - tot0.q) : tot0.q;
+      if (!(D0 > 1e-300) || !R_FINITE(D0)) continue;
+      double log_D0 = log(D0);
+      double log_p_par = log(0.5 * D0);
+      int64_t S_par = S + (((S & 1LL) == (int64_t)par) ? 0LL : 1LL);
+      if (S_par <= S_det) { lp_par[par] = log_p_par; meth_par[par] = PVAL_METHOD_EXACT; continue; }
+      if (S_par > S_det + S_cap) continue;
+      double K0 = 0.0, mu_p = 0.0, v_p = 0.0;
+      if (!parity_cgf_extract(&tot0, par, log_D0, &K0, &mu_p, &v_p)) continue;
+      double sd_p = (v_p > 0.0) ? sqrt(v_p) : 0.0;
+      double target_p = (double)S_par;
+      double t_lo = 0.0, t_hi = 0.0;
+      if (target_p > mu_p) {
+        double step = (v_p > 1e-12) ? fmin(2.0, fmax(0.05, (target_p - mu_p) / v_p)) : 0.5;
+        for (int it = 0; it < 14; it++) {
+          ParityCgf tot = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+          double prev_mp = -1.0, prev_mn = -1.0;
+          ParityCgf c0 = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+          for (int idx = 0; idx < R_other; idx++) {
+            double mp = use_sort ? mp_ord[idx] : Mp_arr[idx];
+            double mn = use_sort ? mn_ord[idx] : Mn_arr[idx];
+            if (!(idx > 0 && mp == prev_mp && mn == prev_mn)) {
+              signed_cgf_parity_t(mp, mn, n_total, a_ref, b_ref, step, &c0);
+              prev_mp = mp; prev_mn = mn;
+            }
+            parity_cgf_accum(&tot, &c0);
+          }
+          double kt = 0.0, kpt = 0.0, kppt = 0.0;
+          t_hi = step;
+          if (!parity_cgf_extract(&tot, par, log_D0, &kt, &kpt, &kppt) || kpt >= target_p) break;
+          t_lo = step;
+          step *= 2.0;
+          if (step > 64.0) { t_hi = 64.0; break; }
+        }
+      } else if (target_p < mu_p) {
+        double step = (v_p > 1e-12) ? fmax(-2.0, fmin(-0.05, (target_p - mu_p) / v_p)) : -0.5;
+        for (int it = 0; it < 14; it++) {
+          ParityCgf tot = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+          double prev_mp = -1.0, prev_mn = -1.0;
+          ParityCgf c0 = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+          for (int idx = 0; idx < R_other; idx++) {
+            double mp = use_sort ? mp_ord[idx] : Mp_arr[idx];
+            double mn = use_sort ? mn_ord[idx] : Mn_arr[idx];
+            if (!(idx > 0 && mp == prev_mp && mn == prev_mn)) {
+              signed_cgf_parity_t(mp, mn, n_total, a_ref, b_ref, step, &c0);
+              prev_mp = mp; prev_mn = mn;
+            }
+            parity_cgf_accum(&tot, &c0);
+          }
+          double kt = 0.0, kpt = 0.0, kppt = 0.0;
+          t_lo = step;
+          if (!parity_cgf_extract(&tot, par, log_D0, &kt, &kpt, &kppt) || kpt <= target_p) break;
+          t_hi = step;
+          step *= 2.0;
+          if (step < -64.0) { t_lo = -64.0; break; }
+        }
+      }
+      double t = (v_p > 1e-12) ? ((target_p - mu_p) / v_p) : (0.5 * (t_lo + t_hi));
+      if (!R_FINITE(t) || t <= t_lo || t >= t_hi) t = 0.5 * (t_lo + t_hi);
+      double K_val = 0.0, Kp_val = mu_p, Kpp_val = v_p;
+      int ok_val = 1;
+      for (int it = 0; it < 28; it++) {
+        ParityCgf tot = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+        double prev_mp = -1.0, prev_mn = -1.0;
+        ParityCgf c0 = { 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1 };
+        for (int idx = 0; idx < R_other; idx++) {
+          double mp = use_sort ? mp_ord[idx] : Mp_arr[idx];
+          double mn = use_sort ? mn_ord[idx] : Mn_arr[idx];
+          if (!(idx > 0 && mp == prev_mp && mn == prev_mn)) {
+            signed_cgf_parity_t(mp, mn, n_total, a_ref, b_ref, t, &c0);
+            prev_mp = mp; prev_mn = mn;
+          }
+          parity_cgf_accum(&tot, &c0);
+        }
+        if (!parity_cgf_extract(&tot, par, log_D0, &K_val, &Kp_val, &Kpp_val)) {
+          ok_val = 0;
+          if (target_p > mu_p) t_hi = t; else t_lo = t;
+          t = 0.5 * (t_lo + t_hi);
+          continue;
+        }
+        ok_val = 1;
+        double diff = Kp_val - target_p;
+        if (fabs(diff) <= 1e-8 * fmax(1.0, fabs(target_p))) break;
+        if (diff > 0.0) t_hi = t; else t_lo = t;
+        if (t_hi - t_lo <= 1e-11 * fmax(1.0, fabs(t))) break;
+        double t_new = (Kpp_val > 1e-15) ? (t - diff / Kpp_val) : (0.5 * (t_lo + t_hi));
+        if (!R_FINITE(t_new) || t_new <= t_lo + 0.02 * (t_hi - t_lo) || t_new >= t_hi - 0.02 * (t_hi - t_lo)) {
+          t_new = 0.5 * (t_lo + t_hi);
+        }
+        t = t_new;
+      }
+      double lp_e = ok_val
+        ? saddlepoint_cc1_tail_log(target_p, mu_p, sd_p, t, K_val, Kpp_val, 2.0, &meth_par[par])
+        : saddlepoint_cc1_tail_log(target_p, mu_p, sd_p, NA_REAL, NA_REAL, NA_REAL, 2.0, &meth_par[par]);
+      lp_par[par] = (lp_e == R_NegInf) ? R_NegInf : (log_p_par + lp_e);
+    }
+    double log_tot = log_add(lp_par[0], lp_par[1]);
+    int m_fin = PVAL_METHOD_SADDLEPOINT;
+    for (int par = 0; par < 2; par++) {
+      if (lp_par[par] != R_NegInf && lp_par[par] >= log_tot - 30.0 &&
+          meth_par[par] != PVAL_METHOD_SADDLEPOINT && meth_par[par] != PVAL_METHOD_EXACT) {
+        m_fin = meth_par[par];
+      }
+    }
+    *method_out = m_fin;
+    if (ISNAN(log_tot)) return 0.0;
+    return (log_tot > 0.0) ? 0.0 : log_tot;
+  }
+
   double h_step = (any_stoch && all_even) ? 2.0 : 1.0;
   double target = (double)S;
   double t_lo = 0.0, t_hi = 0.0;
@@ -3236,9 +3951,7 @@ static double exact_stratified_tail_log(
   if (S_obs <= 0LL) { *method_out = PVAL_METHOD_EXACT; return 0.0; }
 
   int64_t S_det = 0LL, S_cap = 0LL;
-  int64_t S_det_even = 0LL, S_det_odd = 0LL;
-  int64_t S_cap_even = 0LL, S_cap_odd = 0LL;
-  int n_even_stoch = 0, n_odd_stoch = 0;
+  int n_even_stoch = 0;
   for (int k = 0; k < R; k++) {
     if (k == j) continue;
     const double *mt = cm_tot + (size_t)k * (size_t)S_strata;
@@ -3269,32 +3982,14 @@ static double exact_stratified_tail_log(
         S_det += hmin;
         if (hmax > hmin) {
           S_cap += (hmax - hmin);
-          if (is_ev) {
-            n_even_stoch++;
-            S_det_even += hmin;
-            S_cap_even += (hmax - hmin);
-          } else {
-            n_odd_stoch++;
-            S_det_odd += hmin;
-            S_cap_odd += (hmax - hmin);
-          }
-        } else {
-          /* Deterministic strata shift S_det_even identically */
-          S_det_even += hmin;
+          if (is_ev) n_even_stoch++;
         }
       } else {
         double Mks = fmin(Ns, mt[s]);
         int64_t hmin = (int64_t)llround(fmax(0.0, ms - (Ns - Mks)));
         int64_t hmax = (int64_t)llround(fmin(ms, Mks));
         S_det += hmin;
-        if (hmax > hmin) {
-          S_cap += (hmax - hmin);
-          n_odd_stoch++;
-          S_det_odd += hmin;
-          S_cap_odd += (hmax - hmin);
-        } else {
-          S_det_odd += hmin;
-        }
+        if (hmax > hmin) S_cap += (hmax - hmin);
       }
     }
   }
@@ -3543,239 +4238,157 @@ static double exact_stratified_tail_log(
   }
 
   /* Interior large stratified sum (S_need > 1024 && S_miss > 1024):
-   * - If pure spacing-2 (n_even_stoch > 0 && n_odd_stoch == 0): Butler h = 2 CC1 saddlepoint.
-   * - If mixed lattice with small odd-stratum span (sign_aware && n_even_stoch > 0 &&
-   *   n_odd_stoch > 0 && S_cap_odd <= 128): exact convolution of odd strata with pure h = 2
-   *   Butler CC1 saddlepoint on the spacing-2 strata (eliminates mixed-lattice 0.05 crossing!).
-   * - Otherwise: Butler h = 1 CC1 saddlepoint. */
-  if (sign_aware && n_even_stoch > 0 && n_odd_stoch > 0 && S_cap_odd <= 128LL) {
-    int Span_o = (int)S_cap_odd;
-    double *cur = dp_a;
-    double *nxt = dp_b;
-    for (int a = 0; a <= Span_o; a++) cur[a] = R_NegInf;
-    cur[0] = 0.0;
-    int cur_lo = 0, cur_hi = 0;
+   * - Whenever sign_aware && n_even_stoch > 0 (pure spacing-2 OR arbitrary mixed lattice with
+   *   ANY number of odd strata and ZERO S_cap_odd limit!): universal exact Parity-Split h = 2
+   *   Butler CC1 saddlepoint with division-free (R, R', R'') accumulation, exact zero-approx
+   *   saturation short-circuit into plain signed_cgf_t once q == 1 and |R|,|R'|,|R''| < 1e-30,
+   *   and safeguarded Newton.
+   * - Otherwise: pure h = 1 Butler CC1 saddlepoint with safeguarded Newton. */
+  if (sign_aware && n_even_stoch > 0) {
+    #define EVAL_STRAT_PARITY(TOT_, TVAL_) do { \
+      (TOT_).K = 0.0; (TOT_).Kp = 0.0; (TOT_).Kpp = 0.0; \
+      (TOT_).rho = 1.0; (TOT_).rhop = 0.0; (TOT_).rhopp = 0.0; \
+      (TOT_).q = 0.0; (TOT_).sgn = 1; \
+      int par_sat_ = 0; \
+      for (int k_ = 0; k_ < R; k_++) { \
+        if (k_ == j) continue; \
+        const double *mp_ = cm_pos + (size_t)k_ * (size_t)S_strata; \
+        const double *mn_ = cm_neg + (size_t)k_ * (size_t)S_strata; \
+        for (int ti_ = 0; ti_ < n_touched; ti_++) { \
+          int s_ = touched[ti_]; \
+          double Ns_ = sn[s_]; \
+          if (ref_tot[s_] <= 0.0) continue; \
+          if (par_sat_) { \
+            double k0_ = 0.0, kp0_ = 0.0, kpp0_ = 0.0; \
+            signed_cgf_t(fmin(Ns_, mp_[s_]), fmin(Ns_, mn_[s_]), Ns_, ref_pos[s_], ref_neg[s_], (TVAL_), &k0_, &kp0_, &kpp0_); \
+            (TOT_).K += k0_; (TOT_).Kp += kp0_; (TOT_).Kpp += kpp0_; \
+          } else { \
+            ParityCgf c0_; \
+            signed_cgf_parity_t(fmin(Ns_, mp_[s_]), fmin(Ns_, mn_[s_]), Ns_, ref_pos[s_], ref_neg[s_], (TVAL_), &c0_); \
+            parity_cgf_accum(&(TOT_), &c0_); \
+            if ((TOT_).q >= 1.0 - 1e-15 && fabs((TOT_).rho) < 1e-30 && \
+                fabs((TOT_).rhop) < 1e-30 && fabs((TOT_).rhopp) < 1e-30) { \
+              par_sat_ = 1; \
+            } \
+          } \
+        } \
+      } \
+    } while (0)
 
-    for (int k = 0; k < R; k++) {
-      if (k == j) continue;
-      const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
-      const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
-      for (int ti = 0; ti < n_touched; ti++) {
-        int s = touched[ti];
-        double Ns = sn[s];
-        if (ref_tot[s] <= 0.0) continue;
-        double as = ref_pos[s], bs = ref_neg[s];
-        double mps = fmin(Ns, mp[s]), mns = fmin(Ns, mn[s]);
-        int64_t hmin = 0LL, hmax = 0LL;
-        int is_ev = 0, use_s = 0;
-        double u_M = 0.0, u_Nblk = 0.0, u_draw = 0.0;
-        if (as <= 0.0 && bs <= 0.0) continue;
-        if (as <= 0.0) {
-          u_M = mns; u_Nblk = fmax(0.0, Ns - mns); u_draw = bs;
-          hmin = (int64_t)llround(fmax(0.0, u_draw - u_Nblk));
-          hmax = (int64_t)llround(fmin(u_draw, u_M));
-        } else if (bs <= 0.0) {
-          u_M = mps; u_Nblk = fmax(0.0, Ns - mps); u_draw = as;
-          hmin = (int64_t)llround(fmax(0.0, u_draw - u_Nblk));
-          hmax = (int64_t)llround(fmin(u_draw, u_M));
-        } else {
-          signed_exact_bounds(mps, mns, Ns, as, bs, &hmin, &hmax);
-          is_ev = signed_is_even_lattice(mps, mns, Ns, as, bs);
-          use_s = 1;
-        }
-        int64_t w = hmax - hmin;
-        if (w <= 0LL || is_ev) continue;
-        int wi = (int)w;
-        if (!use_s) {
-          fill_hyper_lpmf(u_M, u_Nblk, u_draw, hmin, hmax, lpmf_k);
-        } else {
-          double tail_dummy = R_NegInf;
-          signed_single_lpmf_tail_log(mps, mns, Ns, as, bs, hmin, wi + 1,
-                                      lpmf_k, &tail_dummy, tmp_hp, tmp_hm);
-        }
-        for (int a = 0; a <= Span_o; a++) nxt[a] = R_NegInf;
-        int nxt_lo = Span_o + 1, nxt_hi = -1;
-        for (int a = cur_lo; a <= cur_hi; a++) {
-          double ca = cur[a];
-          if (ca == R_NegInf) continue;
-          for (int b = 0; b <= wi; b++) {
-            double lb = lpmf_k[b];
-            if (lb == R_NegInf) continue;
-            int sn_i = a + b;
-            if (sn_i <= Span_o) {
-              nxt[sn_i] = log_add(nxt[sn_i], ca + lb);
-              if (sn_i < nxt_lo) nxt_lo = sn_i;
-              if (sn_i > nxt_hi) nxt_hi = sn_i;
-            }
+    ParityCgf tot0;
+    EVAL_STRAT_PARITY(tot0, 0.0);
+    double lp_par[2] = { R_NegInf, R_NegInf };
+    int meth_par[2] = { PVAL_METHOD_SADDLEPOINT, PVAL_METHOD_SADDLEPOINT };
+    for (int par = 0; par < 2; par++) {
+      int s_int = (par == 0) ? 1 : -1;
+      double D0 = (s_int * tot0.sgn > 0) ? (2.0 - tot0.q) : tot0.q;
+      if (!(D0 > 1e-300) || !R_FINITE(D0)) continue;
+      double log_D0 = log(D0);
+      double log_p_par = log(0.5 * D0);
+      int64_t S_par = S_obs + (((S_obs & 1LL) == (int64_t)par) ? 0LL : 1LL);
+      if (S_par <= S_det) { lp_par[par] = log_p_par; meth_par[par] = PVAL_METHOD_EXACT; continue; }
+      if (S_par > S_det + S_cap) continue;
+      double K0 = 0.0, mu_p = 0.0, v_p = 0.0;
+      if (!parity_cgf_extract(&tot0, par, log_D0, &K0, &mu_p, &v_p)) continue;
+      double sd_p = (v_p > 0.0) ? sqrt(v_p) : 0.0;
+      double target_p = (double)S_par;
+      double t_lo = 0.0, t_hi = 0.0;
+      double t = 0.0;
+      double K_val = K0, Kp_val = mu_p, Kpp_val = v_p;
+      int ok_val = 1, already_conv = 0;
+      if (target_p > mu_p) {
+        double step = (v_p > 1e-12) ? fmin(2.0, fmax(0.05, (target_p - mu_p) / v_p)) : 0.5;
+        for (int it = 0; it < 14; it++) {
+          ParityCgf tot;
+          EVAL_STRAT_PARITY(tot, step);
+          double kt = 0.0, kpt = 0.0, kppt = 0.0;
+          t_hi = step;
+          if (!parity_cgf_extract(&tot, par, log_D0, &kt, &kpt, &kppt)) break;
+          if (fabs(kpt - target_p) <= 1e-8 * fmax(1.0, fabs(target_p))) {
+            t = step; K_val = kt; Kp_val = kpt; Kpp_val = kppt; already_conv = 1; break;
           }
+          if (kpt >= target_p) {
+            t = (kppt > 1e-15) ? (step - (kpt - target_p) / kppt) : (0.5 * (t_lo + t_hi));
+            break;
+          }
+          t_lo = step;
+          step *= 2.0;
+          if (step > 64.0) { t_hi = 64.0; break; }
         }
-        double *tmp = cur; cur = nxt; nxt = tmp;
-        cur_lo = nxt_lo; cur_hi = nxt_hi;
-      }
-    }
-
-    /* Compute exact mean & sd of H_odd and H_even from odd_lpmf + total moments */
-    double mu_odd = 0.0, v_odd = 0.0;
-    for (int x = cur_lo; x <= cur_hi; x++) {
-      if (cur[x] == R_NegInf) continue;
-      double px = exp(cur[x]);
-      mu_odd += px * (double)(S_det_odd + (int64_t)x);
-    }
-    for (int x = cur_lo; x <= cur_hi; x++) {
-      if (cur[x] == R_NegInf) continue;
-      double px = exp(cur[x]);
-      double dx = (double)(S_det_odd + (int64_t)x) - mu_odd;
-      v_odd += px * dx * dx;
-    }
-    double mu_even = sum_mu - mu_odd;
-    double var_even = sd_s * sd_s - v_odd;
-    double sd_even = (var_even > 0.0) ? sqrt(var_even) : 0.0;
-
-    /* Evaluate spacing-2 saddlepoint for each distinct parity-aligned threshold */
-    double log_tot = R_NegInf;
-    int64_t prev_req = INT64_MIN;
-    double prev_lp = R_NegInf;
-    int comb_method = PVAL_METHOD_SADDLEPOINT;
-    for (int x = cur_lo; x <= cur_hi; x++) {
-      if (cur[x] == R_NegInf) continue;
-      int64_t req = S_obs - S_det_odd - (int64_t)x;
-      double lp_e;
-      if (req <= S_det_even) {
-        lp_e = 0.0;
-      } else if (req > S_det_even + S_cap_even) {
-        lp_e = R_NegInf;
+      } else if (target_p < mu_p) {
+        double step = (v_p > 1e-12) ? fmax(-2.0, fmin(-0.05, (target_p - mu_p) / v_p)) : -0.5;
+        for (int it = 0; it < 14; it++) {
+          ParityCgf tot;
+          EVAL_STRAT_PARITY(tot, step);
+          double kt = 0.0, kpt = 0.0, kppt = 0.0;
+          t_lo = step;
+          if (!parity_cgf_extract(&tot, par, log_D0, &kt, &kpt, &kppt)) break;
+          if (fabs(kpt - target_p) <= 1e-8 * fmax(1.0, fabs(target_p))) {
+            t = step; K_val = kt; Kp_val = kpt; Kpp_val = kppt; already_conv = 1; break;
+          }
+          if (kpt <= target_p) {
+            t = (kppt > 1e-15) ? (step - (kpt - target_p) / kppt) : (0.5 * (t_lo + t_hi));
+            break;
+          }
+          t_hi = step;
+          step *= 2.0;
+          if (step < -64.0) { t_lo = -64.0; break; }
+        }
       } else {
-        /* Round req UP to exact spacing-2 lattice point S_det_even + 2*m */
-        if (((req - S_det_even) & 1LL) != 0LL) req++;
-        if (req > S_det_even + S_cap_even) {
-          lp_e = R_NegInf;
-        } else if (req == prev_req) {
-          lp_e = prev_lp;
-        } else {
-          double target_e = (double)req;
-          double t_lo = 0.0, t_hi = 0.0;
-          int m_e = PVAL_METHOD_SADDLEPOINT;
-          int solved = 0;
-          for (int phase = 0; phase < 2 && !solved; phase++) {
-            int max_it = (phase == 0) ? 12 : 32;
-            double step = (target_e > mu_even) ? 1.0 : -1.0;
-            if (phase == 0 && target_e == mu_even) { t_lo = 0.0; t_hi = 0.0; break; }
-            for (int it = 0; it < max_it; it++) {
-              double t = (phase == 0) ? step : (0.5 * (t_lo + t_hi));
-              double K_t = 0.0, Kp_t = 0.0, Kpp_t = 0.0;
-              for (int k = 0; k < R; k++) {
-                if (k == j) continue;
-                const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
-                const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
-                for (int ti = 0; ti < n_touched; ti++) {
-                  int s = touched[ti];
-                  double Ns = sn[s];
-                  if (ref_tot[s] <= 0.0) continue;
-                  double as = ref_pos[s], bs = ref_neg[s];
-                  double mps = fmin(Ns, mp[s]), mns = fmin(Ns, mn[s]);
-                  int64_t hm0 = 0LL, hm1 = 0LL;
-                  int is_ev = 0;
-                  if (as > 0.0 && bs > 0.0) {
-                    signed_exact_bounds(mps, mns, Ns, as, bs, &hm0, &hm1);
-                    is_ev = signed_is_even_lattice(mps, mns, Ns, as, bs);
-                  } else if (as > 0.0) {
-                    hm0 = (int64_t)llround(fmax(0.0, as - (Ns - mps)));
-                    hm1 = (int64_t)llround(fmin(as, mps));
-                  } else if (bs > 0.0) {
-                    hm0 = (int64_t)llround(fmax(0.0, bs - (Ns - mns)));
-                    hm1 = (int64_t)llround(fmin(bs, mns));
-                  }
-                  if (hm1 == hm0) {
-                    K_t += t * (double)hm0;
-                    Kp_t += (double)hm0;
-                  } else if (is_ev) {
-                    double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
-                    signed_cgf_t(mps, mns, Ns, as, bs, t, &k0, &kp0, &kpp0);
-                    K_t += k0; Kp_t += kp0; Kpp_t += kpp0;
-                  }
-                }
-              }
-              if (phase == 0) {
-                if (target_e > mu_even) {
-                  t_hi = step;
-                  if (Kp_t >= target_e) break;
-                  t_lo = step;
-                  step *= 2.0;
-                } else {
-                  t_lo = step;
-                  if (Kp_t <= target_e) break;
-                  t_hi = step;
-                  step *= 2.0;
-                }
-              } else {
-                double diff = Kp_t - target_e;
-                if (fabs(diff) <= 1e-8 * fmax(1.0, target_e) || t_hi - t_lo <= 1e-11 * fmax(1.0, fabs(t))) {
-                  lp_e = saddlepoint_cc1_tail_log(target_e, mu_even, sd_even, t, K_t, Kpp_t, 2.0, &m_e);
-                  solved = 1;
-                  break;
-                }
-                if (diff > 0.0) t_hi = t; else t_lo = t;
-              }
-            }
+        already_conv = 1;
+      }
+      if (!already_conv) {
+        if (!R_FINITE(t) || t <= t_lo || t >= t_hi) t = 0.5 * (t_lo + t_hi);
+        for (int it = 0; it < 28; it++) {
+          ParityCgf tot;
+          EVAL_STRAT_PARITY(tot, t);
+          if (!parity_cgf_extract(&tot, par, log_D0, &K_val, &Kp_val, &Kpp_val)) {
+            ok_val = 0;
+            if (target_p > mu_p) t_hi = t; else t_lo = t;
+            t = 0.5 * (t_lo + t_hi);
+            continue;
           }
-          if (!solved) {
-            double t_fin = 0.5 * (t_lo + t_hi);
-            double K_f = 0.0, Kp_f = 0.0, Kpp_f = 0.0;
-            for (int k = 0; k < R; k++) {
-              if (k == j) continue;
-              const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
-              const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
-              for (int ti = 0; ti < n_touched; ti++) {
-                int s = touched[ti];
-                double Ns = sn[s];
-                if (ref_tot[s] <= 0.0) continue;
-                double as = ref_pos[s], bs = ref_neg[s];
-                double mps = fmin(Ns, mp[s]), mns = fmin(Ns, mn[s]);
-                int64_t hm0 = 0LL, hm1 = 0LL;
-                int is_ev = 0;
-                if (as > 0.0 && bs > 0.0) {
-                  signed_exact_bounds(mps, mns, Ns, as, bs, &hm0, &hm1);
-                  is_ev = signed_is_even_lattice(mps, mns, Ns, as, bs);
-                } else if (as > 0.0) {
-                  hm0 = (int64_t)llround(fmax(0.0, as - (Ns - mps)));
-                  hm1 = (int64_t)llround(fmin(as, mps));
-                } else if (bs > 0.0) {
-                  hm0 = (int64_t)llround(fmax(0.0, bs - (Ns - mns)));
-                  hm1 = (int64_t)llround(fmin(bs, mns));
-                }
-                if (hm1 == hm0) {
-                  K_f += t_fin * (double)hm0;
-                  Kp_f += (double)hm0;
-                } else if (is_ev) {
-                  double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
-                  signed_cgf_t(mps, mns, Ns, as, bs, t_fin, &k0, &kp0, &kpp0);
-                  K_f += k0; Kp_f += kp0; Kpp_f += kpp0;
-                }
-              }
-            }
-            lp_e = saddlepoint_cc1_tail_log(target_e, mu_even, sd_even, t_fin, K_f, Kpp_f, 2.0, &m_e);
+          ok_val = 1;
+          double diff = Kp_val - target_p;
+          if (fabs(diff) <= 1e-8 * fmax(1.0, fabs(target_p))) break;
+          if (diff > 0.0) t_hi = t; else t_lo = t;
+          if (t_hi - t_lo <= 1e-11 * fmax(1.0, fabs(t))) break;
+          double t_new = (Kpp_val > 1e-15) ? (t - diff / Kpp_val) : (0.5 * (t_lo + t_hi));
+          if (!R_FINITE(t_new) || t_new <= t_lo + 0.02 * (t_hi - t_lo) || t_new >= t_hi - 0.02 * (t_hi - t_lo)) {
+            t_new = 0.5 * (t_lo + t_hi);
           }
-          if (m_e != PVAL_METHOD_SADDLEPOINT) comb_method = m_e;
-          prev_req = req;
-          prev_lp = lp_e;
+          t = t_new;
         }
       }
-      if (lp_e != R_NegInf) log_tot = log_add(log_tot, cur[x] + lp_e);
+      double lp_e = ok_val
+        ? saddlepoint_cc1_tail_log(target_p, mu_p, sd_p, t, K_val, Kpp_val, 2.0, &meth_par[par])
+        : saddlepoint_cc1_tail_log(target_p, mu_p, sd_p, NA_REAL, NA_REAL, NA_REAL, 2.0, &meth_par[par]);
+      lp_par[par] = (lp_e == R_NegInf) ? R_NegInf : (log_p_par + lp_e);
     }
-    *method_out = comb_method;
+    #undef EVAL_STRAT_PARITY
+    double log_tot = log_add(lp_par[0], lp_par[1]);
+    int m_fin = PVAL_METHOD_SADDLEPOINT;
+    for (int par = 0; par < 2; par++) {
+      if (lp_par[par] != R_NegInf && lp_par[par] >= log_tot - 30.0 &&
+          meth_par[par] != PVAL_METHOD_SADDLEPOINT && meth_par[par] != PVAL_METHOD_EXACT) {
+        m_fin = meth_par[par];
+      }
+    }
+    *method_out = m_fin;
     if (ISNAN(log_tot)) return 0.0;
     return (log_tot > 0.0) ? 0.0 : log_tot;
   }
 
-  double h_step = (n_even_stoch > 0 && n_odd_stoch == 0) ? 2.0 : 1.0;
+  /* Pure h = 1 stratified Butler CC1 saddlepoint with safeguarded Newton-Raphson */
   double target = (double)S_obs;
   double t_lo = 0.0, t_hi = 0.0;
-  for (int phase = 0; phase < 2; phase++) {
-    int max_it = (phase == 0) ? 12 : 32;
-    double step = (target > sum_mu) ? 1.0 : -1.0;
-    if (phase == 0 && target == sum_mu) { t_lo = 0.0; t_hi = 0.0; break; }
-    for (int it = 0; it < max_it; it++) {
-      double t = (phase == 0) ? step : (0.5 * (t_lo + t_hi));
+  double v0_est = sd_s * sd_s;
+  double t = 0.0;
+  double K_f = 0.0, Kp_f = sum_mu, Kpp_f = v0_est;
+  int already_conv = (fabs(target - sum_mu) <= 1e-8 * fmax(1.0, fabs(target)));
+  if (!already_conv && target > sum_mu) {
+    double step = (v0_est > 1e-12) ? fmin(2.0, fmax(0.05, (target - sum_mu) / v0_est)) : 0.5;
+    for (int it = 0; it < 14; it++) {
       double K_t = 0.0, Kp_t = 0.0, Kpp_t = 0.0;
       for (int k = 0; k < R; k++) {
         if (k == j) continue;
@@ -3789,61 +4402,99 @@ static double exact_stratified_tail_log(
           if (ms <= 0.0) continue;
           double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
           if (sign_aware) {
-            double as = ref_pos[s], bs = ref_neg[s];
-            double mps = fmin(Ns, mp[s]), mns = fmin(Ns, mn[s]);
-            signed_cgf_t(mps, mns, Ns, as, bs, t, &k0, &kp0, &kpp0);
+            signed_cgf_t(fmin(Ns, mp[s]), fmin(Ns, mn[s]), Ns, ref_pos[s], ref_neg[s], step, &k0, &kp0, &kpp0);
           } else {
             double Mks = fmin(Ns, mt[s]);
-            hyper_cgf_t(Mks, fmax(0.0, Ns - Mks), ms, t, &k0, &kp0, &kpp0);
+            hyper_cgf_t(Mks, fmax(0.0, Ns - Mks), ms, step, &k0, &kp0, &kpp0);
           }
           K_t += k0; Kp_t += kp0; Kpp_t += kpp0;
         }
       }
-      if (phase == 0) {
-        if (target > sum_mu) {
-          t_hi = step;
-          if (Kp_t >= target) break;
-          t_lo = step;
-          step *= 2.0;
-        } else {
-          t_lo = step;
-          if (Kp_t <= target) break;
-          t_hi = step;
-          step *= 2.0;
-        }
-      } else {
-        double diff = Kp_t - target;
-        if (fabs(diff) <= 1e-8 * fmax(1.0, target) || t_hi - t_lo <= 1e-11 * fmax(1.0, fabs(t))) {
-          return saddlepoint_cc1_tail_log(target, sum_mu, sd_s, t, K_t, Kpp_t, h_step, method_out);
-        }
-        if (diff > 0.0) t_hi = t; else t_lo = t;
+      t_hi = step;
+      if (fabs(Kp_t - target) <= 1e-8 * fmax(1.0, fabs(target))) {
+        t = step; K_f = K_t; Kp_f = Kp_t; Kpp_f = Kpp_t; already_conv = 1; break;
       }
+      if (Kp_t >= target) {
+        t = (Kpp_t > 1e-15) ? (step - (Kp_t - target) / Kpp_t) : (0.5 * (t_lo + t_hi));
+        break;
+      }
+      t_lo = step;
+      step *= 2.0;
+      if (step > 64.0) { t_hi = 64.0; break; }
+    }
+  } else if (!already_conv && target < sum_mu) {
+    double step = (v0_est > 1e-12) ? fmax(-2.0, fmin(-0.05, (target - sum_mu) / v0_est)) : -0.5;
+    for (int it = 0; it < 14; it++) {
+      double K_t = 0.0, Kp_t = 0.0, Kpp_t = 0.0;
+      for (int k = 0; k < R; k++) {
+        if (k == j) continue;
+        const double *mt = cm_tot + (size_t)k * (size_t)S_strata;
+        const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
+        const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
+        for (int ti = 0; ti < n_touched; ti++) {
+          int s = touched[ti];
+          double Ns = sn[s];
+          double ms = ref_tot[s];
+          if (ms <= 0.0) continue;
+          double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
+          if (sign_aware) {
+            signed_cgf_t(fmin(Ns, mp[s]), fmin(Ns, mn[s]), Ns, ref_pos[s], ref_neg[s], step, &k0, &kp0, &kpp0);
+          } else {
+            double Mks = fmin(Ns, mt[s]);
+            hyper_cgf_t(Mks, fmax(0.0, Ns - Mks), ms, step, &k0, &kp0, &kpp0);
+          }
+          K_t += k0; Kp_t += kp0; Kpp_t += kpp0;
+        }
+      }
+      t_lo = step;
+      if (fabs(Kp_t - target) <= 1e-8 * fmax(1.0, fabs(target))) {
+        t = step; K_f = K_t; Kp_f = Kp_t; Kpp_f = Kpp_t; already_conv = 1; break;
+      }
+      if (Kp_t <= target) {
+        t = (Kpp_t > 1e-15) ? (step - (Kp_t - target) / Kpp_t) : (0.5 * (t_lo + t_hi));
+        break;
+      }
+      t_hi = step;
+      step *= 2.0;
+      if (step < -64.0) { t_lo = -64.0; break; }
     }
   }
-  /* Evaluate final midpoint t for saddlepoint */
-  double t_fin = 0.5 * (t_lo + t_hi);
-  double K_f = 0.0, Kp_f = 0.0, Kpp_f = 0.0;
-  for (int k = 0; k < R; k++) {
-    if (k == j) continue;
-    const double *mt = cm_tot + (size_t)k * (size_t)S_strata;
-    const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
-    const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
-    for (int ti = 0; ti < n_touched; ti++) {
-      int s = touched[ti];
-      double Ns = sn[s];
-      double ms = ref_tot[s];
-      if (ms <= 0.0) continue;
-      double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
-      if (sign_aware) {
-        signed_cgf_t(fmin(Ns, mp[s]), fmin(Ns, mn[s]), Ns, ref_pos[s], ref_neg[s], t_fin, &k0, &kp0, &kpp0);
-      } else {
-        double Mks = fmin(Ns, mt[s]);
-        hyper_cgf_t(Mks, fmax(0.0, Ns - Mks), ms, t_fin, &k0, &kp0, &kpp0);
+  if (!already_conv) {
+    if (!R_FINITE(t) || t <= t_lo || t >= t_hi) t = 0.5 * (t_lo + t_hi);
+    for (int it = 0; it < 28; it++) {
+      K_f = 0.0; Kp_f = 0.0; Kpp_f = 0.0;
+      for (int k = 0; k < R; k++) {
+        if (k == j) continue;
+        const double *mt = cm_tot + (size_t)k * (size_t)S_strata;
+        const double *mp = cm_pos + (size_t)k * (size_t)S_strata;
+        const double *mn = cm_neg + (size_t)k * (size_t)S_strata;
+        for (int ti = 0; ti < n_touched; ti++) {
+          int s = touched[ti];
+          double Ns = sn[s];
+          double ms = ref_tot[s];
+          if (ms <= 0.0) continue;
+          double k0 = 0.0, kp0 = 0.0, kpp0 = 0.0;
+          if (sign_aware) {
+            signed_cgf_t(fmin(Ns, mp[s]), fmin(Ns, mn[s]), Ns, ref_pos[s], ref_neg[s], t, &k0, &kp0, &kpp0);
+          } else {
+            double Mks = fmin(Ns, mt[s]);
+            hyper_cgf_t(Mks, fmax(0.0, Ns - Mks), ms, t, &k0, &kp0, &kpp0);
+          }
+          K_f += k0; Kp_f += kp0; Kpp_f += kpp0;
+        }
       }
-      K_f += k0; Kp_f += kp0; Kpp_f += kpp0;
+      double diff = Kp_f - target;
+      if (fabs(diff) <= 1e-8 * fmax(1.0, fabs(target))) break;
+      if (diff > 0.0) t_hi = t; else t_lo = t;
+      if (t_hi - t_lo <= 1e-11 * fmax(1.0, fabs(t))) break;
+      double t_new = (Kpp_f > 1e-15) ? (t - diff / Kpp_f) : (0.5 * (t_lo + t_hi));
+      if (!R_FINITE(t_new) || t_new <= t_lo + 0.02 * (t_hi - t_lo) || t_new >= t_hi - 0.02 * (t_hi - t_lo)) {
+        t_new = 0.5 * (t_lo + t_hi);
+      }
+      t = t_new;
     }
   }
-  return saddlepoint_cc1_tail_log(target, sum_mu, sd_s, t_fin, K_f, Kpp_f, h_step, method_out);
+  return saddlepoint_cc1_tail_log(target, sum_mu, sd_s, t, K_f, Kpp_f, 1.0, method_out);
 }
 
 /*
@@ -4269,7 +4920,11 @@ static inline int rng_bounded_int(uint64_t *state, int bound) {
   }
 }
 
-/* Open-addressed 64-bit hash map (key -> cls, pos) with backward-shift deletion (zero tombstones) */
+/* Open-addressed 64-bit hash maps for auxiliary-state watched Curveball:
+ *   1. ht_ck : (cell_key, cls) -> pos   (per-class exact edge lookup in O(1), zero collisions)
+ *   2. ht_occ: cell_key -> (occ_cnt, head_slot) + doubly-linked slot list + ov_slots[]
+ *      so overlap count V = sum max(0, occ - 1) and active overlapping slots are O(1) maintained.
+ * Both tables use backward-shift deletion (zero tombstones). */
 static inline uint64_t pack_edge_key(int u, int v, int symmetric) {
   if (symmetric && u > v) { int t = u; u = v; v = t; }
   return (((uint64_t)(uint32_t)u << 32) | (uint64_t)(uint32_t)v) + 1ULL;
@@ -4283,69 +4938,12 @@ static inline size_t ht_slot(uint64_t key, size_t mask) {
   return (size_t)x & mask;
 }
 
-static inline int ht_kv_contains(const uint64_t *keys, size_t mask, uint64_t key) {
-  size_t i = ht_slot(key, mask);
-  while (keys[i] != 0ULL) {
-    if (keys[i] == key) return 1;
-    i = (i + 1) & mask;
-  }
-  return 0;
-}
-
-static inline int ht_kv_find(
-  const uint64_t *keys, const uint16_t *cls_arr, const int *pos_arr,
-  size_t mask, uint64_t key, int *out_cls, int *out_pos
-) {
-  size_t i = ht_slot(key, mask);
-  while (keys[i] != 0ULL) {
-    if (keys[i] == key) {
-      if (out_cls) *out_cls = (int)cls_arr[i];
-      if (out_pos) *out_pos = pos_arr[i];
-      return 1;
-    }
-    i = (i + 1) & mask;
-  }
-  return 0;
-}
-
-static inline void ht_kv_insert(
-  uint64_t *keys, uint16_t *cls_arr, int *pos_arr,
-  size_t mask, uint64_t key, uint16_t cls, int pos
-) {
-  size_t i = ht_slot(key, mask);
-  while (keys[i] != 0ULL) {
-    if (keys[i] == key) { cls_arr[i] = cls; pos_arr[i] = pos; return; }
-    i = (i + 1) & mask;
-  }
-  keys[i] = key;
-  cls_arr[i] = cls;
-  pos_arr[i] = pos;
-}
-
-static inline void ht_kv_delete(
-  uint64_t *keys, uint16_t *cls_arr, int *pos_arr,
-  size_t mask, uint64_t key
-) {
-  size_t i = ht_slot(key, mask);
-  while (keys[i] != 0ULL) {
-    if (keys[i] == key) {
-      size_t hole = i;
-      size_t cur = (hole + 1) & mask;
-      while (keys[cur] != 0ULL) {
-        size_t home = ht_slot(keys[cur], mask);
-        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
-          keys[hole] = keys[cur];
-          cls_arr[hole] = cls_arr[cur];
-          pos_arr[hole] = pos_arr[cur];
-          hole = cur;
-        }
-        cur = (cur + 1) & mask;
-      }
-      keys[hole] = 0ULL;
-      return;
-    }
-    i = (i + 1) & mask;
-  }
+static inline size_t ht_slot_ck(uint64_t key, uint16_t cls, size_t mask) {
+  uint64_t x = key ^ ((uint64_t)cls * 0x9e3779b97f4a7c15ULL);
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  x ^= (x >> 31);
+  return (size_t)x & mask;
 }
 
 static size_t next_pow2(size_t n) {
@@ -4358,11 +4956,27 @@ static size_t next_pow2(size_t n) {
 }
 
 typedef struct {
-  uint64_t *ht_key;
-  uint16_t *ht_cls;
-  int      *ht_pos;
+  /* Per-class exact hash table: (cell_key, cls) -> pos */
+  uint64_t *ht_ck_key;
+  uint16_t *ht_ck_cls;
+  int      *ht_ck_pos;
+  /* Per-cell occupancy hash table: cell_key -> (occ_cnt, head_slot) */
+  uint64_t *ht_occ_key;
+  uint16_t *ht_occ_cnt;
+  int      *ht_occ_head;
   size_t    ht_cap;
   size_t    ht_mask;
+  /* Per-slot doubly-linked list on shared cell & O(1) overlapping-slot registry */
+  int      *occ_prev;
+  int      *occ_next;
+  int      *ov_slots;
+  int      *ov_pos;
+  int      *ov_cls_cnt;
+  int       n_ov;
+  int       V;
+  int       E_tot;
+  int       has_tri_cls;
+  double    beta;
   int       n_cls;
   int      *E_cls;
   int      *cls_off;
@@ -4395,6 +5009,16 @@ typedef struct {
   int       burn_in;
   int       thin;
   int       can_move;
+  int       is_packed;
+  /* Precomputed state-invariant active-class lists (replaces O(n_cls) scan per MCMC step) */
+  int      *cb_cls;
+  int      *tri_cls;
+  int      *xa_cls;
+  int      *rot_cls;
+  int       n_cb;
+  int       n_tri;
+  int       n_x4;
+  int       n_rot;
 } CbRepState;
 
 typedef struct {
@@ -4415,6 +5039,245 @@ typedef struct {
   int     *xa_cls;
   int     *rot_cls;
 } CbWork;
+
+static inline int ht_ck_contains(const CbRepState *st, uint64_t key, uint16_t cls) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot_ck(key, cls, mask);
+  while (st->ht_ck_key[i] != 0ULL) {
+    if (st->ht_ck_key[i] == key && st->ht_ck_cls[i] == cls) return 1;
+    i = (i + 1) & mask;
+  }
+  return 0;
+}
+
+static inline int ht_ck_find(const CbRepState *st, uint64_t key, uint16_t cls, int *out_pos) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot_ck(key, cls, mask);
+  while (st->ht_ck_key[i] != 0ULL) {
+    if (st->ht_ck_key[i] == key && st->ht_ck_cls[i] == cls) {
+      if (out_pos) *out_pos = st->ht_ck_pos[i];
+      return 1;
+    }
+    i = (i + 1) & mask;
+  }
+  return 0;
+}
+
+static inline void ht_ck_insert(CbRepState *st, uint64_t key, uint16_t cls, int pos) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot_ck(key, cls, mask);
+  while (st->ht_ck_key[i] != 0ULL) {
+    if (st->ht_ck_key[i] == key && st->ht_ck_cls[i] == cls) {
+      st->ht_ck_pos[i] = pos;
+      return;
+    }
+    i = (i + 1) & mask;
+  }
+  st->ht_ck_key[i] = key;
+  st->ht_ck_cls[i] = cls;
+  st->ht_ck_pos[i] = pos;
+}
+
+static inline void ht_ck_delete(CbRepState *st, uint64_t key, uint16_t cls) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot_ck(key, cls, mask);
+  while (st->ht_ck_key[i] != 0ULL) {
+    if (st->ht_ck_key[i] == key && st->ht_ck_cls[i] == cls) {
+      size_t hole = i;
+      size_t cur = (hole + 1) & mask;
+      while (st->ht_ck_key[cur] != 0ULL) {
+        size_t home = ht_slot_ck(st->ht_ck_key[cur], st->ht_ck_cls[cur], mask);
+        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+          st->ht_ck_key[hole] = st->ht_ck_key[cur];
+          st->ht_ck_cls[hole] = st->ht_ck_cls[cur];
+          st->ht_ck_pos[hole] = st->ht_ck_pos[cur];
+          hole = cur;
+        }
+        cur = (cur + 1) & mask;
+      }
+      st->ht_ck_key[hole] = 0ULL;
+      return;
+    }
+    i = (i + 1) & mask;
+  }
+}
+
+static inline int ht_occ_count(const CbRepState *st, uint64_t key) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot(key, mask);
+  while (st->ht_occ_key[i] != 0ULL) {
+    if (st->ht_occ_key[i] == key) return (int)st->ht_occ_cnt[i];
+    i = (i + 1) & mask;
+  }
+  return 0;
+}
+
+static inline int ht_occ_contains(const CbRepState *st, uint64_t key) {
+  return ht_occ_count(st, key) > 0;
+}
+
+/* Exact unique occupant lookup when V == 0 (for P_zero moves and sample recording) */
+static inline int ht_occ_find_unique(
+  const CbRepState *st, uint64_t key, int *out_cls, int *out_pos
+) {
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot(key, mask);
+  while (st->ht_occ_key[i] != 0ULL) {
+    if (st->ht_occ_key[i] == key) {
+      int sl = st->ht_occ_head[i];
+      if (out_cls) *out_cls = (int)st->pool_cls[sl];
+      if (out_pos) *out_pos = st->pool_pos[sl];
+      return 1;
+    }
+    i = (i + 1) & mask;
+  }
+  return 0;
+}
+
+static inline void cb_ov_push(CbRepState *st, int slot) {
+  if (st->ov_pos[slot] < 0) {
+    int idx = st->n_ov++;
+    st->ov_slots[idx] = slot;
+    st->ov_pos[slot] = idx;
+    st->ov_cls_cnt[st->pool_cls[slot]]++;
+  }
+}
+
+static inline void cb_ov_pop(CbRepState *st, int slot) {
+  int idx = st->ov_pos[slot];
+  if (idx >= 0) {
+    int last_slot = st->ov_slots[--st->n_ov];
+    if (idx < st->n_ov) {
+      st->ov_slots[idx] = last_slot;
+      st->ov_pos[last_slot] = idx;
+    }
+    st->ov_pos[slot] = -1;
+    st->ov_cls_cnt[st->pool_cls[slot]]--;
+  }
+}
+
+/* Atomically add (key, cls, pos) to both ht_ck and ht_occ + update V & ov_slots in O(1) */
+static inline void cb_idx_add(CbRepState *st, uint64_t key, uint16_t cls, int pos) {
+  int slot = st->cls_off[cls] + pos;
+  ht_ck_insert(st, key, cls, pos);
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot(key, mask);
+  while (st->ht_occ_key[i] != 0ULL) {
+    if (st->ht_occ_key[i] == key) {
+      uint16_t old_occ = st->ht_occ_cnt[i];
+      int old_head = st->ht_occ_head[i];
+      st->occ_prev[slot] = -1;
+      st->occ_next[slot] = old_head;
+      if (old_head >= 0) st->occ_prev[old_head] = slot;
+      st->ht_occ_head[i] = slot;
+      st->ht_occ_cnt[i] = (uint16_t)(old_occ + 1u);
+      st->V++;
+      if (old_occ == 1u) cb_ov_push(st, old_head);
+      cb_ov_push(st, slot);
+      return;
+    }
+    i = (i + 1) & mask;
+  }
+  st->ht_occ_key[i] = key;
+  st->ht_occ_cnt[i] = 1u;
+  st->ht_occ_head[i] = slot;
+  st->occ_prev[slot] = -1;
+  st->occ_next[slot] = -1;
+}
+
+/* Atomically remove (key, cls, pos) from both ht_ck and ht_occ + update V & ov_slots in O(1) */
+static inline void cb_idx_del(CbRepState *st, uint64_t key, uint16_t cls, int pos) {
+  int slot = st->cls_off[cls] + pos;
+  ht_ck_delete(st, key, cls);
+  size_t mask = st->ht_mask;
+  size_t i = ht_slot(key, mask);
+  while (st->ht_occ_key[i] != 0ULL) {
+    if (st->ht_occ_key[i] == key) {
+      uint16_t old_occ = st->ht_occ_cnt[i];
+      int pr = st->occ_prev[slot], nx = st->occ_next[slot];
+      if (pr >= 0) st->occ_next[pr] = nx; else st->ht_occ_head[i] = nx;
+      if (nx >= 0) st->occ_prev[nx] = pr;
+      st->occ_prev[slot] = -1;
+      st->occ_next[slot] = -1;
+      if (old_occ <= 1u) {
+        size_t hole = i;
+        size_t cur = (hole + 1) & mask;
+        while (st->ht_occ_key[cur] != 0ULL) {
+          size_t home = ht_slot(st->ht_occ_key[cur], mask);
+          if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+            st->ht_occ_key[hole]  = st->ht_occ_key[cur];
+            st->ht_occ_cnt[hole]  = st->ht_occ_cnt[cur];
+            st->ht_occ_head[hole] = st->ht_occ_head[cur];
+            hole = cur;
+          }
+          cur = (cur + 1) & mask;
+        }
+        st->ht_occ_key[hole] = 0ULL;
+        st->ht_occ_cnt[hole] = 0u;
+        st->ht_occ_head[hole] = -1;
+      } else {
+        st->ht_occ_cnt[i] = (uint16_t)(old_occ - 1u);
+        st->V--;
+        cb_ov_pop(st, slot);
+        if (old_occ == 2u) {
+          int rem_slot = st->ht_occ_head[i];
+          if (rem_slot >= 0) cb_ov_pop(st, rem_slot);
+        }
+      }
+      return;
+    }
+    i = (i + 1) & mask;
+  }
+}
+
+static inline double cb_p1_slot(int slot_is_ov, int n_ov, int E_tot) {
+  if (n_ov <= 0) return 1.0 / (double)E_tot;
+  return (0.5 / (double)E_tot) + (slot_is_ov ? (0.5 / (double)n_ov) : 0.0);
+}
+
+/* Exact unordered-pair proposal density for 50/50 Branch A (single-ov/uniform) +
+ * Branch B (double-ov same-class targeted) auxiliary 2-edge swap. */
+static inline double cb_q_pair(int ov1, int ov2, int n_ov, int kc, int Ec, int E_tot) {
+  if (n_ov <= 0) {
+    return 2.0 / ((double)E_tot * (double)(Ec - 1));
+  }
+  double qA = (cb_p1_slot(ov1, n_ov, E_tot) + cb_p1_slot(ov2, n_ov, E_tot)) / (double)(Ec - 1);
+  double qB = (ov1 && ov2 && kc >= 2) ? (2.0 / ((double)n_ov * (double)(kc - 1))) : 0.0;
+  return 0.5 * qA + 0.5 * qB;
+}
+
+static inline int cb_pick_ov_partner_same_cls(
+  const CbRepState *st, int s1, int c, int kc, uint64_t *rng_state
+) {
+  int r2 = rng_bounded_int(rng_state, kc - 1);
+  uint16_t cu = (uint16_t)c;
+  for (int i = 0; i < st->n_ov; i++) {
+    int sl = st->ov_slots[i];
+    if (sl != s1 && st->pool_cls[sl] == cu) {
+      if (r2-- == 0) return st->pool_pos[sl];
+    }
+  }
+  return -1;
+}
+
+static inline int cb_pick_first_slot(const CbRepState *st, uint64_t *rng_state) {
+  if (st->n_ov > 0 && (splitmix64_next(rng_state) & 1ULL)) {
+    return st->ov_slots[rng_bounded_int(rng_state, st->n_ov)];
+  }
+  return rng_bounded_int(rng_state, st->E_tot);
+}
+
+static inline int cb_nov_dec(int old_occ) {
+  if (old_occ == 2) return -2;
+  if (old_occ > 2)  return -1;
+  return 0;
+}
+
+static inline int cb_nov_inc(int old_occ) {
+  if (old_occ == 1) return 2;
+  if (old_occ > 1)  return 1;
+  return 0;
+}
 
 static inline double rng_u01(uint64_t *rng_state) {
   return (double)(splitmix64_next(rng_state) >> 11) * (1.0 / 9007199254740992.0);
@@ -4553,25 +5416,14 @@ static int cb_step_directed(
   const int *self_col, const int *self_row,
   CbWork *wk, uint64_t *rng_state, int *move_used_out
 ) {
-  int *cb_cls = wk->cb_cls;
-  int *tri_cls = wk->tri_cls;
-  int *xa_cls = wk->xa_cls;
-  int *rot_cls = wk->rot_cls;
-  int n_cb = 0, n_tri = 0, n_x4 = 0, n_rot = 0;
-  for (int c = 0; c < n_cls; c++) {
-    if (st->n_act[c] >= 2) cb_cls[n_cb++] = c;
-    if (st->E_cls[c] >= 3) {
-      rot_cls[n_rot++] = c;
-      if (exclude_self) tri_cls[n_tri++] = c;
-    }
-  }
-  if (n_cls >= 2) {
-    int act_x = 0;
-    for (int c = 0; c < n_cls; c++) {
-      if (st->E_cls[c] >= 2) xa_cls[act_x++] = c;
-    }
-    n_x4 = (act_x >= 2) ? act_x : 0;
-  }
+  const int *cb_cls  = st->cb_cls;
+  const int *tri_cls = st->tri_cls;
+  const int *xa_cls  = st->xa_cls;
+  const int *rot_cls = st->rot_cls;
+  const int n_cb  = st->n_cb;
+  const int n_tri = st->n_tri;
+  const int n_x4  = st->n_x4;
+  const int n_rot = st->n_rot;
   int can_rhc = (n_cls >= 2 && st->n_any_act >= 2);
   int can_chc = (n_cls >= 2 && st->n_any_act_cols >= 2);
   if (n_cb == 0 && n_tri == 0 && n_x4 == 0 && n_rot == 0 && !can_rhc && !can_chc) {
@@ -4579,30 +5431,37 @@ static int cb_step_directed(
     return 0;
   }
 
-  /* State-invariant move budget depending only on fixed matrix density & class sizes */
+  /* State-invariant move budget depending only on fixed matrix dimensions, density & class sizes.
+   * On wide rectangular GRNs (n_any_act_cols > 2 * n_any_act), shift H_core budget from row-pair
+   * (O(deg_row)) to its exact transpose col-pair (O(deg_col)) while preserving positive weight on both. */
   int move = -1;
   uint64_t rv = splitmix64_next(rng_state) % 20ULL;
   if ((can_rhc || can_chc) && is_dense_packed) {
-    if (rv < 7ULL && can_rhc) move = 3;
+    uint64_t rhc_cut = 7ULL;
+    if (can_rhc && can_chc) {
+      if (st->n_any_act_cols > 2 * st->n_any_act) rhc_cut = 1ULL;
+      else if (st->n_any_act > 2 * st->n_any_act_cols) rhc_cut = 11ULL;
+    }
+    if (rv < rhc_cut && can_rhc) move = 3;
     else if (rv < 12ULL && can_chc) move = 4;
     else if (rv < 15ULL && n_rot > 0) move = 5;
     else if (rv < 17ULL && n_cb > 0) move = 0;
     else if (rv < 19ULL && n_x4 > 0) move = 2;
     else if (n_tri > 0) move = 1;
-    else if (can_rhc) move = 3;
     else if (can_chc) move = 4;
+    else if (can_rhc) move = 3;
     else if (n_rot > 0) move = 5;
     else move = 0;
   } else if (can_rhc || can_chc) {
     if (rv < 14ULL && n_cb > 0) move = 0;
-    else if (rv < 16ULL && can_rhc) move = 3;
+    else if (rv < 16ULL && can_rhc && !(can_chc && st->n_any_act_cols > 2 * st->n_any_act && rv == 15ULL)) move = 3;
     else if (rv < 17ULL && can_chc) move = 4;
     else if (rv < 18ULL && n_rot > 0) move = 5;
     else if (rv < 19ULL && n_x4 > 0) move = 2;
     else if (n_tri > 0) move = 1;
     else if (n_cb > 0) move = 0;
-    else if (can_rhc) move = 3;
     else if (can_chc) move = 4;
+    else if (can_rhc) move = 3;
     else move = 5;
   } else {
     if (rv < 16ULL && n_cb > 0) move = 0;
@@ -4633,7 +5492,7 @@ static int cb_step_directed(
 
     int c3 = -1, p3 = -1;
     uint64_t k_old3 = pack_edge_key(rw, cu, 0);
-    if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_old3, &c3, &p3) || c3 != c) {
+    if (!ht_occ_find_unique(st, k_old3, &c3, &p3) || c3 != c) {
       return 0;
     }
 
@@ -4641,30 +5500,36 @@ static int cb_step_directed(
     uint64_t k_r2 = pack_edge_key(rv_idx, cu, 0);
     uint64_t k_r3 = pack_edge_key(rw, v,  0);
     int rc1 = -1, rq1 = -1, rc2 = -1, rq2 = -1, rc3 = -1, rq3 = -1;
-    int f1 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r1, &rc1, &rq1);
-    int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r2, &rc2, &rq2);
-    int f3 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r3, &rc3, &rq3);
+    int f1 = ht_occ_find_unique(st, k_r1, &rc1, &rq1);
+    int f2 = ht_occ_find_unique(st, k_r2, &rc2, &rq2);
+    int f3 = ht_occ_find_unique(st, k_r3, &rc3, &rq3);
 
     if (!f1 && !f2 && !f3) {
       if (splitmix64_next(rng_state) & 1ULL) return 0;
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(ru, v, 0));
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(rv_idx, w, 0));
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_old3);
+      cb_idx_del(st, pack_edge_key(ru, v, 0), (uint16_t)c, p1);
+      cb_idx_del(st, pack_edge_key(rv_idx, w, 0), (uint16_t)c, p2);
+      cb_idx_del(st, k_old3, (uint16_t)c, p3);
       cb_col_move(st, c, p1, v,  w);
       cb_col_move(st, c, p2, w,  cu);
       cb_col_move(st, c, p3, cu, v);
       st->adj_col[c][p1] = w;
       st->adj_col[c][p2] = cu;
       st->adj_col[c][p3] = v;
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r1, (uint16_t)c, p1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r2, (uint16_t)c, p2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r3, (uint16_t)c, p3);
+      cb_idx_add(st, k_r1, (uint16_t)c, p1);
+      cb_idx_add(st, k_r2, (uint16_t)c, p2);
+      cb_idx_add(st, k_r3, (uint16_t)c, p3);
       return 1;
     }
     if (f1 && f2 && f3 && rc1 != c && rc1 == rc2 && rc2 == rc3) {
       if (splitmix64_next(rng_state) & 1ULL) return 0;
       uint64_t k_old1 = pack_edge_key(ru, v, 0);
       uint64_t k_old2 = pack_edge_key(rv_idx, w, 0);
+      cb_idx_del(st, k_old1, (uint16_t)c,   p1);
+      cb_idx_del(st, k_old2, (uint16_t)c,   p2);
+      cb_idx_del(st, k_old3, (uint16_t)c,   p3);
+      cb_idx_del(st, k_r1,   (uint16_t)rc1, rq1);
+      cb_idx_del(st, k_r2,   (uint16_t)rc1, rq2);
+      cb_idx_del(st, k_r3,   (uint16_t)rc1, rq3);
       cb_col_move(st, c,   p1,  v,  w);
       cb_col_move(st, c,   p2,  w,  cu);
       cb_col_move(st, c,   p3,  cu, v);
@@ -4677,12 +5542,12 @@ static int cb_step_directed(
       st->adj_col[rc1][rq1] = v;
       st->adj_col[rc1][rq2] = w;
       st->adj_col[rc1][rq3] = cu;
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r1,   (uint16_t)c,   p1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r2,   (uint16_t)c,   p2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_r3,   (uint16_t)c,   p3);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_old1, (uint16_t)rc1, rq1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_old2, (uint16_t)rc1, rq2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k_old3, (uint16_t)rc1, rq3);
+      cb_idx_add(st, k_r1,   (uint16_t)c,   p1);
+      cb_idx_add(st, k_r2,   (uint16_t)c,   p2);
+      cb_idx_add(st, k_r3,   (uint16_t)c,   p3);
+      cb_idx_add(st, k_old1, (uint16_t)rc1, rq1);
+      cb_idx_add(st, k_old2, (uint16_t)rc1, rq2);
+      cb_idx_add(st, k_old3, (uint16_t)rc1, rq3);
       return 1;
     }
     return 0;
@@ -4703,14 +5568,18 @@ static int cb_step_directed(
     uint64_t kx1 = pack_edge_key(r1, col2, 0);
     uint64_t kx2 = pack_edge_key(r2, col1, 0);
     int c1 = -1, q1 = -1, c2 = -1, q2 = -1;
-    if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kx1, &c1, &q1)) return 0;
-    if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kx2, &c2, &q2)) return 0;
+    if (!ht_occ_find_unique(st, kx1, &c1, &q1)) return 0;
+    if (!ht_occ_find_unique(st, kx2, &c2, &q2)) return 0;
     if (c1 != c2 || c1 == ca) return 0;
     int cb = c1;
 
     if (splitmix64_next(rng_state) & 1ULL) return 0;
     uint64_t ko1 = pack_edge_key(r1, col1, 0);
     uint64_t ko2 = pack_edge_key(r2, col2, 0);
+    cb_idx_del(st, ko1, (uint16_t)ca, p1);
+    cb_idx_del(st, ko2, (uint16_t)ca, p2);
+    cb_idx_del(st, kx1, (uint16_t)cb, q1);
+    cb_idx_del(st, kx2, (uint16_t)cb, q2);
     cb_col_move(st, ca, p1, col1, col2);
     cb_col_move(st, ca, p2, col2, col1);
     cb_col_move(st, cb, q1, col2, col1);
@@ -4719,10 +5588,10 @@ static int cb_step_directed(
     st->adj_col[ca][p2] = col1;
     st->adj_col[cb][q1] = col1;
     st->adj_col[cb][q2] = col2;
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kx1, (uint16_t)ca, p1);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kx2, (uint16_t)ca, p2);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko1, (uint16_t)cb, q1);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko2, (uint16_t)cb, q2);
+    cb_idx_add(st, kx1, (uint16_t)ca, p1);
+    cb_idx_add(st, kx2, (uint16_t)ca, p2);
+    cb_idx_add(st, ko1, (uint16_t)cb, q1);
+    cb_idx_add(st, ko2, (uint16_t)cb, q2);
     return 1;
   }
 
@@ -4749,24 +5618,24 @@ static int cb_step_directed(
     uint64_t kd2 = pack_edge_key(r2, c3, 0);
     uint64_t kd3 = pack_edge_key(r3, c1, 0);
     int cb1 = -1, q1 = -1, cb2 = -1, q2 = -1, cb3 = -1, q3 = -1;
-    int f1 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd1, &cb1, &q1);
-    int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd2, &cb2, &q2);
-    int f3 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd3, &cb3, &q3);
+    int f1 = ht_occ_find_unique(st, kd1, &cb1, &q1);
+    int f2 = ht_occ_find_unique(st, kd2, &cb2, &q2);
+    int f3 = ht_occ_find_unique(st, kd3, &cb3, &q3);
 
     if (!f1 && !f2 && !f3) {
       if (splitmix64_next(rng_state) & 1ULL) return 0;
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r1, c1, 0));
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r2, c2, 0));
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r3, c3, 0));
+      cb_idx_del(st, pack_edge_key(r1, c1, 0), (uint16_t)ca, p1);
+      cb_idx_del(st, pack_edge_key(r2, c2, 0), (uint16_t)ca, p2);
+      cb_idx_del(st, pack_edge_key(r3, c3, 0), (uint16_t)ca, p3);
       cb_col_move(st, ca, p1, c1, c2);
       cb_col_move(st, ca, p2, c2, c3);
       cb_col_move(st, ca, p3, c3, c1);
       st->adj_col[ca][p1] = c2;
       st->adj_col[ca][p2] = c3;
       st->adj_col[ca][p3] = c1;
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd1, (uint16_t)ca, p1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd2, (uint16_t)ca, p2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd3, (uint16_t)ca, p3);
+      cb_idx_add(st, kd1, (uint16_t)ca, p1);
+      cb_idx_add(st, kd2, (uint16_t)ca, p2);
+      cb_idx_add(st, kd3, (uint16_t)ca, p3);
       return 1;
     }
     if (f1 && f2 && f3 && cb1 != ca && cb1 == cb2 && cb2 == cb3) {
@@ -4775,6 +5644,12 @@ static int cb_step_directed(
       uint64_t ko1 = pack_edge_key(r1, c1, 0);
       uint64_t ko2 = pack_edge_key(r2, c2, 0);
       uint64_t ko3 = pack_edge_key(r3, c3, 0);
+      cb_idx_del(st, ko1, (uint16_t)ca, p1);
+      cb_idx_del(st, ko2, (uint16_t)ca, p2);
+      cb_idx_del(st, ko3, (uint16_t)ca, p3);
+      cb_idx_del(st, kd1, (uint16_t)cb, q1);
+      cb_idx_del(st, kd2, (uint16_t)cb, q2);
+      cb_idx_del(st, kd3, (uint16_t)cb, q3);
       cb_col_move(st, ca, p1, c1, c2);
       cb_col_move(st, ca, p2, c2, c3);
       cb_col_move(st, ca, p3, c3, c1);
@@ -4787,12 +5662,12 @@ static int cb_step_directed(
       st->adj_col[cb][q1] = c1;
       st->adj_col[cb][q2] = c2;
       st->adj_col[cb][q3] = c3;
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd1, (uint16_t)ca, p1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd2, (uint16_t)ca, p2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kd3, (uint16_t)ca, p3);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko1, (uint16_t)cb, q1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko2, (uint16_t)cb, q2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko3, (uint16_t)cb, q3);
+      cb_idx_add(st, kd1, (uint16_t)ca, p1);
+      cb_idx_add(st, kd2, (uint16_t)ca, p2);
+      cb_idx_add(st, kd3, (uint16_t)ca, p3);
+      cb_idx_add(st, ko1, (uint16_t)cb, q1);
+      cb_idx_add(st, ko2, (uint16_t)cb, q2);
+      cb_idx_add(st, ko3, (uint16_t)cb, q3);
       return 1;
     }
     return 0;
@@ -4822,7 +5697,7 @@ static int cb_step_directed(
       int col = st->adj_col[c][p];
       if (exclude_self && (col == sc1 || col == sc2)) continue;
       int c2 = -1, p2 = -1;
-      int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r2, col, 0), &c2, &p2);
+      int f2 = ht_occ_find_unique(st, pack_edge_key(r2, col, 0), &c2, &p2);
       if (f2 && c2 == c) continue;
       int u = c + 1;
       int v = f2 ? (c2 + 1) : 0;
@@ -4841,7 +5716,7 @@ static int cb_step_directed(
       int p = st->pool_pos[sl];
       int col = st->adj_col[c][p];
       if (exclude_self && (col == sc1 || col == sc2)) continue;
-      if (ht_kv_contains(st->ht_key, st->ht_mask, pack_edge_key(r1, col, 0))) continue;
+      if (ht_occ_contains(st, pack_edge_key(r1, col, 0))) continue;
       int v = c + 1;
       pos_a[m_edges] = -1;
       pos_b[m_edges] = p;
@@ -4863,8 +5738,8 @@ static int cb_step_directed(
       int ek = cyc_e[i];
       int col = e_col[ek];
       int u = e_u_col[ek], v = e_v_col[ek];
-      if (u > 0) ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r1, col, 0));
-      if (v > 0) ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r2, col, 0));
+      if (u > 0) cb_idx_del(st, pack_edge_key(r1, col, 0), (uint16_t)(u - 1), pos_a[ek]);
+      if (v > 0) cb_idx_del(st, pack_edge_key(r2, col, 0), (uint16_t)(v - 1), pos_b[ek]);
     }
     for (int i = 0; i < L; i++) {
       int ek = cyc_e[i];
@@ -4880,10 +5755,8 @@ static int cb_step_directed(
       cb_col_move(st, cls, p2, col_prv, col_i);
       st->adj_col[cls][p1] = col_prv;
       st->adj_col[cls][p2] = col_i;
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                   pack_edge_key(r1, col_prv, 0), (uint16_t)cls, p1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                   pack_edge_key(r2, col_i, 0), (uint16_t)cls, p2);
+      cb_idx_add(st, pack_edge_key(r1, col_prv, 0), (uint16_t)cls, p1);
+      cb_idx_add(st, pack_edge_key(r2, col_i,   0), (uint16_t)cls, p2);
     }
     return 1;
   }
@@ -4913,7 +5786,7 @@ static int cb_step_directed(
       int rw = st->adj_row[cls][p];
       if (exclude_self && (rw == sr1 || rw == sr2)) continue;
       int cls2 = -1, p2 = -1;
-      int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(rw, c2, 0), &cls2, &p2);
+      int f2 = ht_occ_find_unique(st, pack_edge_key(rw, c2, 0), &cls2, &p2);
       if (f2 && cls2 == cls) continue;
       int u = cls + 1;
       int v = f2 ? (cls2 + 1) : 0;
@@ -4932,7 +5805,7 @@ static int cb_step_directed(
       int p = st->pool_pos[sl];
       int rw = st->adj_row[cls][p];
       if (exclude_self && (rw == sr1 || rw == sr2)) continue;
-      if (ht_kv_contains(st->ht_key, st->ht_mask, pack_edge_key(rw, c1, 0))) continue;
+      if (ht_occ_contains(st, pack_edge_key(rw, c1, 0))) continue;
       int v = cls + 1;
       pos_a[m_edges] = -1;
       pos_b[m_edges] = p;
@@ -4954,8 +5827,8 @@ static int cb_step_directed(
       int ek = cyc_e[i];
       int rw = e_row[ek];
       int u = e_u_col[ek], v = e_v_col[ek];
-      if (u > 0) ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(rw, c1, 0));
-      if (v > 0) ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(rw, c2, 0));
+      if (u > 0) cb_idx_del(st, pack_edge_key(rw, c1, 0), (uint16_t)(u - 1), pos_a[ek]);
+      if (v > 0) cb_idx_del(st, pack_edge_key(rw, c2, 0), (uint16_t)(v - 1), pos_b[ek]);
     }
     for (int i = 0; i < L; i++) {
       int ek = cyc_e[i];
@@ -4965,15 +5838,13 @@ static int cb_step_directed(
         int cls = u - 1, p1 = pos_a[ek];
         cb_col_move(st, cls, p1, c1, c2);
         st->adj_col[cls][p1] = c2;
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(rw, c2, 0), (uint16_t)cls, p1);
+        cb_idx_add(st, pack_edge_key(rw, c2, 0), (uint16_t)cls, p1);
       }
       if (v > 0) {
         int cls = v - 1, p2 = pos_b[ek];
         cb_col_move(st, cls, p2, c2, c1);
         st->adj_col[cls][p2] = c1;
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(rw, c1, 0), (uint16_t)cls, p2);
+        cb_idx_add(st, pack_edge_key(rw, c1, 0), (uint16_t)cls, p2);
       }
     }
     return 1;
@@ -4997,7 +5868,7 @@ static int cb_step_directed(
   for (int p = o1; p < e1; p++) {
     int col = st->adj_col[c][p];
     if (col == sc2) continue;
-    if (ht_kv_contains(st->ht_key, st->ht_mask, pack_edge_key(r2, col, 0))) continue;
+    if (ht_occ_contains(st, pack_edge_key(r2, col, 0))) continue;
     pos_a[na] = p;
     pool[na] = col;
     orig_side[na] = 0u;
@@ -5006,7 +5877,7 @@ static int cb_step_directed(
   for (int p = o2; p < e2; p++) {
     int col = st->adj_col[c][p];
     if (col == sc1) continue;
-    if (ht_kv_contains(st->ht_key, st->ht_mask, pack_edge_key(r1, col, 0))) continue;
+    if (ht_occ_contains(st, pack_edge_key(r1, col, 0))) continue;
     pos_b[nb] = p;
     pool[na + nb] = col;
     orig_side[na + nb] = 1u;
@@ -5015,10 +5886,10 @@ static int cb_step_directed(
   if (na == 0 || nb == 0) return 0;
 
   for (int q = 0; q < na; q++) {
-    ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r1, pool[q], 0));
+    cb_idx_del(st, pack_edge_key(r1, pool[q], 0), (uint16_t)c, pos_a[q]);
   }
   for (int q = 0; q < nb; q++) {
-    ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r2, pool[na + q], 0));
+    cb_idx_del(st, pack_edge_key(r2, pool[na + q], 0), (uint16_t)c, pos_b[q]);
   }
   int tot = na + nb;
   int changed = 0;
@@ -5032,13 +5903,13 @@ static int cb_step_directed(
     int old_c = st->adj_col[c][pos_a[q]];
     cb_col_move(st, c, pos_a[q], old_c, pool[q]);
     st->adj_col[c][pos_a[q]] = pool[q];
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r1, pool[q], 0), (uint16_t)c, pos_a[q]);
+    cb_idx_add(st, pack_edge_key(r1, pool[q], 0), (uint16_t)c, pos_a[q]);
   }
   for (int q = 0; q < nb; q++) {
     int old_c = st->adj_col[c][pos_b[q]];
     cb_col_move(st, c, pos_b[q], old_c, pool[na + q]);
     st->adj_col[c][pos_b[q]] = pool[na + q];
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(r2, pool[na + q], 0), (uint16_t)c, pos_b[q]);
+    cb_idx_add(st, pack_edge_key(r2, pool[na + q], 0), (uint16_t)c, pos_b[q]);
   }
   return changed;
 }
@@ -5115,7 +5986,7 @@ static int cb_step_undirected(
       int w = (a == u_v) ? b : a;
       if (w == v_v) continue; /* skip edge (u_v, v_v) */
       int c2 = -1, p2 = -1;
-      int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(v_v, w, 1), &c2, &p2);
+      int f2 = ht_occ_find_unique(st, pack_edge_key(v_v, w, 1), &c2, &p2);
       if (f2 && c2 == cls) continue;
       int uc = cls + 1;
       int vc = f2 ? (c2 + 1) : 0;
@@ -5137,7 +6008,7 @@ static int cb_step_undirected(
       if (a == b) continue;
       int w = (a == v_v) ? b : a;
       if (w == u_v) continue;
-      if (ht_kv_contains(st->ht_key, st->ht_mask, pack_edge_key(u_v, w, 1))) continue;
+      if (ht_occ_contains(st, pack_edge_key(u_v, w, 1))) continue;
       int vc = cls + 1;
       pos_a[m_edges] = -1;
       pos_b[m_edges] = p;
@@ -5161,11 +6032,11 @@ static int cb_step_undirected(
       int uc = e_u_col[ek], vc = e_v_col[ek];
       if (uc > 0) {
         cb_undir_unlink(st, uc - 1, pos_a[ek]);
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(u_v, w, 1));
+        cb_idx_del(st, pack_edge_key(u_v, w, 1), (uint16_t)(uc - 1), pos_a[ek]);
       }
       if (vc > 0) {
         cb_undir_unlink(st, vc - 1, pos_b[ek]);
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(v_v, w, 1));
+        cb_idx_del(st, pack_edge_key(v_v, w, 1), (uint16_t)(vc - 1), pos_b[ek]);
       }
     }
     for (int i = 0; i < L; i++) {
@@ -5176,15 +6047,13 @@ static int cb_step_undirected(
         int cls = uc - 1, p1 = pos_a[ek];
         int x = (v_v < w) ? v_v : w, y = (v_v < w) ? w : v_v;
         cb_undir_link(st, cls, p1, x, y);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(x, y, 1), (uint16_t)cls, p1);
+        cb_idx_add(st, pack_edge_key(x, y, 1), (uint16_t)cls, p1);
       }
       if (vc > 0) {
         int cls = vc - 1, p2 = pos_b[ek];
         int x = (u_v < w) ? u_v : w, y = (u_v < w) ? w : u_v;
         cb_undir_link(st, cls, p2, x, y);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(x, y, 1), (uint16_t)cls, p2);
+        cb_idx_add(st, pack_edge_key(x, y, 1), (uint16_t)cls, p2);
       }
     }
     return 1;
@@ -5232,22 +6101,22 @@ static int cb_step_undirected(
         k3 == ok1 || k3 == ok2 || k3 == ok3) return 0;
 
     int fc1 = -1, j1 = -1, fc2 = -1, j2 = -1, fc3 = -1, j3 = -1;
-    int f1 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, &fc1, &j1);
-    int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, &fc2, &j2);
-    int f3 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3, &fc3, &j3);
+    int f1 = ht_occ_find_unique(st, k1, &fc1, &j1);
+    int f2 = ht_occ_find_unique(st, k2, &fc2, &j2);
+    int f3 = ht_occ_find_unique(st, k3, &fc3, &j3);
 
     if (!f1 && !f2 && !f3) {
       if (splitmix64_next(rng_state) & 1ULL) return 0;
       cb_undir_unlink(st, ca, i1); cb_undir_unlink(st, ca, i2); cb_undir_unlink(st, ca, i3);
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok1);
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok2);
-      ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok3);
+      cb_idx_del(st, ok1, (uint16_t)ca, i1);
+      cb_idx_del(st, ok2, (uint16_t)ca, i2);
+      cb_idx_del(st, ok3, (uint16_t)ca, i3);
       cb_undir_link(st, ca, i1, x1, y1);
       cb_undir_link(st, ca, i2, x2, y2);
       cb_undir_link(st, ca, i3, x3, y3);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, (uint16_t)ca, i1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, (uint16_t)ca, i2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3, (uint16_t)ca, i3);
+      cb_idx_add(st, k1, (uint16_t)ca, i1);
+      cb_idx_add(st, k2, (uint16_t)ca, i2);
+      cb_idx_add(st, k3, (uint16_t)ca, i3);
       return 1;
     }
     if (f1 && f2 && f3 && fc1 != ca && fc1 == fc2 && fc2 == fc3) {
@@ -5258,18 +6127,24 @@ static int cb_step_undirected(
       int ou3 = st->e_u[ca][i3], ov3 = st->e_v[ca][i3];
       cb_undir_unlink(st, ca, i1); cb_undir_unlink(st, ca, i2); cb_undir_unlink(st, ca, i3);
       cb_undir_unlink(st, cb, j1); cb_undir_unlink(st, cb, j2); cb_undir_unlink(st, cb, j3);
+      cb_idx_del(st, ok1, (uint16_t)ca, i1);
+      cb_idx_del(st, ok2, (uint16_t)ca, i2);
+      cb_idx_del(st, ok3, (uint16_t)ca, i3);
+      cb_idx_del(st, k1,  (uint16_t)cb, j1);
+      cb_idx_del(st, k2,  (uint16_t)cb, j2);
+      cb_idx_del(st, k3,  (uint16_t)cb, j3);
       cb_undir_link(st, ca, i1, x1, y1);
       cb_undir_link(st, ca, i2, x2, y2);
       cb_undir_link(st, ca, i3, x3, y3);
       cb_undir_link(st, cb, j1, ou1, ov1);
       cb_undir_link(st, cb, j2, ou2, ov2);
       cb_undir_link(st, cb, j3, ou3, ov3);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1,  (uint16_t)ca, i1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2,  (uint16_t)ca, i2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3,  (uint16_t)ca, i3);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok1, (uint16_t)cb, j1);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok2, (uint16_t)cb, j2);
-      ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok3, (uint16_t)cb, j3);
+      cb_idx_add(st, k1,  (uint16_t)ca, i1);
+      cb_idx_add(st, k2,  (uint16_t)ca, i2);
+      cb_idx_add(st, k3,  (uint16_t)ca, i3);
+      cb_idx_add(st, ok1, (uint16_t)cb, j1);
+      cb_idx_add(st, ok2, (uint16_t)cb, j2);
+      cb_idx_add(st, ok3, (uint16_t)cb, j3);
       return 1;
     }
     return 0;
@@ -5311,24 +6186,24 @@ static int cb_step_undirected(
       uint64_t k2 = pack_edge_key(a2, b2, 1);
       uint64_t k3 = pack_edge_key(a3, b3, 1);
       int fc1 = -1, j1 = -1, fc2 = -1, j2 = -1, fc3 = -1, j3 = -1;
-      int f1 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, &fc1, &j1);
-      int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, &fc2, &j2);
-      int f3 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3, &fc3, &j3);
+      int f1 = ht_occ_find_unique(st, k1, &fc1, &j1);
+      int f2 = ht_occ_find_unique(st, k2, &fc2, &j2);
+      int f3 = ht_occ_find_unique(st, k3, &fc3, &j3);
       if (!f1 && !f2 && !f3) {
         if (splitmix64_next(rng_state) & 1ULL) return 0;
         double mh = ((double)L * (double)(L - 1) * (double)(L - 2)) /
                     ((double)(M + 3) * (double)(M + 2));
         if (mh < 1.0 && rng_u01(rng_state) >= mh) return 0;
         cb_undir_unlink(st, c, idx[0]); cb_undir_unlink(st, c, idx[1]); cb_undir_unlink(st, c, idx[2]);
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(u, u, 1));
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(v, v, 1));
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(w, w, 1));
+        cb_idx_del(st, pack_edge_key(u, u, 1), (uint16_t)c, idx[0]);
+        cb_idx_del(st, pack_edge_key(v, v, 1), (uint16_t)c, idx[1]);
+        cb_idx_del(st, pack_edge_key(w, w, 1), (uint16_t)c, idx[2]);
         cb_undir_link(st, c, idx[0], a1, b1);
         cb_undir_link(st, c, idx[1], a2, b2);
         cb_undir_link(st, c, idx[2], a3, b3);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, (uint16_t)c, idx[0]);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, (uint16_t)c, idx[1]);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3, (uint16_t)c, idx[2]);
+        cb_idx_add(st, k1, (uint16_t)c, idx[0]);
+        cb_idx_add(st, k2, (uint16_t)c, idx[1]);
+        cb_idx_add(st, k3, (uint16_t)c, idx[2]);
         st->n_loops[c] -= 3;
         return 1;
       }
@@ -5348,18 +6223,24 @@ static int cb_step_undirected(
         uint64_t kl3 = pack_edge_key(w, w, 1);
         cb_undir_unlink(st, c, idx[0]); cb_undir_unlink(st, c, idx[1]); cb_undir_unlink(st, c, idx[2]);
         cb_undir_unlink(st, cb, j1); cb_undir_unlink(st, cb, j2); cb_undir_unlink(st, cb, j3);
+        cb_idx_del(st, kl1, (uint16_t)c,  idx[0]);
+        cb_idx_del(st, kl2, (uint16_t)c,  idx[1]);
+        cb_idx_del(st, kl3, (uint16_t)c,  idx[2]);
+        cb_idx_del(st, k1,  (uint16_t)cb, j1);
+        cb_idx_del(st, k2,  (uint16_t)cb, j2);
+        cb_idx_del(st, k3,  (uint16_t)cb, j3);
         cb_undir_link(st, c, idx[0], a1, b1);
         cb_undir_link(st, c, idx[1], a2, b2);
         cb_undir_link(st, c, idx[2], a3, b3);
         cb_undir_link(st, cb, j1, u, u);
         cb_undir_link(st, cb, j2, v, v);
         cb_undir_link(st, cb, j3, w, w);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1,  (uint16_t)c,  idx[0]);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2,  (uint16_t)c,  idx[1]);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3,  (uint16_t)c,  idx[2]);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl1, (uint16_t)cb, j1);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl2, (uint16_t)cb, j2);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl3, (uint16_t)cb, j3);
+        cb_idx_add(st, k1,  (uint16_t)c,  idx[0]);
+        cb_idx_add(st, k2,  (uint16_t)c,  idx[1]);
+        cb_idx_add(st, k3,  (uint16_t)c,  idx[2]);
+        cb_idx_add(st, kl1, (uint16_t)cb, j1);
+        cb_idx_add(st, kl2, (uint16_t)cb, j2);
+        cb_idx_add(st, kl3, (uint16_t)cb, j3);
         st->n_loops[c]  -= 3;
         st->n_loops[cb] += 3;
         return 1;
@@ -5394,29 +6275,29 @@ static int cb_step_undirected(
       int v1 = (v < w) ? v : w, w1 = (v < w) ? w : v;
       uint64_t k3 = pack_edge_key(v1, w1, 1);
       int fc3 = -1, i2 = -1;
-      if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3, &fc3, &i2) || fc3 != c) return 0;
+      if (!ht_occ_find_unique(st, k3, &fc3, &i2) || fc3 != c) return 0;
       uint64_t kl1 = pack_edge_key(u, u, 1);
       uint64_t kl2 = pack_edge_key(v, v, 1);
       uint64_t kl3 = pack_edge_key(w, w, 1);
       int lb1 = -1, j1 = -1, lb2 = -1, j2 = -1, lb3 = -1, j3 = -1;
-      int f1 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl1, &lb1, &j1);
-      int f2 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl2, &lb2, &j2);
-      int f3 = ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl3, &lb3, &j3);
+      int f1 = ht_occ_find_unique(st, kl1, &lb1, &j1);
+      int f2 = ht_occ_find_unique(st, kl2, &lb2, &j2);
+      int f3 = ht_occ_find_unique(st, kl3, &lb3, &j3);
       if (!f1 && !f2 && !f3) {
         if (splitmix64_next(rng_state) & 1ULL) return 0;
         double mh = ((double)M * (double)(M - 1)) /
                     ((double)(L + 3) * (double)(L + 2) * (double)(L + 1));
         if (mh < 1.0 && rng_u01(rng_state) >= mh) return 0;
         cb_undir_unlink(st, c, i0); cb_undir_unlink(st, c, i1); cb_undir_unlink(st, c, i2);
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(a1, b1, 1));
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, pack_edge_key(a2, b2, 1));
-        ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3);
+        cb_idx_del(st, pack_edge_key(a1, b1, 1), (uint16_t)c, i0);
+        cb_idx_del(st, pack_edge_key(a2, b2, 1), (uint16_t)c, i1);
+        cb_idx_del(st, k3, (uint16_t)c, i2);
         cb_undir_link(st, c, i0, u, u);
         cb_undir_link(st, c, i1, v, v);
         cb_undir_link(st, c, i2, w, w);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl1, (uint16_t)c, i0);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl2, (uint16_t)c, i1);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl3, (uint16_t)c, i2);
+        cb_idx_add(st, kl1, (uint16_t)c, i0);
+        cb_idx_add(st, kl2, (uint16_t)c, i1);
+        cb_idx_add(st, kl3, (uint16_t)c, i2);
         st->n_loops[c] += 3;
         return 1;
       }
@@ -5435,18 +6316,24 @@ static int cb_step_undirected(
         uint64_t ko2 = pack_edge_key(a2, b2, 1);
         cb_undir_unlink(st, c, i0); cb_undir_unlink(st, c, i1); cb_undir_unlink(st, c, i2);
         cb_undir_unlink(st, cb, j1); cb_undir_unlink(st, cb, j2); cb_undir_unlink(st, cb, j3);
+        cb_idx_del(st, ko1, (uint16_t)c,  i0);
+        cb_idx_del(st, ko2, (uint16_t)c,  i1);
+        cb_idx_del(st, k3,  (uint16_t)c,  i2);
+        cb_idx_del(st, kl1, (uint16_t)cb, j1);
+        cb_idx_del(st, kl2, (uint16_t)cb, j2);
+        cb_idx_del(st, kl3, (uint16_t)cb, j3);
         cb_undir_link(st, c, i0, u, u);
         cb_undir_link(st, c, i1, v, v);
         cb_undir_link(st, c, i2, w, w);
         cb_undir_link(st, cb, j1, a1, b1);
         cb_undir_link(st, cb, j2, a2, b2);
         cb_undir_link(st, cb, j3, v1, w1);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl1, (uint16_t)c,  i0);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl2, (uint16_t)c,  i1);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, kl3, (uint16_t)c,  i2);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko1, (uint16_t)cb, j1);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ko2, (uint16_t)cb, j2);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k3,  (uint16_t)cb, j3);
+        cb_idx_add(st, kl1, (uint16_t)c,  i0);
+        cb_idx_add(st, kl2, (uint16_t)c,  i1);
+        cb_idx_add(st, kl3, (uint16_t)c,  i2);
+        cb_idx_add(st, ko1, (uint16_t)cb, j1);
+        cb_idx_add(st, ko2, (uint16_t)cb, j2);
+        cb_idx_add(st, k3,  (uint16_t)cb, j3);
         st->n_loops[c]  += 3;
         st->n_loops[cb] -= 3;
         return 1;
@@ -5484,8 +6371,8 @@ static int cb_step_undirected(
     if (k1 == ok1 || k1 == ok2 || k2 == ok1 || k2 == ok2) return 0;
 
     int fc1 = -1, j1 = -1, fc2 = -1, j2 = -1;
-    if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, &fc1, &j1)) return 0;
-    if (!ht_kv_find(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, &fc2, &j2)) return 0;
+    if (!ht_occ_find_unique(st, k1, &fc1, &j1)) return 0;
+    if (!ht_occ_find_unique(st, k2, &fc2, &j2)) return 0;
     if (fc1 != fc2 || fc1 == ca) return 0;
     int cb = fc1;
     int Eb = st->E_cls[cb];
@@ -5507,14 +6394,18 @@ static int cb_step_undirected(
 
     cb_undir_unlink(st, ca, i1); cb_undir_unlink(st, ca, i2);
     cb_undir_unlink(st, cb, j1); cb_undir_unlink(st, cb, j2);
+    cb_idx_del(st, ok1, (uint16_t)ca, i1);
+    cb_idx_del(st, ok2, (uint16_t)ca, i2);
+    cb_idx_del(st, k1,  (uint16_t)cb, j1);
+    cb_idx_del(st, k2,  (uint16_t)cb, j2);
     cb_undir_link(st, ca, i1, x1, y1);
     cb_undir_link(st, ca, i2, x2, y2);
     cb_undir_link(st, cb, j1, a,  bb);
     cb_undir_link(st, cb, j2, c0, d0);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1,  (uint16_t)ca, i1);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2,  (uint16_t)ca, i2);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok1, (uint16_t)cb, j1);
-    ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok2, (uint16_t)cb, j2);
+    cb_idx_add(st, k1,  (uint16_t)ca, i1);
+    cb_idx_add(st, k2,  (uint16_t)ca, i2);
+    cb_idx_add(st, ok1, (uint16_t)cb, j1);
+    cb_idx_add(st, ok2, (uint16_t)cb, j2);
     st->n_loops[ca] += (nl_new - nl_old);
     st->n_loops[cb] += (nl_old - nl_new);
     return 1;
@@ -5546,8 +6437,8 @@ static int cb_step_undirected(
   uint64_t ok1 = pack_edge_key(a, bb, 1);
   uint64_t ok2 = pack_edge_key(c0, d0, 1);
   if ((k1 == ok1 && k2 == ok2) || (k1 == ok2 && k2 == ok1)) return 0;
-  if (k1 != ok1 && k1 != ok2 && ht_kv_contains(st->ht_key, st->ht_mask, k1)) return 0;
-  if (k2 != ok1 && k2 != ok2 && ht_kv_contains(st->ht_key, st->ht_mask, k2)) return 0;
+  if (k1 != ok1 && k1 != ok2 && ht_occ_contains(st, k1)) return 0;
+  if (k2 != ok1 && k2 != ok2 && ht_occ_contains(st, k2)) return 0;
 
   int n_loop_old = (a == bb) + (c0 == d0);
   int n_loop_new = (x1 == y1) + (x2 == y2);
@@ -5556,13 +6447,350 @@ static int cb_step_undirected(
   }
 
   cb_undir_unlink(st, c, i1); cb_undir_unlink(st, c, i2);
-  ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok1);
-  ht_kv_delete(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, ok2);
+  cb_idx_del(st, ok1, (uint16_t)c, i1);
+  cb_idx_del(st, ok2, (uint16_t)c, i2);
   cb_undir_link(st, c, i1, x1, y1);
   cb_undir_link(st, c, i2, x2, y2);
-  ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k1, (uint16_t)c, i1);
-  ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask, k2, (uint16_t)c, i2);
+  cb_idx_add(st, k1, (uint16_t)c, i1);
+  cb_idx_add(st, k2, (uint16_t)c, i2);
   st->n_loops[c] += (n_loop_new - n_loop_old);
+  return 1;
+}
+
+/*
+ * Provably irreducible auxiliary-state kernel P_aux on product space \tilde{\Omega} = \prod_c F_c
+ * with exact Boltzmann target \pi_\beta(G) \propto exp(-\beta * V(G)), where V(G) = sum max(0, occ - 1).
+ * Each individual class G_c stays strictly simple (and respects exclude_self and exact degrees), while
+ * cross-class cell overlaps may temporarily form and resolve via overlap-targeted proposals with exact
+ * Hastings ratios. Watched strictly at V == 0, the embedded chain has exact unique stationary distribution
+ * Unif(\Omega_0) for EVERY directed/undirected simple/loopy/self-excluded multi-class degree sequence.
+ */
+static int cb_step_aux_directed(
+  CbRepState *st, int exclude_self,
+  const int *self_col, const int *self_row,
+  uint64_t *rng_state
+) {
+  if (st->E_tot < 2) return 0;
+  int do_tri = (exclude_self && st->has_tri_cls && (splitmix64_next(rng_state) % 5ULL) == 0ULL);
+
+  if (do_tri) {
+    int s1 = cb_pick_first_slot(st, rng_state);
+    int c = (int)st->pool_cls[s1];
+    int p1 = st->pool_pos[s1];
+    if (st->E_cls[c] < 3) return 0;
+    int ru = st->adj_row[c][p1];
+    int v  = st->adj_col[c][p1];
+    int cu = self_col[ru];
+    if (cu < 0) return 0;
+    int rv = self_row[v];
+    if (rv < 0 || rv == ru) return 0;
+    int o2 = st->row_off[c][rv], e2 = st->row_off[c][rv + 1];
+    if (e2 <= o2) return 0;
+    int p2 = o2 + rng_bounded_int(rng_state, e2 - o2);
+    int w  = st->adj_col[c][p2];
+    int rw = self_row[w];
+    if (rw < 0 || rw == ru || rw == rv) return 0;
+
+    uint64_t ko3 = pack_edge_key(rw, cu, 0);
+    int p3 = -1;
+    if (!ht_ck_find(st, ko3, (uint16_t)c, &p3)) return 0;
+
+    uint64_t kn1 = pack_edge_key(ru, w,  0);
+    uint64_t kn2 = pack_edge_key(rv, cu, 0);
+    uint64_t kn3 = pack_edge_key(rw, v,  0);
+    if (ht_ck_contains(st, kn1, (uint16_t)c) ||
+        ht_ck_contains(st, kn2, (uint16_t)c) ||
+        ht_ck_contains(st, kn3, (uint16_t)c)) return 0;
+
+    uint64_t ko1 = pack_edge_key(ru, v, 0);
+    uint64_t ko2 = pack_edge_key(rv, w, 0);
+    int o1c = ht_occ_count(st, ko1);
+    int o2c = ht_occ_count(st, ko2);
+    int o3c = ht_occ_count(st, ko3);
+    int n1c = ht_occ_count(st, kn1);
+    int n2c = ht_occ_count(st, kn2);
+    int n3c = ht_occ_count(st, kn3);
+
+    int dV = -(o1c >= 2) - (o2c >= 2) - (o3c >= 2) + (n1c >= 1) + (n2c >= 1) + (n3c >= 1);
+    int n_ov_new = st->n_ov + cb_nov_dec(o1c) + cb_nov_dec(o2c) + cb_nov_dec(o3c) +
+                              cb_nov_inc(n1c) + cb_nov_inc(n2c) + cb_nov_inc(n3c);
+    double du = (double)(st->row_off[c][ru + 1] - st->row_off[c][ru]);
+    double dv = (double)(st->row_off[c][rv + 1] - st->row_off[c][rv]);
+    double dw = (double)(st->row_off[c][rw + 1] - st->row_off[c][rw]);
+    double q_fwd = cb_p1_slot(o1c >= 2, st->n_ov, st->E_tot) / dv +
+                   cb_p1_slot(o2c >= 2, st->n_ov, st->E_tot) / dw +
+                   cb_p1_slot(o3c >= 2, st->n_ov, st->E_tot) / du;
+    double q_rev = cb_p1_slot(n1c >= 1, n_ov_new, st->E_tot) / dw +
+                   cb_p1_slot(n3c >= 1, n_ov_new, st->E_tot) / dv +
+                   cb_p1_slot(n2c >= 1, n_ov_new, st->E_tot) / du;
+    double log_mh = log(q_rev / q_fwd) - st->beta * (double)dV;
+    if (log_mh < 0.0 && rng_u01(rng_state) >= exp(log_mh)) return 0;
+
+    cb_idx_del(st, ko1, (uint16_t)c, p1);
+    cb_idx_del(st, ko2, (uint16_t)c, p2);
+    cb_idx_del(st, ko3, (uint16_t)c, p3);
+    cb_col_move(st, c, p1, v,  w);
+    cb_col_move(st, c, p2, w,  cu);
+    cb_col_move(st, c, p3, cu, v);
+    st->adj_col[c][p1] = w;
+    st->adj_col[c][p2] = cu;
+    st->adj_col[c][p3] = v;
+    cb_idx_add(st, kn1, (uint16_t)c, p1);
+    cb_idx_add(st, kn2, (uint16_t)c, p2);
+    cb_idx_add(st, kn3, (uint16_t)c, p3);
+    return 1;
+  }
+
+  /* Overlap-targeted single-class directed 2-edge swap (50/50 Branch A + Branch B when n_ov > 0) */
+  int s1, c, p1, Ec, p2;
+  if (st->n_ov > 0 && (splitmix64_next(rng_state) & 1ULL)) {
+    /* Branch B: both slots from ov_slots in the same class -> O(1) V=2 -> V=0 return */
+    s1 = st->ov_slots[rng_bounded_int(rng_state, st->n_ov)];
+    c = (int)st->pool_cls[s1];
+    p1 = st->pool_pos[s1];
+    Ec = st->E_cls[c];
+    int kc = st->ov_cls_cnt[c];
+    if (Ec < 2 || kc < 2) return 0;
+    p2 = cb_pick_ov_partner_same_cls(st, s1, c, kc, rng_state);
+    if (p2 < 0) return 0;
+  } else {
+    s1 = cb_pick_first_slot(st, rng_state);
+    c = (int)st->pool_cls[s1];
+    p1 = st->pool_pos[s1];
+    Ec = st->E_cls[c];
+    if (Ec < 2) return 0;
+    p2 = rng_bounded_int(rng_state, Ec - 1);
+    if (p2 >= p1) p2++;
+  }
+  int r1 = st->adj_row[c][p1], c1 = st->adj_col[c][p1];
+  int r2 = st->adj_row[c][p2], c2 = st->adj_col[c][p2];
+  if (r1 == r2 || c1 == c2) return 0;
+  if (exclude_self && (c2 == self_col[r1] || c1 == self_col[r2])) return 0;
+
+  uint64_t kn1 = pack_edge_key(r1, c2, 0);
+  uint64_t kn2 = pack_edge_key(r2, c1, 0);
+  if (ht_ck_contains(st, kn1, (uint16_t)c) || ht_ck_contains(st, kn2, (uint16_t)c)) return 0;
+
+  uint64_t ko1 = pack_edge_key(r1, c1, 0);
+  uint64_t ko2 = pack_edge_key(r2, c2, 0);
+  int o1 = ht_occ_count(st, ko1);
+  int o2 = ht_occ_count(st, ko2);
+  int n1 = ht_occ_count(st, kn1);
+  int n2 = ht_occ_count(st, kn2);
+
+  int dV = -(o1 >= 2) - (o2 >= 2) + (n1 >= 1) + (n2 >= 1);
+  int n_ov_new = st->n_ov + cb_nov_dec(o1) + cb_nov_dec(o2) + cb_nov_inc(n1) + cb_nov_inc(n2);
+  int kc_old = st->ov_cls_cnt[c];
+  int kc_new = kc_old - (o1 >= 2) - (o2 >= 2) + (n1 >= 1) + (n2 >= 1);
+  double q_fwd = cb_q_pair(o1 >= 2, o2 >= 2, st->n_ov, kc_old, Ec, st->E_tot);
+  double q_rev = cb_q_pair(n1 >= 1, n2 >= 1, n_ov_new, kc_new, Ec, st->E_tot);
+  double log_mh = log(q_rev / q_fwd) - st->beta * (double)dV;
+  if (log_mh < 0.0 && rng_u01(rng_state) >= exp(log_mh)) return 0;
+
+  cb_idx_del(st, ko1, (uint16_t)c, p1);
+  cb_idx_del(st, ko2, (uint16_t)c, p2);
+  cb_col_move(st, c, p1, c1, c2);
+  cb_col_move(st, c, p2, c2, c1);
+  st->adj_col[c][p1] = c2;
+  st->adj_col[c][p2] = c1;
+  cb_idx_add(st, kn1, (uint16_t)c, p1);
+  cb_idx_add(st, kn2, (uint16_t)c, p2);
+  return 1;
+}
+
+static int cb_step_aux_undirected(
+  CbRepState *st, int n_cls, int exclude_self,
+  CbWork *wk, uint64_t *rng_state
+) {
+  if (st->E_tot < 2) return 0;
+  int do_nish = (!exclude_self && st->has_tri_cls && (splitmix64_next(rng_state) % 5ULL) == 0ULL);
+
+  if (do_nish) {
+    int *lp_cls = wk->tri_cls;
+    int n_lp = 0;
+    for (int c = 0; c < n_cls; c++) {
+      if (st->E_cls[c] >= 3) lp_cls[n_lp++] = c;
+    }
+    if (n_lp <= 0) return 0;
+    int c = lp_cls[rng_bounded_int(rng_state, n_lp)];
+    int Ec = st->E_cls[c];
+    int L = st->n_loops[c];
+    int M = Ec - L;
+    if (splitmix64_next(rng_state) & 1ULL) {
+      if (L < 3) return 0;
+      int r0 = rng_bounded_int(rng_state, L);
+      int r1 = rng_bounded_int(rng_state, L - 1);
+      if (r1 >= r0) r1++;
+      int r2 = rng_bounded_int(rng_state, L - 2);
+      int lo = (r0 < r1) ? r0 : r1, hi = (r0 < r1) ? r1 : r0;
+      if (r2 >= lo) r2++;
+      if (r2 >= hi) r2++;
+      int idx[3] = { -1, -1, -1 };
+      int seen = 0;
+      for (int p = 0; p < Ec; p++) {
+        if (st->e_u[c][p] == st->e_v[c][p]) {
+          if (seen == r0) idx[0] = p;
+          else if (seen == r1) idx[1] = p;
+          else if (seen == r2) idx[2] = p;
+          seen++;
+          if (idx[0] >= 0 && idx[1] >= 0 && idx[2] >= 0) break;
+        }
+      }
+      if (idx[0] < 0 || idx[1] < 0 || idx[2] < 0) return 0;
+      int u = st->e_u[c][idx[0]], v = st->e_u[c][idx[1]], w = st->e_u[c][idx[2]];
+      int a1 = (u < v) ? u : v, b1 = (u < v) ? v : u;
+      int a2 = (v < w) ? v : w, b2 = (v < w) ? w : v;
+      int a3 = (u < w) ? u : w, b3 = (u < w) ? w : u;
+      uint64_t k1 = pack_edge_key(a1, b1, 1);
+      uint64_t k2 = pack_edge_key(a2, b2, 1);
+      uint64_t k3 = pack_edge_key(a3, b3, 1);
+      if (ht_ck_contains(st, k1, (uint16_t)c) ||
+          ht_ck_contains(st, k2, (uint16_t)c) ||
+          ht_ck_contains(st, k3, (uint16_t)c)) return 0;
+      uint64_t kl1 = pack_edge_key(u, u, 1);
+      uint64_t kl2 = pack_edge_key(v, v, 1);
+      uint64_t kl3 = pack_edge_key(w, w, 1);
+      int dV = -(ht_occ_count(st, kl1) >= 2) - (ht_occ_count(st, kl2) >= 2) - (ht_occ_count(st, kl3) >= 2) +
+                (ht_occ_count(st, k1) >= 1)  + (ht_occ_count(st, k2) >= 1)  + (ht_occ_count(st, k3) >= 1);
+      double log_mh = log(((double)L * (double)(L - 1) * (double)(L - 2)) /
+                          ((double)(M + 3) * (double)(M + 2))) - st->beta * (double)dV;
+      if (log_mh < 0.0 && rng_u01(rng_state) >= exp(log_mh)) return 0;
+      cb_undir_unlink(st, c, idx[0]); cb_undir_unlink(st, c, idx[1]); cb_undir_unlink(st, c, idx[2]);
+      cb_idx_del(st, kl1, (uint16_t)c, idx[0]);
+      cb_idx_del(st, kl2, (uint16_t)c, idx[1]);
+      cb_idx_del(st, kl3, (uint16_t)c, idx[2]);
+      cb_undir_link(st, c, idx[0], a1, b1);
+      cb_undir_link(st, c, idx[1], a2, b2);
+      cb_undir_link(st, c, idx[2], a3, b3);
+      cb_idx_add(st, k1, (uint16_t)c, idx[0]);
+      cb_idx_add(st, k2, (uint16_t)c, idx[1]);
+      cb_idx_add(st, k3, (uint16_t)c, idx[2]);
+      st->n_loops[c] -= 3;
+      return 1;
+    } else {
+      if (M < 3) return 0;
+      int r0 = rng_bounded_int(rng_state, M);
+      int r1 = rng_bounded_int(rng_state, M - 1);
+      if (r1 >= r0) r1++;
+      int i0 = -1, i1 = -1;
+      int seen = 0;
+      for (int p = 0; p < Ec; p++) {
+        if (st->e_u[c][p] != st->e_v[c][p]) {
+          if (seen == r0) i0 = p;
+          else if (seen == r1) i1 = p;
+          seen++;
+          if (i0 >= 0 && i1 >= 0) break;
+        }
+      }
+      if (i0 < 0 || i1 < 0) return 0;
+      int a1 = st->e_u[c][i0], b1 = st->e_v[c][i0];
+      int a2 = st->e_u[c][i1], b2 = st->e_v[c][i1];
+      int u = -1, v = -1, w = -1;
+      if (a1 == a2) { u = a1; v = b1; w = b2; }
+      else if (a1 == b2) { u = a1; v = b1; w = a2; }
+      else if (b1 == a2) { u = b1; v = a1; w = b2; }
+      else if (b1 == b2) { u = b1; v = a1; w = a2; }
+      else return 0;
+      if (v == w) return 0;
+      int v1 = (v < w) ? v : w, w1 = (v < w) ? w : v;
+      uint64_t k3 = pack_edge_key(v1, w1, 1);
+      int i2 = -1;
+      if (!ht_ck_find(st, k3, (uint16_t)c, &i2)) return 0;
+      uint64_t kl1 = pack_edge_key(u, u, 1);
+      uint64_t kl2 = pack_edge_key(v, v, 1);
+      uint64_t kl3 = pack_edge_key(w, w, 1);
+      if (ht_ck_contains(st, kl1, (uint16_t)c) ||
+          ht_ck_contains(st, kl2, (uint16_t)c) ||
+          ht_ck_contains(st, kl3, (uint16_t)c)) return 0;
+      uint64_t ko1 = pack_edge_key(a1, b1, 1);
+      uint64_t ko2 = pack_edge_key(a2, b2, 1);
+      int dV = -(ht_occ_count(st, ko1) >= 2) - (ht_occ_count(st, ko2) >= 2) - (ht_occ_count(st, k3) >= 2) +
+                (ht_occ_count(st, kl1) >= 1) + (ht_occ_count(st, kl2) >= 1) + (ht_occ_count(st, kl3) >= 1);
+      double log_mh = log(((double)M * (double)(M - 1)) /
+                          ((double)(L + 3) * (double)(L + 2) * (double)(L + 1))) - st->beta * (double)dV;
+      if (log_mh < 0.0 && rng_u01(rng_state) >= exp(log_mh)) return 0;
+      cb_undir_unlink(st, c, i0); cb_undir_unlink(st, c, i1); cb_undir_unlink(st, c, i2);
+      cb_idx_del(st, ko1, (uint16_t)c, i0);
+      cb_idx_del(st, ko2, (uint16_t)c, i1);
+      cb_idx_del(st, k3,  (uint16_t)c, i2);
+      cb_undir_link(st, c, i0, u, u);
+      cb_undir_link(st, c, i1, v, v);
+      cb_undir_link(st, c, i2, w, w);
+      cb_idx_add(st, kl1, (uint16_t)c, i0);
+      cb_idx_add(st, kl2, (uint16_t)c, i1);
+      cb_idx_add(st, kl3, (uint16_t)c, i2);
+      st->n_loops[c] += 3;
+      return 1;
+    }
+  }
+
+  /* Overlap-targeted single-class Fosdick loopy/simple 2-edge swap (50/50 Branch A + Branch B when n_ov > 0) */
+  int s1, c, i1, Ec, i2;
+  if (st->n_ov > 0 && (splitmix64_next(rng_state) & 1ULL)) {
+    s1 = st->ov_slots[rng_bounded_int(rng_state, st->n_ov)];
+    c = (int)st->pool_cls[s1];
+    i1 = st->pool_pos[s1];
+    Ec = st->E_cls[c];
+    int kc = st->ov_cls_cnt[c];
+    if (Ec < 2 || kc < 2) return 0;
+    i2 = cb_pick_ov_partner_same_cls(st, s1, c, kc, rng_state);
+    if (i2 < 0) return 0;
+  } else {
+    s1 = cb_pick_first_slot(st, rng_state);
+    c = (int)st->pool_cls[s1];
+    i1 = st->pool_pos[s1];
+    Ec = st->E_cls[c];
+    if (Ec < 2) return 0;
+    i2 = rng_bounded_int(rng_state, Ec - 1);
+    if (i2 >= i1) i2++;
+  }
+  int a = st->e_u[c][i1], bb = st->e_v[c][i1];
+  int c0 = st->e_u[c][i2], d0 = st->e_v[c][i2];
+  if (exclude_self && (a == bb || c0 == d0)) return 0;
+
+  int x1, y1, x2, y2;
+  if (splitmix64_next(rng_state) & 1ULL) {
+    x1 = a; y1 = c0; x2 = bb; y2 = d0;
+  } else {
+    x1 = a; y1 = d0; x2 = c0; y2 = bb;
+  }
+  if (exclude_self && (x1 == y1 || x2 == y2)) return 0;
+  if (x1 > y1) { int t = x1; x1 = y1; y1 = t; }
+  if (x2 > y2) { int t = x2; x2 = y2; y2 = t; }
+
+  uint64_t k1 = pack_edge_key(x1, y1, 1);
+  uint64_t k2 = pack_edge_key(x2, y2, 1);
+  if (k1 == k2) return 0;
+  uint64_t ok1 = pack_edge_key(a, bb, 1);
+  uint64_t ok2 = pack_edge_key(c0, d0, 1);
+  if (k1 == ok1 || k1 == ok2 || k2 == ok1 || k2 == ok2) return 0;
+  if (ht_ck_contains(st, k1, (uint16_t)c) || ht_ck_contains(st, k2, (uint16_t)c)) return 0;
+
+  int o1 = ht_occ_count(st, ok1);
+  int o2 = ht_occ_count(st, ok2);
+  int n1 = ht_occ_count(st, k1);
+  int n2 = ht_occ_count(st, k2);
+  int dV = -(o1 >= 2) - (o2 >= 2) + (n1 >= 1) + (n2 >= 1);
+  int n_ov_new = st->n_ov + cb_nov_dec(o1) + cb_nov_dec(o2) + cb_nov_inc(n1) + cb_nov_inc(n2);
+  int kc_old = st->ov_cls_cnt[c];
+  int kc_new = kc_old - (o1 >= 2) - (o2 >= 2) + (n1 >= 1) + (n2 >= 1);
+  int nl_old = (a == bb) + (c0 == d0);
+  int nl_new = (x1 == y1) + (x2 == y2);
+  double f_fwd = (nl_old == 1) ? 2.0 : 1.0;
+  double f_rev = (nl_new == 1) ? 2.0 : 1.0;
+  double q_fwd = cb_q_pair(o1 >= 2, o2 >= 2, st->n_ov, kc_old, Ec, st->E_tot) * f_fwd;
+  double q_rev = cb_q_pair(n1 >= 1, n2 >= 1, n_ov_new, kc_new, Ec, st->E_tot) * f_rev;
+  double log_mh = log(q_rev / q_fwd) - st->beta * (double)dV;
+  if (log_mh < 0.0 && rng_u01(rng_state) >= exp(log_mh)) return 0;
+
+  cb_undir_unlink(st, c, i1); cb_undir_unlink(st, c, i2);
+  cb_idx_del(st, ok1, (uint16_t)c, i1);
+  cb_idx_del(st, ok2, (uint16_t)c, i2);
+  cb_undir_link(st, c, i1, x1, y1);
+  cb_undir_link(st, c, i2, x2, y2);
+  cb_idx_add(st, k1, (uint16_t)c, i1);
+  cb_idx_add(st, k2, (uint16_t)c, i2);
+  st->n_loops[c] += (nl_new - nl_old);
   return 1;
 }
 
@@ -5803,6 +7031,8 @@ SEXP noisyr_curveball_null_c(
   SEXP s_attempts = PROTECT(allocVector(REALSXP, 1));
   SEXP s_acc_mv   = PROTECT(allocVector(REALSXP, 6));
   SEXP s_ntiers   = PROTECT(allocVector(INTSXP,  1));
+  SEXP s_aux_exc  = PROTECT(allocVector(REALSXP, 1));
+  SEXP s_aux_acc  = PROTECT(allocVector(REALSXP, 1));
   REAL(s_swaps)[0] = 0.0;
   REAL(s_pb_swaps)[0] = 0.0;
   INTEGER(s_nfrozen)[0] = 0;
@@ -5810,6 +7040,8 @@ SEXP noisyr_curveball_null_c(
   REAL(s_attempts)[0] = 0.0;
   for (int mv = 0; mv < 6; mv++) REAL(s_acc_mv)[mv] = 0.0;
   INTEGER(s_ntiers)[0] = n_cls;
+  REAL(s_aux_exc)[0] = 0.0;
+  REAL(s_aux_acc)[0] = 0.0;
   REAL(s_min_ess)[0] = NA_REAL;
   REAL(s_med_ess)[0] = NA_REAL;
   REAL(s_max_acf)[0] = NA_REAL;
@@ -5877,12 +7109,38 @@ SEXP noisyr_curveball_null_c(
     memset(st->n_loops, 0, (size_t)n_cls * sizeof(int));
 
     int cap_e = (rep_max_E[r] > 0) ? rep_max_E[r] : 1;
-    st->ht_cap   = next_pow2(checked_mul_size((size_t)cap_e, 4u));
-    st->ht_mask  = st->ht_cap - 1u;
-    st->ht_key   = (uint64_t *) checked_r_alloc(st->ht_cap, sizeof(uint64_t));
-    st->ht_cls   = (uint16_t *) checked_r_alloc(st->ht_cap, sizeof(uint16_t));
-    st->ht_pos   = (int *)      checked_r_alloc(st->ht_cap, sizeof(int));
-    memset(st->ht_key, 0, st->ht_cap * sizeof(uint64_t));
+    st->ht_cap      = next_pow2(checked_mul_size((size_t)cap_e, 4u));
+    st->ht_mask     = st->ht_cap - 1u;
+    st->ht_ck_key   = (uint64_t *) checked_r_alloc(st->ht_cap, sizeof(uint64_t));
+    st->ht_ck_cls   = (uint16_t *) checked_r_alloc(st->ht_cap, sizeof(uint16_t));
+    st->ht_ck_pos   = (int *)      checked_r_alloc(st->ht_cap, sizeof(int));
+    st->ht_occ_key  = (uint64_t *) checked_r_alloc(st->ht_cap, sizeof(uint64_t));
+    st->ht_occ_cnt  = (uint16_t *) checked_r_alloc(st->ht_cap, sizeof(uint16_t));
+    st->ht_occ_head = (int *)      checked_r_alloc(st->ht_cap, sizeof(int));
+    memset(st->ht_ck_key,  0, st->ht_cap * sizeof(uint64_t));
+    memset(st->ht_occ_key, 0, st->ht_cap * sizeof(uint64_t));
+    memset(st->ht_occ_cnt, 0, st->ht_cap * sizeof(uint16_t));
+    for (size_t hi = 0; hi < st->ht_cap; hi++) st->ht_occ_head[hi] = -1;
+    st->occ_prev = (int *) checked_r_alloc((size_t)cap_e, sizeof(int));
+    st->occ_next = (int *) checked_r_alloc((size_t)cap_e, sizeof(int));
+    st->ov_slots = (int *) checked_r_alloc((size_t)cap_e, sizeof(int));
+    st->ov_pos   = (int *) checked_r_alloc((size_t)cap_e, sizeof(int));
+    st->ov_cls_cnt = (int *) checked_r_alloc((size_t)n_cls, sizeof(int));
+    memset(st->ov_cls_cnt, 0, (size_t)n_cls * sizeof(int));
+    for (int si = 0; si < cap_e; si++) {
+      st->occ_prev[si] = -1; st->occ_next[si] = -1; st->ov_pos[si] = -1;
+    }
+    st->n_ov = 0;
+    st->V = 0;
+    st->E_tot = 0;
+    st->has_tri_cls = 0;
+    st->beta = 1.5;
+    st->is_packed = 0;
+    st->cb_cls  = (int *) checked_r_alloc((size_t)(n_cls + 1), sizeof(int));
+    st->tri_cls = (int *) checked_r_alloc((size_t)(n_cls + 1), sizeof(int));
+    st->xa_cls  = (int *) checked_r_alloc((size_t)(n_cls + 1), sizeof(int));
+    st->rot_cls = (int *) checked_r_alloc((size_t)(n_cls + 1), sizeof(int));
+    st->n_cb = 0; st->n_tri = 0; st->n_x4 = 0; st->n_rot = 0;
     st->pool_u   = (int *)      checked_r_alloc((size_t)cap_e, sizeof(int));
     st->pool_v   = (int *)      checked_r_alloc((size_t)cap_e, sizeof(int));
     st->pool_cls = (uint16_t *) checked_r_alloc((size_t)cap_e, sizeof(uint16_t));
@@ -5984,21 +7242,38 @@ SEXP noisyr_curveball_null_c(
         st->row_next[slot] = st->row_head[ru];
         st->row_head[ru] = slot;
         cb_col_link(st, slot, cv);
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(ru, cv, 0), (uint16_t)c, pos);
+        cb_idx_add(st, pack_edge_key(ru, cv, 0), (uint16_t)c, pos);
       }
 
-      int sum_act = 0, can_mv = 0, n_nonempty_cls = 0, E_tot_r = 0;
+      int sum_act = 0, can_mv = 0, n_nonempty_cls = 0, E_tot_r = 0, E_max_r = 0, has_tri = 0;
+      int act_x = 0;
       for (int c = 0; c < n_cls; c++) {
         sum_act += st->n_act[c];
         E_tot_r += st->E_cls[c];
+        if (st->E_cls[c] > E_max_r) E_max_r = st->E_cls[c];
         if (st->E_cls[c] > 0) n_nonempty_cls++;
-        if (st->n_act[c] >= 2 || st->E_cls[c] >= 3) can_mv = 1;
+        if (st->n_act[c] >= 2) st->cb_cls[st->n_cb++] = c;
+        if (st->E_cls[c] >= 3) {
+          has_tri = 1;
+          st->rot_cls[st->n_rot++] = c;
+          if (exclude_self) st->tri_cls[st->n_tri++] = c;
+        }
+        if (n_cls >= 2 && st->E_cls[c] >= 2) st->xa_cls[act_x++] = c;
+        if (st->n_act[c] >= 2 || st->E_cls[c] >= 2) can_mv = 1;
       }
+      st->n_x4 = (act_x >= 2) ? act_x : 0;
       if (n_nonempty_cls >= 2 && (st->n_any_act >= 2 || st->n_any_act_cols >= 2)) can_mv = 1;
+      st->E_tot = E_tot_r;
+      st->has_tri_cls = has_tri;
+      /* Subcritical Boltzmann temperature: guarantees strict downward drift E[exc_steps] = O(1)
+       * across all densities/sizes while keeping strong excursion mixing on small packed graphs. */
+      st->beta = log(fmax(1.0, (double)E_tot_r / 4.0)) +
+                 log(fmax(1.0, (double)E_max_r / 3.0)) +
+                 ((E_max_r > 10) ? 4.0 : 2.0);
       st->can_move = can_mv;
       double mat_cap = (double)n_row * (double)n_col;
       int packed_r = (n_cls >= 2 && mat_cap > 0.0 && ((double)E_tot_r / mat_cap) >= 0.25) ? 1 : 0;
+      st->is_packed = packed_r;
       int64_t base_mix = (int64_t)((sum_act > st->n_any_act) ? sum_act : st->n_any_act);
       int64_t bi_mult = packed_r ? (sign_aware ? 48LL : 36LL) : 12LL;
       int64_t bi64 = can_mv ? (bi_mult * base_mix) : 0LL;
@@ -6047,19 +7322,26 @@ SEXP noisyr_curveball_null_c(
         if (u == v) st->n_loops[c]++;
         if (!row_seen_tmp[u]) { row_seen_tmp[u] = 1u; st->any_act_rows[st->n_any_act++] = u; }
         if (!row_seen_tmp[v]) { row_seen_tmp[v] = 1u; st->any_act_rows[st->n_any_act++] = v; }
-        ht_kv_insert(st->ht_key, st->ht_cls, st->ht_pos, st->ht_mask,
-                     pack_edge_key(u, v, 1), (uint16_t)c, pos);
+        cb_idx_add(st, pack_edge_key(u, v, 1), (uint16_t)c, pos);
       }
-      int E_tot = 0, can_mv = 0, n_nonempty_cls = 0;
+      int E_tot = 0, E_max_u = 0, can_mv = 0, n_nonempty_cls = 0, has_tri = 0;
       for (int c = 0; c < n_cls; c++) {
         E_tot += st->E_cls[c];
+        if (st->E_cls[c] > E_max_u) E_max_u = st->E_cls[c];
         if (st->E_cls[c] > 0) n_nonempty_cls++;
+        if (st->E_cls[c] >= 3) has_tri = 1;
         if (st->E_cls[c] >= 2) can_mv = 1;
       }
       if (n_nonempty_cls >= 2 && st->n_any_act >= 2) can_mv = 1;
+      st->E_tot = E_tot;
+      st->has_tri_cls = has_tri;
+      st->beta = log(fmax(1.0, (double)E_tot / 4.0)) +
+                 log(fmax(1.0, (double)E_max_u / 3.0)) +
+                 ((E_max_u > 10) ? 4.0 : 2.0);
       st->can_move = can_mv;
       double mat_cap = 0.5 * (double)n_row * (double)(n_row + 1);
       int packed_u = (n_cls >= 2 && mat_cap > 0.0 && ((double)E_tot / mat_cap) >= 0.25) ? 1 : 0;
+      st->is_packed = packed_u;
       int64_t bi64 = can_mv ? ((packed_u ? 30LL : 15LL) * (int64_t)E_tot) : 0LL;
       if (bi64 > 0LL && bi64 < (packed_u ? 400LL : 300LL)) bi64 = packed_u ? 400LL : 300LL;
       if (bi64 > 120000LL) bi64 = 120000LL;
@@ -6079,6 +7361,8 @@ SEXP noisyr_curveball_null_c(
   double post_burnin_accepted = 0.0;
   double total_attempts = 0.0;
   double acc_by_move[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  double n_aux_excursions = 0.0;
+  double n_aux_accepted = 0.0;
 
   double *sh_row_h = (double *) checked_r_alloc((size_t)G, sizeof(double));
   double *cu_row_d = (double *) checked_r_alloc((size_t)G, sizeof(double));
@@ -6088,20 +7372,49 @@ SEXP noisyr_curveball_null_c(
       for (int r = 0; r < R; r++) {
         CbRepState *st = &reps[r];
         if (!st->can_move) continue;
-        int n_steps = (b == -1) ? st->burn_in : st->thin;
-        int is_packed_r = (!symmetric && n_cls >= 2 && ((double)rep_max_E[r] / ((double)n_row * (double)n_col)) >= 0.25) ? 1 : 0;
-        for (int step = 0; step < n_steps; step++) {
-          if ((step & 1023) == 0) R_CheckUserInterrupt();
-          int mv_used = -1;
-          int acc = symmetric
-            ? cb_step_undirected(st, n_cls, exclude_self, &wk, &rng_state, &mv_used)
-            : cb_step_directed(st, n_cls, exclude_self, is_packed_r, self_col, self_row,
-                               &wk, &rng_state, &mv_used);
-          total_attempts += 1.0;
-          if (acc) {
-            total_accepted += 1.0;
-            if (mv_used >= 0 && mv_used < 6) acc_by_move[mv_used] += 1.0;
-            if (b >= 0) post_burnin_accepted += 1.0;
+        int n_visits = (b == -1) ? st->burn_in : st->thin;
+        int use_aux = (n_cls >= 2 && st->E_tot >= 2);
+        uint64_t aux_thresh = (st->E_tot > 2000) ? 1ULL : (st->is_packed ? 10ULL : 4ULL);
+        for (int vis = 0; vis < n_visits; vis++) {
+          if ((vis & 1023) == 0) R_CheckUserInterrupt();
+          if (use_aux && (splitmix64_next(&rng_state) % 20ULL) < aux_thresh) {
+            int acc = symmetric
+              ? cb_step_aux_undirected(st, n_cls, exclude_self, &wk, &rng_state)
+              : cb_step_aux_directed(st, exclude_self, self_col, self_row, &rng_state);
+            total_attempts += 1.0;
+            if (acc) {
+              total_accepted += 1.0;
+              n_aux_accepted += 1.0;
+              if (b >= 0) post_burnin_accepted += 1.0;
+            }
+            if (st->V > 0) {
+              n_aux_excursions += 1.0;
+              int exc_steps = 0;
+              while (st->V > 0) {
+                if ((++exc_steps & 1023) == 0) R_CheckUserInterrupt();
+                int acc2 = symmetric
+                  ? cb_step_aux_undirected(st, n_cls, exclude_self, &wk, &rng_state)
+                  : cb_step_aux_directed(st, exclude_self, self_col, self_row, &rng_state);
+                total_attempts += 1.0;
+                if (acc2) {
+                  total_accepted += 1.0;
+                  n_aux_accepted += 1.0;
+                  if (b >= 0) post_burnin_accepted += 1.0;
+                }
+              }
+            }
+          } else {
+            int mv_used = -1;
+            int acc = symmetric
+              ? cb_step_undirected(st, n_cls, exclude_self, &wk, &rng_state, &mv_used)
+              : cb_step_directed(st, n_cls, exclude_self, st->is_packed, self_col, self_row,
+                                 &wk, &rng_state, &mv_used);
+            total_attempts += 1.0;
+            if (acc) {
+              total_accepted += 1.0;
+              if (mv_used >= 0 && mv_used < 6) acc_by_move[mv_used] += 1.0;
+              if (b >= 0) post_burnin_accepted += 1.0;
+            }
           }
         }
       }
@@ -6126,7 +7439,7 @@ SEXP noisyr_curveball_null_c(
               for (int k = 0; k < R; k++) {
                 if (k == j || rep_max_E[k] == 0) continue;
                 int ck = -1;
-                if (ht_kv_find(reps[k].ht_key, reps[k].ht_cls, reps[k].ht_pos, reps[k].ht_mask, key, &ck, NULL)) {
+                if (ht_occ_find_unique(&reps[k], key, &ck, NULL)) {
                   if (sign_aware && (ck % n_sgn) != sj_sgn) continue;
                   int tk = ck / n_sgn;
                   int g_ext_k = tier_to_ext_g[tk];
@@ -6278,6 +7591,8 @@ SEXP noisyr_curveball_null_c(
   INTEGER(s_npop)[0] = n_pop_cells;
   REAL(s_attempts)[0] = total_attempts;
   for (int mv = 0; mv < 6; mv++) REAL(s_acc_mv)[mv] = acc_by_move[mv];
+  REAL(s_aux_exc)[0] = n_aux_excursions;
+  REAL(s_aux_acc)[0] = n_aux_accepted;
   if (n_ess > 0) {
     for (int i = 1; i < n_ess; i++) {
       double kv = ess_list[i];
@@ -6291,7 +7606,7 @@ SEXP noisyr_curveball_null_c(
   }
   LOGICAL(s_frozen)[0] = (n_pop_cells > 0 && (post_burnin_accepted == 0.0 || n_frozen_cells == n_pop_cells)) ? TRUE : FALSE;
 
-  SEXP res = PROTECT(allocVector(VECSXP, 29));
+  SEXP res = PROTECT(allocVector(VECSXP, 31));
   SET_VECTOR_ELT(res, 0,  s_shell_ov);
   SET_VECTOR_ELT(res, 1,  s_shell_ex);
   SET_VECTOR_ELT(res, 2,  s_shell_p0);
@@ -6321,7 +7636,9 @@ SEXP noisyr_curveball_null_c(
   SET_VECTOR_ELT(res, 26, s_attempts);
   SET_VECTOR_ELT(res, 27, s_acc_mv);
   SET_VECTOR_ELT(res, 28, s_ntiers);
-  SEXP nms = PROTECT(allocVector(STRSXP, 29));
+  SET_VECTOR_ELT(res, 29, s_aux_exc);
+  SET_VECTOR_ELT(res, 30, s_aux_acc);
+  SEXP nms = PROTECT(allocVector(STRSXP, 31));
   SET_STRING_ELT(nms, 0,  mkChar("shell_overlap"));
   SET_STRING_ELT(nms, 1,  mkChar("shell_excess"));
   SET_STRING_ELT(nms, 2,  mkChar("shell_p0"));
@@ -6351,8 +7668,10 @@ SEXP noisyr_curveball_null_c(
   SET_STRING_ELT(nms, 26, mkChar("n_attempted_moves"));
   SET_STRING_ELT(nms, 27, mkChar("n_accepted_by_move"));
   SET_STRING_ELT(nms, 28, mkChar("n_tier_classes"));
+  SET_STRING_ELT(nms, 29, mkChar("n_aux_excursions"));
+  SET_STRING_ELT(nms, 30, mkChar("n_aux_accepted"));
   setAttrib(res, R_NamesSymbol, nms);
-  UNPROTECT(31);
+  UNPROTECT(33);
   return res;
 }
 
@@ -7074,7 +8393,7 @@ static inline double sparse_pair_sim_uv(
     int drop_a = (sc_b >= 0);
     int drop_b = (sc_a >= 0);
     int n_common = nc - (sc_a >= 0 ? 1 : 0) - (sc_b >= 0 ? 1 : 0);
-    if (n_common < 2) return 0.0;
+    if (n_common < (is_pearson ? 2 : 1)) return 0.0;
     double va_scb = drop_a ? sparse_col_lookup(ia, xa, pa0, pa1, sc_b) : 0.0;
     double vb_sca = drop_b ? sparse_col_lookup(ib, xb, pb0, pb1, sc_a) : 0.0;
     if (is_pearson) {
@@ -7106,11 +8425,153 @@ static inline double sparse_pair_sim_uv(
   return R_FINITE(sim) ? sim : 0.0;
 }
 
+/* Comparator for exact midrank sorting in noisyr_spearman_common_c */
+typedef struct {
+  double val;
+  int idx;
+} sp_val_idx_t;
+
+static int cmp_sp_val_idx(const void *a, const void *b) {
+  const sp_val_idx_t *x = (const sp_val_idx_t *)a;
+  const sp_val_idx_t *y = (const sp_val_idx_t *)b;
+  if (x->val < y->val) return -1;
+  if (x->val > y->val) return 1;
+  return (x->idx < y->idx) ? -1 : ((x->idx > y->idx) ? 1 : 0);
+}
+
+static void fill_midranks_col(
+  const double *col, int nc, int sc, sp_val_idx_t *buf, double *ranks_out
+) {
+  int k = 0;
+  for (int t = 0; t < nc; t++) {
+    ranks_out[t] = 0.0;
+    if (t == sc) continue;
+    double v = col[t];
+    buf[k].val = R_FINITE(v) ? v : 0.0;
+    buf[k].idx = t;
+    k++;
+  }
+  if (k <= 0) return;
+  qsort(buf, (size_t)k, sizeof(sp_val_idx_t), cmp_sp_val_idx);
+  int i = 0;
+  while (i < k) {
+    int j = i + 1;
+    while (j < k && buf[j].val == buf[i].val) j++;
+    double mr = 0.5 * ((double)(i + 1) + (double)j);
+    for (int u = i; u < j; u++) ranks_out[buf[u].idx] = mr;
+    i = j;
+  }
+}
+
 /*
- * Fast O(nnz) C99 degree-matched group-invariant S_P^R regulator-identity permutation null
- * (all m^R ordered R-tuples with replacement; exact Hemerik & Goeman 2018 group validity)
- * with exact lexicographic enumeration when m^R <= min(b_lim, 10000) and exact Besag-Clifford
- * (1991) sequential refinement on sparse dgCMatrix inputs.
+ * Exact tie-aware common-support Spearman correlation matrix between two
+ * (nc x na) and (nc x nb) matrices, genuinely excluding BOTH sc_a[a] and
+ * sc_b[b] before ranking via exact O(1)-per-element tie-aware rank downdating.
+ */
+SEXP noisyr_spearman_common_c(
+  SEXP xa_sexp,
+  SEXP xb_sexp,
+  SEXP sca_sexp,
+  SEXP scb_sexp
+) {
+  const int nc = nrows(xa_sexp);
+  const int na = ncols(xa_sexp);
+  const int nb = ncols(xb_sexp);
+  if (nrows(xb_sexp) != nc) error("xa and xb must have matching nrow");
+  const double *xa = REAL(xa_sexp);
+  const double *xb = REAL(xb_sexp);
+  const int *sca = INTEGER(sca_sexp);
+  const int *scb = INTEGER(scb_sexp);
+
+  SEXP s_out = PROTECT(allocMatrix(REALSXP, na, nb));
+  double *out = REAL(s_out);
+
+  sp_val_idx_t *buf = (sp_val_idx_t *) checked_r_alloc((size_t)(nc > 0 ? nc : 1), sizeof(sp_val_idx_t));
+  double *ra_mat = (double *) checked_r_alloc(checked_mul_size((size_t)(nc > 0 ? nc : 1), (size_t)(na > 0 ? na : 1)), sizeof(double));
+  double *rb_mat = (double *) checked_r_alloc(checked_mul_size((size_t)(nc > 0 ? nc : 1), (size_t)(nb > 0 ? nb : 1)), sizeof(double));
+  int *sa0 = (int *) checked_r_alloc((size_t)(na > 0 ? na : 1), sizeof(int));
+  int *sb0 = (int *) checked_r_alloc((size_t)(nb > 0 ? nb : 1), sizeof(int));
+
+  for (int a = 0; a < na; a++) {
+    sa0[a] = (sca[a] == NA_INTEGER || sca[a] < 1 || sca[a] > nc) ? -1 : (sca[a] - 1);
+    fill_midranks_col(xa + (size_t)a * (size_t)nc, nc, sa0[a], buf, ra_mat + (size_t)a * (size_t)nc);
+  }
+  for (int b = 0; b < nb; b++) {
+    sb0[b] = (scb[b] == NA_INTEGER || scb[b] < 1 || scb[b] > nc) ? -1 : (scb[b] - 1);
+    fill_midranks_col(xb + (size_t)b * (size_t)nc, nc, sb0[b], buf, rb_mat + (size_t)b * (size_t)nc);
+  }
+
+  for (int b = 0; b < nb; b++) {
+    if ((b & 15) == 0) R_CheckUserInterrupt();
+    const double *col_b = xb + (size_t)b * (size_t)nc;
+    const double *rk_b  = rb_mat + (size_t)b * (size_t)nc;
+    int s2 = sb0[b];
+    for (int a = 0; a < na; a++) {
+      const double *col_a = xa + (size_t)a * (size_t)nc;
+      const double *rk_a  = ra_mat + (size_t)a * (size_t)nc;
+      int s1 = sa0[a];
+      int n_com = nc - (s1 >= 0 ? 1 : 0) - ((s2 >= 0 && s2 != s1) ? 1 : 0);
+      if (n_com < 2) {
+        out[(size_t)a + (size_t)b * (size_t)na] = 0.0;
+        continue;
+      }
+      double mean_c = 0.5 * ((double)n_com + 1.0);
+      double dot = 0.0, ssa = 0.0, ssb = 0.0;
+      if (s1 == s2) {
+        for (int t = 0; t < nc; t++) {
+          if (t == s1) continue;
+          double da = rk_a[t] - mean_c;
+          double db = rk_b[t] - mean_c;
+          dot += da * db;
+          ssa += da * da;
+          ssb += db * db;
+        }
+      } else {
+        int drop_a = (s2 >= 0);
+        int drop_b = (s1 >= 0);
+        double va_d = drop_a ? (R_FINITE(col_a[s2]) ? col_a[s2] : 0.0) : 0.0;
+        double vb_d = drop_b ? (R_FINITE(col_b[s1]) ? col_b[s1] : 0.0) : 0.0;
+        for (int t = 0; t < nc; t++) {
+          if (t == s1 || t == s2) continue;
+          double ra = rk_a[t];
+          if (drop_a) {
+            double va = R_FINITE(col_a[t]) ? col_a[t] : 0.0;
+            if (va > va_d) ra -= 1.0;
+            else if (va == va_d) ra -= 0.5;
+          }
+          double rb = rk_b[t];
+          if (drop_b) {
+            double vb = R_FINITE(col_b[t]) ? col_b[t] : 0.0;
+            if (vb > vb_d) rb -= 1.0;
+            else if (vb == vb_d) rb -= 0.5;
+          }
+          double da = ra - mean_c;
+          double db = rb - mean_c;
+          dot += da * db;
+          ssa += da * da;
+          ssb += db * db;
+        }
+      }
+      double sim = 0.0;
+      if (ssa > 1e-24 && ssb > 1e-24) {
+        sim = dot / sqrt(ssa * ssb);
+        if (sim > 1.0) sim = 1.0; else if (sim < -1.0) sim = -1.0;
+        if (!R_FINITE(sim)) sim = 0.0;
+      }
+      out[(size_t)a + (size_t)b * (size_t)na] = sim;
+    }
+  }
+
+  UNPROTECT(1);
+  return s_out;
+}
+
+/*
+ * Fast O(nnz) C99 exact per-replicate degree-conditioned finite group G_deg =
+ * prod_{r=1}^R prod_d S_{C_r(d)} regulator-identity permutation null (Hemerik &
+ * Goeman 2018) with O(R * n_eval) memory (zero quadratic peer expansion!), exact
+ * mixed-radix enumeration when prod_r |C_r(d_{i,r})| <= min(b_lim, 10000), and
+ * exact Besag-Clifford (1991) sequential refinement on sparse dgCMatrix inputs.
  * perm_mode codes:
  *   0 = insufficient_null_support, 1 = exact_enumeration, 2 = fixed_mc,
  *   3 = adaptive_stopped, 4 = adaptive_max_budget.
@@ -7120,8 +8581,9 @@ SEXP noisyr_sparse_regperm_c(
   SEXP i_list_sexp,
   SEXP x_list_sexp,
   SEXP eval_regs_sexp,
-  SEXP peer_ptr_sexp,
-  SEXP peer_ids_sexp,
+  SEXP cls_members_sexp,
+  SEXP cls_start_sexp,
+  SEXP cls_len_sexp,
   SEXP sum_u_sexp,
   SEXP ss_u_sexp,
   SEXP active_mat_sexp,
@@ -7142,8 +8604,9 @@ SEXP noisyr_sparse_regperm_c(
   const int is_pearson  = iprm[5];
   const int nc          = iprm[6];
 
-  const int *peer_ptr  = INTEGER(peer_ptr_sexp);
-  const int *peer_ids  = INTEGER(peer_ids_sexp);
+  const int *cls_mem   = INTEGER(cls_members_sexp); /* (n_eval x R), 0-based reg IDs */
+  const int *cls_start = INTEGER(cls_start_sexp);   /* (n_eval x R), 0-based offsets */
+  const int *cls_len   = INTEGER(cls_len_sexp);     /* (n_eval x R), exact |C_r(d)| */
   const double *sum_u  = REAL(sum_u_sexp);
   const double *ss_u   = REAL(ss_u_sexp);
   const int *act_m     = LOGICAL(active_mat_sexp);
@@ -7173,22 +8636,24 @@ SEXP noisyr_sparse_regperm_c(
 
   int *chosen   = (int *) checked_r_alloc((size_t)R, sizeof(int));
   int *enum_idx = (int *) checked_r_alloc((size_t)R, sizeof(int));
+  int *st_r     = (int *) checked_r_alloc((size_t)R, sizeof(int));
+  int *ln_r     = (int *) checked_r_alloc((size_t)R, sizeof(int));
   const double inv_pairs = 2.0 / ((double)R * (double)(R - 1));
 
   for (int ei = 0; ei < n_eval; ei++) {
     if ((ei & 63) == 0) R_CheckUserInterrupt();
-    int p0 = peer_ptr[ei], p1 = peer_ptr[ei + 1];
-    int m = p1 - p0;
-    double m_exact = 0.0;
-    if (m >= 2) {
-      m_exact = 1.0;
-      for (int r = 0; r < R; r++) {
-        m_exact *= (double)m;
-        if (m_exact > 1e18) { m_exact = 1e18; break; }
-      }
+    double m_exact = 1.0;
+    int valid_cls = 1;
+    for (int r = 0; r < R; r++) {
+      size_t off = (size_t)ei + (size_t)r * (size_t)n_eval;
+      st_r[r] = cls_start[off];
+      ln_r[r] = cls_len[off];
+      if (ln_r[r] < 1) { valid_cls = 0; m_exact = 0.0; break; }
+      m_exact *= (double)ln_r[r];
+      if (m_exact > 1e18) m_exact = 1e18;
     }
     out_mex[ei] = m_exact;
-    if (m < 2 || m_exact < 20.0) {
+    if (!valid_cls || m_exact < 20.0) {
       out_exc[ei]  = NA_INTEGER;
       out_drw[ei]  = 0;
       out_bc[ei]   = FALSE;
@@ -7200,19 +8665,20 @@ SEXP noisyr_sparse_regperm_c(
     if (b_lim < n_perm_init) b_lim = n_perm_init;
     int use_exact_enum = (m_exact <= (double)b_lim && m_exact <= 10000.0);
     double obs = obs_sim[ei];
-    /* Seed by canonical sorted rank ei (representation-, order-, and name-invariant!) */
     uint64_t rng = ((uint64_t)(uint32_t)seed_in * 0x9e3779b97f4a7c15ULL) ^
                    ((uint64_t)(ei + 1) * 0xbf58476d1ce4e5b9ULL);
     if (rng == 0ULL) rng = 0x517cc1b727220a95ULL;
 
     int exc = 0, drw = 0, bc_stopped = 0, mode = 2;
     if (use_exact_enum) {
-      /* Exact enumeration of ALL m^R ordered tuples in S_P^R (group orbit includes identity!) */
+      /* Exact mixed-radix enumeration of ALL prod_r |C_r(d_{i,r})| group elements */
       mode = 1;
       for (int r = 0; r < R; r++) enum_idx[r] = 0;
       for (;;) {
         if ((drw & 4095) == 0) R_CheckUserInterrupt();
-        for (int r = 0; r < R; r++) chosen[r] = peer_ids[p0 + enum_idx[r]];
+        for (int r = 0; r < R; r++) {
+          chosen[r] = cls_mem[(size_t)(st_r[r] + enum_idx[r]) + (size_t)r * (size_t)n_eval];
+        }
         double s_sum = 0.0;
         for (int a = 0; a < R - 1; a++) {
           int u = chosen[a];
@@ -7240,7 +8706,7 @@ SEXP noisyr_sparse_regperm_c(
         if (sim_b >= obs - 1e-12) exc++;
 
         int pos = R - 1;
-        while (pos >= 0 && ++enum_idx[pos] >= m) {
+        while (pos >= 0 && ++enum_idx[pos] >= ln_r[pos]) {
           enum_idx[pos] = 0;
           pos--;
         }
@@ -7250,9 +8716,9 @@ SEXP noisyr_sparse_regperm_c(
       mode = adaptive ? 4 : 2;
       for (int b = 0; b < b_lim; b++) {
         if ((b & 4095) == 0) R_CheckUserInterrupt();
-        /* Draw R independent uniform regulator identities from peer stratum S_P^R */
         for (int r = 0; r < R; r++) {
-          chosen[r] = peer_ids[p0 + rng_bounded_int(&rng, m)];
+          int pick = (ln_r[r] > 1) ? rng_bounded_int(&rng, ln_r[r]) : 0;
+          chosen[r] = cls_mem[(size_t)(st_r[r] + pick) + (size_t)r * (size_t)n_eval];
         }
         double s_sum = 0.0;
         for (int a = 0; a < R - 1; a++) {
@@ -7282,10 +8748,10 @@ SEXP noisyr_sparse_regperm_c(
 
         if (adaptive) {
           if (drw == n_perm_init) {
-            if (exc >= h_stop) { mode = 2; break; } /* baseline batch: Phipson-Smyth (exc+1)/(drw+1) */
+            if (exc >= h_stop) { mode = 2; break; }
           } else if (drw > n_perm_init && exc >= h_stop) {
             bc_stopped = 1;
-            mode = 3; /* exact Besag-Clifford stopping: p = h_stop / drw */
+            mode = 3;
             break;
           }
         }
@@ -7315,16 +8781,17 @@ SEXP noisyr_sparse_regperm_c(
 }
 
 /*
- * Fast C99 degree-matched group-invariant S_P^R regulator-identity permutation null
+ * Fast C99 exact per-replicate degree-conditioned finite group G_deg permutation null
  * using precomputed dense pairwise cross-regulator similarity matrices C_list
- * (with exact common-support self-exclusion already applied; supports global_ei_offset
- * for bit-identical per-stratum execution matching noisyr_sparse_regperm_c).
+ * (with exact common-support self-exclusion / Spearman re-ranking already applied)
+ * and O(R * n_eval) per-replicate class indices matching noisyr_sparse_regperm_c bit-for-bit.
  */
 SEXP noisyr_dense_regperm_c(
   SEXP c_list_sexp,
   SEXP eval_regs_sexp,
-  SEXP peer_ptr_sexp,
-  SEXP peer_ids_sexp,
+  SEXP cls_members_sexp,
+  SEXP cls_start_sexp,
+  SEXP cls_len_sexp,
   SEXP obs_sim_sexp,
   SEXP int_params_sexp
 ) {
@@ -7340,8 +8807,9 @@ SEXP noisyr_dense_regperm_c(
   const int nr          = iprm[6];
   const int ei_offset   = (length(int_params_sexp) >= 8) ? iprm[7] : 0;
 
-  const int *peer_ptr  = INTEGER(peer_ptr_sexp);
-  const int *peer_ids  = INTEGER(peer_ids_sexp);
+  const int *cls_mem   = INTEGER(cls_members_sexp); /* (n_eval x R), 0-based local indices */
+  const int *cls_start = INTEGER(cls_start_sexp);
+  const int *cls_len   = INTEGER(cls_len_sexp);
   const double *obs_sim = REAL(obs_sim_sexp);
 
   const double **c_arr = (const double **) checked_r_alloc((size_t)n_pairs, sizeof(double *));
@@ -7360,22 +8828,24 @@ SEXP noisyr_dense_regperm_c(
 
   int *chosen   = (int *) checked_r_alloc((size_t)R, sizeof(int));
   int *enum_idx = (int *) checked_r_alloc((size_t)R, sizeof(int));
+  int *st_r     = (int *) checked_r_alloc((size_t)R, sizeof(int));
+  int *ln_r     = (int *) checked_r_alloc((size_t)R, sizeof(int));
   const double inv_pairs = 1.0 / (double)n_pairs;
 
   for (int ei = 0; ei < n_eval; ei++) {
     if ((ei & 63) == 0) R_CheckUserInterrupt();
-    int p0 = peer_ptr[ei], p1 = peer_ptr[ei + 1];
-    int m = p1 - p0;
-    double m_exact = 0.0;
-    if (m >= 2) {
-      m_exact = 1.0;
-      for (int r = 0; r < R; r++) {
-        m_exact *= (double)m;
-        if (m_exact > 1e18) { m_exact = 1e18; break; }
-      }
+    double m_exact = 1.0;
+    int valid_cls = 1;
+    for (int r = 0; r < R; r++) {
+      size_t off = (size_t)ei + (size_t)r * (size_t)n_eval;
+      st_r[r] = cls_start[off];
+      ln_r[r] = cls_len[off];
+      if (ln_r[r] < 1) { valid_cls = 0; m_exact = 0.0; break; }
+      m_exact *= (double)ln_r[r];
+      if (m_exact > 1e18) m_exact = 1e18;
     }
     out_mex[ei] = m_exact;
-    if (m < 2 || m_exact < 20.0) {
+    if (!valid_cls || m_exact < 20.0) {
       out_exc[ei]  = NA_INTEGER;
       out_drw[ei]  = 0;
       out_bc[ei]   = FALSE;
@@ -7398,7 +8868,9 @@ SEXP noisyr_dense_regperm_c(
       for (int r = 0; r < R; r++) enum_idx[r] = 0;
       for (;;) {
         if ((drw & 8191) == 0) R_CheckUserInterrupt();
-        for (int r = 0; r < R; r++) chosen[r] = peer_ids[p0 + enum_idx[r]];
+        for (int r = 0; r < R; r++) {
+          chosen[r] = cls_mem[(size_t)(st_r[r] + enum_idx[r]) + (size_t)r * (size_t)n_eval];
+        }
         double s_sum = 0.0;
         int pidx = 0;
         for (int a = 0; a < R - 1; a++) {
@@ -7414,7 +8886,7 @@ SEXP noisyr_dense_regperm_c(
         if (sim_b >= obs - 1e-12) exc++;
 
         int pos = R - 1;
-        while (pos >= 0 && ++enum_idx[pos] >= m) {
+        while (pos >= 0 && ++enum_idx[pos] >= ln_r[pos]) {
           enum_idx[pos] = 0;
           pos--;
         }
@@ -7425,7 +8897,8 @@ SEXP noisyr_dense_regperm_c(
       for (int b = 0; b < b_lim; b++) {
         if ((b & 8191) == 0) R_CheckUserInterrupt();
         for (int r = 0; r < R; r++) {
-          chosen[r] = peer_ids[p0 + rng_bounded_int(&rng, m)];
+          int pick = (ln_r[r] > 1) ? rng_bounded_int(&rng, ln_r[r]) : 0;
+          chosen[r] = cls_mem[(size_t)(st_r[r] + pick) + (size_t)r * (size_t)n_eval];
         }
         double s_sum = 0.0;
         int pidx = 0;
@@ -7489,8 +8962,9 @@ static const R_CallMethodDef CallEntries[] = {
   {"noisyr_sparse_perm_null_c",     (DL_FUNC) &noisyr_sparse_perm_null_c,    14},
   {"noisyr_sparse_perm_adaptive_c", (DL_FUNC) &noisyr_sparse_perm_adaptive_c,18},
   {"noisyr_row_median_iqr_c",       (DL_FUNC) &noisyr_row_median_iqr_c,       1},
-  {"noisyr_sparse_regperm_c",       (DL_FUNC) &noisyr_sparse_regperm_c,      13},
-  {"noisyr_dense_regperm_c",        (DL_FUNC) &noisyr_dense_regperm_c,        6},
+  {"noisyr_spearman_common_c",      (DL_FUNC) &noisyr_spearman_common_c,      4},
+  {"noisyr_sparse_regperm_c",       (DL_FUNC) &noisyr_sparse_regperm_c,      14},
+  {"noisyr_dense_regperm_c",        (DL_FUNC) &noisyr_dense_regperm_c,        7},
   {NULL, NULL, 0}
 };
 

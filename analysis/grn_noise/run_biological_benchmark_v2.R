@@ -13,7 +13,7 @@
 #        (order-invariant conflict-aggregated signs).
 #      - Matched-K comparisons for EVERY distinct noisyR selector budget K (separating sparsity-cutoff
 #        selection from ranking gains).
-#      - Regulator-level QC (calculate_regulator_reproducibility) with Wave 8 S_P^R group null.
+#      - Regulator-level QC (calculate_regulator_reproducibility) with Wave 9 exact per-replicate degree-group null.
 #   2. Real human scRNA-seq (10x Genomics PBMC 3k, single donor) + CollecTRI:
 #      - End-to-end counts denoising (pseudobulk_hierarchy with true single-donor provenance + technical
 #        split batches, noisyr_counts, as_noisyr_sce, export_noisyr_anndata) with canonical marker sanity check.
@@ -297,17 +297,19 @@ load_collectri <- function(path) {
   out
 }
 
-# Extract exact log global p-value preserving underflow below 2.2e-308
+# Extract exact centralized log global p-value preserving underflow below 2.2e-308
 extract_log_global_p <- function(res) {
+  if (!is.null(res$log.global.p.value) && !is.na(res$log.global.p.value)) {
+    return(res$log.global.p.value)
+  }
   gp <- res$global.p.value
   if (is.finite(gp) && gp > 0) return(log(gp))
-  lcp <- res$curves$log_cum_p
-  if (!is.null(lcp)) {
-    fin <- lcp[is.finite(lcp)]
-    if (length(fin) > 0L) {
-      # Bonferroni-adjusted upper bound in log space matches exact calibration global.p.value
-      return(min(0, min(fin) + log(length(fin))))
-    }
+  all_lp <- c(
+    if (!is.null(res$curves$log_shell_p)) res$curves$log_shell_p[!is.na(res$curves$log_shell_p)] else numeric(0),
+    if (!is.null(res$curves$log_cum_p)) res$curves$log_cum_p[!is.na(res$curves$log_cum_p)] else numeric(0)
+  )
+  if (length(all_lp) > 0L) {
+    return(min(0, min(all_lp) + log(length(all_lp))))
   }
   NA_real_
 }

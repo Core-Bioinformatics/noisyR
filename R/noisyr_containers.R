@@ -227,7 +227,12 @@ pseudobulk_aggregate <- function(
   if (base::length(s.vec) != n.cells) {
     base::stop("sample.id length (", base::length(s.vec), ") must match ncol(x) (", n.cells, ")")
   }
-  min.cells <- base::max(1L, base::as.integer(min.cells))
+  mc.num <- base::suppressWarnings(base::as.double(min.cells))
+  if (base::length(mc.num) != 1L || !base::is.finite(mc.num) || mc.num < 1 ||
+      base::abs(mc.num - base::round(mc.num)) > 1e-8) {
+    base::stop("min.cells must be a single finite integer >= 1")
+  }
+  min.cells <- base::as.integer(base::round(mc.num))
 
   agg_one <- function(sub.mat, sub.s) {
     ok <- !base::is.na(sub.s)
@@ -417,12 +422,17 @@ pseudobulk_hierarchy <- function(
   if (!base::is.null(b.vec) && base::length(b.vec) != n.cells) {
     base::stop("batch length (", base::length(b.vec), ") must match ncol(x) (", n.cells, ")")
   }
-  min.cells <- base::max(1L, base::as.integer(min.cells))
+  mc.num <- base::suppressWarnings(base::as.double(min.cells))
+  if (base::length(mc.num) != 1L || !base::is.finite(mc.num) || mc.num < 1 ||
+      base::abs(mc.num - base::round(mc.num)) > 1e-8) {
+    base::stop("min.cells must be a single finite integer >= 1")
+  }
+  min.cells <- base::as.integer(base::round(mc.num))
 
-  ok <- !base::is.na(d.vec) & base::nzchar(base::as.character(d.vec))
-  if (!base::is.null(c.vec)) ok <- ok & !base::is.na(c.vec) & base::nzchar(base::as.character(c.vec))
-  if (!base::is.null(ct.vec)) ok <- ok & !base::is.na(ct.vec) & base::nzchar(base::as.character(ct.vec))
-  if (!base::is.null(b.vec)) ok <- ok & !base::is.na(b.vec) & base::nzchar(base::as.character(b.vec))
+  ok <- !base::is.na(d.vec) & base::nzchar(base::trimws(base::as.character(d.vec)))
+  if (!base::is.null(c.vec)) ok <- ok & !base::is.na(c.vec) & base::nzchar(base::trimws(base::as.character(c.vec)))
+  if (!base::is.null(ct.vec)) ok <- ok & !base::is.na(ct.vec) & base::nzchar(base::trimws(base::as.character(ct.vec)))
+  if (!base::is.null(b.vec)) ok <- ok & !base::is.na(b.vec) & base::nzchar(base::trimws(base::as.character(b.vec)))
   n.cells.drop.meta <- base::as.integer(base::sum(!ok))
   if (!base::any(ok)) {
     base::stop("No cells have complete non-NA donor/hierarchy metadata")

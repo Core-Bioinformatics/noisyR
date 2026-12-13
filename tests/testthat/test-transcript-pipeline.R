@@ -529,3 +529,75 @@ test_that("Wave 7A BAM nested paths, stale alternate .bai cleanup, mixed BAM col
   expect_identical(readLines(alt_bai_file), "sentinel_alt_bai")
   expect_false(file.exists(alt_file_bam1))
 })
+
+test_that("Wave 9 BAM two-phase atomic transaction preserves existing outputs on staging failure and dangling symlinks", {
+  skip_if_not_installed("Rsamtools")
+  ex <- system.file("extdata", "ex1.bam", package = "Rsamtools", mustWork = TRUE)
+  td <- tempfile("noisyr_bam_w9_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  bam_ok <- file.path(td, "ok.bam")
+  bam_bad <- file.path(td, "bad.bam")
+  file.copy(ex, bam_ok)
+  file.copy(paste0(ex, ".bai"), paste0(bam_ok, ".bai"))
+  writeLines("NOT_A_VALID_BAM", bam_bad)
+
+  genes_t <- data.frame(gene_id = c("g1", "g2"), seqid = c("seq1", "seq2"),
+                        start = c(1L, 100L), end = c(500L, 900L))
+  expr_m <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(bam_ok, bam_bad)))
+
+  # 1. Existing destination BAM + .bam.bai + alt .bai MUST survive staging failure under overwrite = TRUE
+  out1 <- file.path(td, "keep1.bam")
+  out2 <- file.path(td, "keep2.bam")
+  writeLines("SENTINEL_OUT1_BAM", out1)
+  writeLines("SENTINEL_OUT1_BAI", paste0(out1, ".bai"))
+  writeLines("SENTINEL_OUT1_ALT", sub("\\.bam$", ".bai", out1))
+  writeLines("SENTINEL_OUT2_BAM", out2)
+  writeLines("SENTINEL_OUT2_BAI", paste0(out2, ".bai"))
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_ok, bam_bad), genes_t, expr_m, noise.thresholds = c(0, 0),
+      destination.files = c(out1, out2), mapq.unique = 99,
+      make.index = TRUE, overwrite = TRUE
+    ))
+  )
+  expect_identical(readLines(out1), "SENTINEL_OUT1_BAM")
+  expect_identical(readLines(paste0(out1, ".bai")), "SENTINEL_OUT1_BAI")
+  expect_identical(readLines(sub("\\.bam$", ".bai", out1)), "SENTINEL_OUT1_ALT")
+  expect_identical(readLines(out2), "SENTINEL_OUT2_BAM")
+  expect_identical(readLines(paste0(out2, ".bai")), "SENTINEL_OUT2_BAI")
+
+  # 2. Dangling destination symlink blocked under overwrite = FALSE
+  bam_ok2 <- file.path(td, "ok2.bam")
+  file.copy(ex, bam_ok2)
+  file.copy(paste0(ex, ".bai"), paste0(bam_ok2, ".bai"))
+  expr_ok <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(bam_ok, bam_ok2)))
+  dl_bam <- file.path(td, "dangling.bam")
+  ok_sym <- tryCatch(file.symlink(file.path(td, "nonexistent_target.bam"), dl_bam), error = function(e) FALSE)
+  if (isTRUE(ok_sym)) {
+    expect_error(
+      suppressMessages(remove_noise_from_bams(
+        c(bam_ok, bam_ok2), genes_t, expr_ok, noise.thresholds = c(0, 0),
+        destination.files = c(dl_bam, file.path(td, "dl2.bam")),
+        mapq.unique = 99, overwrite = FALSE
+      )),
+      "already exist|overwrite"
+    )
+    expect_true(nzchar(Sys.readlink(dl_bam)))
+  }
+
+  # 3. Input BAM with <stem>.bai (instead of .bam.bai) works with make.index = FALSE
+  stem_bam <- file.path(td, "stem_in.bam")
+  file.copy(ex, stem_bam)
+  file.copy(paste0(ex, ".bai"), sub("\\.bam$", ".bai", stem_bam))
+  expr_st <- matrix(c(127, 223, 127, 223), 2, dimnames = list(genes_t$gene_id, c(bam_ok, stem_bam)))
+  out_st1 <- file.path(td, "st_out1.bam")
+  out_st2 <- file.path(td, "st_out2.bam")
+  res_st <- suppressMessages(remove_noise_from_bams(
+    c(bam_ok, stem_bam), genes_t, expr_st, noise.thresholds = c(0, 0),
+    destination.files = c(out_st1, out_st2), mapq.unique = 99,
+    make.index = FALSE, overwrite = TRUE
+  ))
+  expect_true(all(file.exists(c(out_st1, out_st2))))
+})

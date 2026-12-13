@@ -762,4 +762,12 @@ test_that("Wave 7B pseudobulk_hierarchy preserves donor/condition/cell-type meta
   expect_identical(h_unrep$replication_level, "unreplicated_strata")
   expect_equal(h_unrep$n_strata_replicated, 0L)
   expect_equal(h_unrep$n_strata_total, 3L)
+
+  # Wave 9: strict integer min.cells & whitespace-only metadata trimming
+  m_w9 <- matrix(1, 3, 20, dimnames = list(paste0("G", 1:3), paste0("C", 1:20)))
+  expect_error(pseudobulk_aggregate(m_w9, sample.id = rep(c("D1", "D2"), each = 10), min.cells = 2.9), "integer")
+  expect_error(pseudobulk_hierarchy(m_w9, donor.id = rep(c("D1", "D2"), each = 10), min.cells = 2.9), "integer")
+  h_ws <- pseudobulk_hierarchy(m_w9, donor.id = c(rep("D1", 10), rep("D2", 8), "   ", "\t"), min.cells = 3L)
+  expect_equal(h_ws$n_cells_dropped_metadata, 2L)
+  expect_equal(h_ws$n_donors, 2L)
 })

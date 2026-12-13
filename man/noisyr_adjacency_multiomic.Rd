@@ -36,9 +36,12 @@ after a TF or target gene) is never silently dropped, attach
 \code{entity_types} metadata, and use bijective length-prefixed keys
 (\code{.encode_edge_keys()}) for the triplet path layer. Strictly validates
 numeric/factor score columns (parsing factor labels rather than integer level
-codes) and reports exact edge-level weight provenance (\code{"explicit"},
-\code{"mixed"}, \code{"inherited_from_weight"}, or \code{"absent"}) in
-\code{weight_provenance} and \code{score_provenance_counts} alongside
+codes) and reports exact layer-level and per-edge weight provenance
+(\code{"explicit"}, \code{"mixed"}, \code{"inherited_from_weight"}, or
+\code{"absent"}) in \code{weight_provenance}, \code{score_provenance_counts},
+and per-edge \code{n_explicit_reps}, \code{n_inherited_reps}, and
+\code{score_provenance} columns attached to \code{tf_region} and
+\code{region_gene} \code{edges$edge.table} and \code{selected.edges} alongside
 per-replicate \code{modality_availability}.
 }
 \seealso{

@@ -82,7 +82,11 @@
 # Helper: safely sort & index a BAM without clobbering existing .sorted.bam files
 .ensure_bam_index <- function(bam.path, make.index = FALSE) {
   bam.index <- base::paste0(bam.path, ".bai")
-  if (base::file.exists(bam.index)) return(bam.path)
+  alt.index <- base::sub("\\.bam$", ".bai", bam.path, ignore.case = TRUE)
+  if (base::file.exists(bam.index) ||
+      (!base::identical(alt.index, bam.path) && base::file.exists(alt.index))) {
+    return(bam.path)
+  }
   if (!base::isTRUE(make.index)) {
     base::stop("BAM index not found for '", bam.path, "'. Set make.index = TRUE to generate one.")
   }
@@ -257,17 +261,20 @@ remove_noise_from_bams <- function(
       base::paste(colliding, collapse = ", ")
     )
   }
+  path_occupied <- function(paths) {
+    rl <- base::Sys.readlink(paths)
+    is.lnk <- !base::is.na(rl) & base::nzchar(rl)
+    base::file.exists(paths) | base::dir.exists(paths) | is.lnk
+  }
   if (!base::isTRUE(overwrite)) {
-    existing <- out.canon[base::file.exists(out.canon)]
+    existing <- out.canon[path_occupied(out.canon) | path_occupied(destination.files)]
     if (base::length(existing) > 0L) {
       base::stop(
         "destination.files already exist (set overwrite = TRUE to replace): ",
-        base::paste(existing, collapse = ", ")
+        base::paste(base::unique(existing), collapse = ", ")
       )
     }
-    rl.bai <- base::Sys.readlink(out.all.bai.check)
-    is.bai.link <- !base::is.na(rl.bai) & base::nzchar(rl.bai)
-    existing.bai <- out.all.bai.check[base::file.exists(out.all.bai.check) | is.bai.link]
+    existing.bai <- out.all.bai.check[path_occupied(out.all.bai.check)]
     if (base::length(existing.bai) > 0L) {
       base::stop(
         "destination BAM index sidecar(s) already exist (set overwrite = TRUE to replace): ",
@@ -361,10 +368,12 @@ remove_noise_from_bams <- function(
     }
   ))
 
-  # Atomic staging & rollback-protected publication per BAM (fixes T1 completely)
+  # Two-phase atomic transaction across ALL BAMs (fixes P0.1 / T1 completely!):
+  #   Phase 1: Stage every filtered BAM (+ index) into unique temp files without touching ANY existing output.
+  #   Phase 2: Back up and publish all staged BAMs under explicit per-path ownership tracking; any error
+  #            unlinks ONLY files published by this transaction and verifies restoration of every backup.
   publish_file <- function(src, dst) {
     if (base::isTRUE(base::file.rename(src, dst))) return(TRUE)
-    # Cross-device fallback: copy to sibling temp next to dst first, then atomic rename
     sib <- base::tempfile(pattern = ".noisyr_pub_", tmpdir = base::dirname(dst))
     on.exit(if (base::file.exists(sib)) base::unlink(sib), add = TRUE)
     if (!base::isTRUE(base::file.copy(src, sib, overwrite = TRUE))) return(FALSE)
@@ -373,14 +382,25 @@ remove_noise_from_bams <- function(
     TRUE
   }
 
-  filter_one <- function(j) {
-    base::message("  denoising BAM file ", j, " of ", base::length(bams))
+  n.bams <- base::length(bams)
+  stage.records <- base::vector("list", n.bams)
+  stage.cleanup <- function() {
+    for (rec in stage.records) {
+      if (base::is.list(rec)) {
+        if (!base::is.null(rec$stage) && base::file.exists(rec$stage)) base::unlink(rec$stage)
+        if (!base::is.null(rec$stage.bai) && base::file.exists(rec$stage.bai)) base::unlink(rec$stage.bai)
+      }
+    }
+  }
+  base::on.exit(stage.cleanup(), add = TRUE)
+
+  stage_one <- function(j) {
+    base::message("  denoising BAM file ", j, " of ", n.bams)
     dest.raw <- out.canon[j]
     dest.dir <- base::dirname(dest.raw)
     if (!base::dir.exists(dest.dir)) {
       base::dir.create(dest.dir, recursive = TRUE, showWarnings = FALSE)
     }
-    # Re-resolve AFTER parent creation so symlinks/aliases are verified immediately before staging & publishing
     real.dir <- base::normalizePath(dest.dir, winslash = "/", mustWork = TRUE)
     dest <- base::file.path(real.dir, base::basename(dest.raw))
     dest.bai <- base::paste0(dest, ".bai")
@@ -393,40 +413,25 @@ remove_noise_from_bams <- function(
       base::stop("Resolved destination path collides with protected input BAM/index: ", dest)
     }
     if (!base::isTRUE(overwrite)) {
-      if (base::file.exists(dest)) {
+      if (path_occupied(dest)) {
         base::stop("Destination BAM already exists (overwrite = FALSE): ", dest)
       }
-      rl.db <- base::Sys.readlink(dest.bai)
-      if (base::file.exists(dest.bai) || (!base::is.na(rl.db) && base::nzchar(rl.db))) {
+      if (path_occupied(dest.bai)) {
         base::stop("Destination BAM index already exists (overwrite = FALSE): ", dest.bai)
       }
-      if (has.alt.bai.path) {
-        rl.ab <- base::Sys.readlink(dest.alt.bai)
-        if (base::file.exists(dest.alt.bai) || (!base::is.na(rl.ab) && base::nzchar(rl.ab))) {
-          base::stop("Destination alternative BAM index already exists (overwrite = FALSE): ", dest.alt.bai)
-        }
+      if (has.alt.bai.path && path_occupied(dest.alt.bai)) {
+        base::stop("Destination alternative BAM index already exists (overwrite = FALSE): ", dest.alt.bai)
       }
     }
 
     stage <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = real.dir, fileext = ".bam")
     stage.bai <- base::paste0(stage, ".bai")
-    bak.bam <- NULL
-    bak.bai <- NULL
-    bak.alt.bai <- NULL
-    committed <- FALSE
-    rollback <- function() {
-      if (base::file.exists(dest) && !base::dir.exists(dest)) base::unlink(dest)
-      if (base::file.exists(dest.bai) && !base::dir.exists(dest.bai)) base::unlink(dest.bai)
-      if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::file.rename(bak.bam, dest)
-      if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::file.rename(bak.bai, dest.bai)
-      if (!base::is.null(bak.alt.bai) && base::file.exists(bak.alt.bai)) base::file.rename(bak.alt.bai, dest.alt.bai)
-    }
+    stage.ok <- FALSE
     base::on.exit({
-      if (!base::isTRUE(committed)) {
-        base::try(rollback(), silent = TRUE)
+      if (!base::isTRUE(stage.ok)) {
+        if (base::file.exists(stage)) base::unlink(stage)
+        if (base::file.exists(stage.bai)) base::unlink(stage.bai)
       }
-      if (base::file.exists(stage)) base::unlink(stage)
-      if (base::file.exists(stage.bai)) base::unlink(stage.bai)
     }, add = TRUE)
 
     Rsamtools::filterBam(
@@ -442,82 +447,144 @@ remove_noise_from_bams <- function(
     if (base::isTRUE(make.index) && !base::file.exists(stage.bai)) {
       base::stop("Staged BAM index was not created: ", stage.bai)
     }
+    stage.ok <- TRUE
+    base::list(
+      real.dir = real.dir,
+      dest = dest,
+      dest.bai = dest.bai,
+      dest.alt.bai = dest.alt.bai,
+      has.alt.bai.path = has.alt.bai.path,
+      stage = stage,
+      stage.bai = stage.bai
+    )
+  }
 
-    # Final pre-publication identity & no-clobber gate
-    dest.final <- .resolve_canonical_path(dest)
+  if (ncores > 1L && .Platform$OS.type == "unix" && n.bams > 1L) {
+    avail.cores <- parallel::detectCores()
+    if (!base::is.na(avail.cores) && avail.cores >= 1L) {
+      ncores <- base::min(base::as.integer(ncores), avail.cores, n.bams)
+    }
+    res <- parallel::mclapply(base::seq_len(n.bams), stage_one, mc.cores = ncores)
+    failed <- base::vapply(res, function(el) base::is.null(el) || base::inherits(el, "try-error"), base::logical(1))
+    for (j in base::seq_len(n.bams)) {
+      if (!failed[j] && base::is.list(res[[j]])) stage.records[[j]] <- res[[j]]
+    }
+    if (base::any(failed)) {
+      bad <- res[[base::which(failed)[1L]]]
+      msg <- if (base::is.null(bad)) "parallel worker terminated unexpectedly (returned NULL)" else base::as.character(bad)
+      base::stop("BAM denoising failed during staging: ", msg)
+    }
+  } else {
+    for (j in base::seq_len(n.bams)) {
+      stage.records[[j]] <- stage_one(j)
+    }
+  }
+
+  # Phase 2: All-or-nothing publication across all staged BAMs with strict per-path ownership
+  bak.bam <- base::rep(NA_character_, n.bams)
+  bak.bai <- base::rep(NA_character_, n.bams)
+  bak.alt <- base::rep(NA_character_, n.bams)
+  pub.bam <- base::rep(FALSE, n.bams)
+  pub.bai <- base::rep(FALSE, n.bams)
+  committed <- FALSE
+
+  restore_one <- function(bak.path, dst.path, was.published) {
+    if (base::isTRUE(was.published) && path_occupied(dst.path) && !base::dir.exists(dst.path)) {
+      base::unlink(dst.path)
+    }
+    if (!base::is.na(bak.path) && path_occupied(bak.path)) {
+      ok.r <- base::isTRUE(base::file.rename(bak.path, dst.path))
+      if (!ok.r) {
+        base::warning("Rollback failed to restore prior file '", dst.path, "' from backup '", bak.path, "'")
+      }
+    }
+  }
+
+  rollback_all <- function() {
+    for (j in base::rev(base::seq_len(n.bams))) {
+      rec <- stage.records[[j]]
+      if (!base::is.list(rec)) next
+      restore_one(bak.bai[j], rec$dest.bai, pub.bai[j])
+      restore_one(bak.bam[j], rec$dest, pub.bam[j])
+      if (base::isTRUE(rec$has.alt.bai.path)) {
+        restore_one(bak.alt[j], rec$dest.alt.bai, FALSE)
+      }
+    }
+  }
+
+  base::on.exit({
+    if (!base::isTRUE(committed)) {
+      base::try(rollback_all(), silent = TRUE)
+    }
+    stage.cleanup()
+  }, add = TRUE)
+
+  # Pre-publication gate across ALL resolved destinations before first backup rename
+  for (j in base::seq_len(n.bams)) {
+    rec <- stage.records[[j]]
+    dest.final <- .resolve_canonical_path(rec$dest)
     dest.final.bai <- base::paste0(dest.final, ".bai")
     dest.final.alt <- base::sub("\\.bam$", ".bai", dest.final, ignore.case = TRUE)
-    if (base::dir.exists(dest) || base::dir.exists(dest.bai) || (has.alt.bai.path && base::dir.exists(dest.alt.bai))) {
-      base::stop("Pre-publication check blocked existing directory at destination/sidecar: ", dest)
+    if (base::dir.exists(rec$dest) || base::dir.exists(rec$dest.bai) ||
+        (rec$has.alt.bai.path && base::dir.exists(rec$dest.alt.bai))) {
+      base::stop("Pre-publication check blocked existing directory at destination/sidecar: ", rec$dest)
     }
     if (dest.final %in% in.protected || dest.final.bai %in% in.protected ||
         (!base::identical(dest.final.alt, dest.final) && dest.final.alt %in% in.protected)) {
       base::stop("Pre-publication check blocked collision with input BAM/index: ", dest.final)
     }
     if (!base::isTRUE(overwrite)) {
-      if (base::file.exists(dest) || base::file.exists(dest.bai) || (has.alt.bai.path && base::file.exists(dest.alt.bai))) {
-        base::stop("Pre-publication check refused to overwrite existing output: ", dest)
+      if (path_occupied(rec$dest) || path_occupied(rec$dest.bai) ||
+          (rec$has.alt.bai.path && path_occupied(rec$dest.alt.bai))) {
+        base::stop("Pre-publication check refused to overwrite existing output: ", rec$dest)
       }
     }
-
-    # Recoverable backup when overwrite = TRUE so partial BAM/index publication or exceptions
-    # unconditionally restore all prior outputs via on.exit rollback().
-    if (base::isTRUE(overwrite)) {
-      if (base::file.exists(dest)) {
-        bak.bam <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".bam")
-        if (!base::isTRUE(base::file.rename(dest, bak.bam))) {
-          bak.bam <- NULL
-          base::stop("Failed to back up existing destination BAM before replacement: ", dest)
-        }
-      }
-      if (base::file.exists(dest.bai)) {
-        bak.bai <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".bai")
-        if (!base::isTRUE(base::file.rename(dest.bai, bak.bai))) {
-          bak.bai <- NULL
-          base::stop("Failed to back up existing destination BAM index before replacement: ", dest.bai)
-        }
-      }
-      if (has.alt.bai.path && base::file.exists(dest.alt.bai) &&
-          !(dest.alt.bai %in% in.protected)) {
-        bak.alt.bai <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = real.dir, fileext = ".alt.bai")
-        if (!base::isTRUE(base::file.rename(dest.alt.bai, bak.alt.bai))) {
-          bak.alt.bai <- NULL
-          base::stop("Failed to back up existing alternative BAM index before replacement: ", dest.alt.bai)
-        }
-      }
-    }
-
-    if (!publish_file(stage, dest)) {
-      base::stop("Failed to publish staged BAM to destination: ", dest)
-    }
-    if (base::isTRUE(make.index)) {
-      if (!publish_file(stage.bai, dest.bai)) {
-        base::stop("Failed to publish staged BAM index to destination: ", dest.bai)
-      }
-    }
-    committed <- TRUE
-    if (!base::is.null(bak.bam) && base::file.exists(bak.bam)) base::unlink(bak.bam)
-    if (!base::is.null(bak.bai) && base::file.exists(bak.bai)) base::unlink(bak.bai)
-    if (!base::is.null(bak.alt.bai) && base::file.exists(bak.alt.bai)) base::unlink(bak.alt.bai)
-    dest
   }
 
-  if (ncores > 1L && .Platform$OS.type == "unix" && base::length(bams) > 1L) {
-    avail.cores <- parallel::detectCores()
-    if (!base::is.na(avail.cores) && avail.cores >= 1L) {
-      ncores <- base::min(base::as.integer(ncores), avail.cores, base::length(bams))
+  for (j in base::seq_len(n.bams)) {
+    rec <- stage.records[[j]]
+    if (base::isTRUE(overwrite)) {
+      if (path_occupied(rec$dest)) {
+        bk <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = rec$real.dir, fileext = ".bam")
+        if (!base::isTRUE(base::file.rename(rec$dest, bk))) {
+          base::stop("Failed to back up existing destination BAM before replacement: ", rec$dest)
+        }
+        bak.bam[j] <- bk
+      }
+      if (path_occupied(rec$dest.bai)) {
+        bk <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = rec$real.dir, fileext = ".bai")
+        if (!base::isTRUE(base::file.rename(rec$dest.bai, bk))) {
+          base::stop("Failed to back up existing destination BAM index before replacement: ", rec$dest.bai)
+        }
+        bak.bai[j] <- bk
+      }
+      if (rec$has.alt.bai.path && path_occupied(rec$dest.alt.bai) &&
+          !(rec$dest.alt.bai %in% in.protected)) {
+        bk <- base::tempfile(pattern = ".noisyr_bak_", tmpdir = rec$real.dir, fileext = ".alt.bai")
+        if (!base::isTRUE(base::file.rename(rec$dest.alt.bai, bk))) {
+          base::stop("Failed to back up existing alternative BAM index before replacement: ", rec$dest.alt.bai)
+        }
+        bak.alt[j] <- bk
+      }
     }
-    res <- parallel::mclapply(base::seq_len(base::length(bams)), filter_one, mc.cores = ncores)
-    failed <- base::vapply(res, function(el) base::is.null(el) || base::inherits(el, "try-error"), base::logical(1))
-    if (base::any(failed)) {
-      bad <- res[[base::which(failed)[1L]]]
-      msg <- if (base::is.null(bad)) "parallel worker terminated unexpectedly (returned NULL)" else base::as.character(bad)
-      base::stop("BAM denoising failed: ", msg)
+
+    if (!publish_file(rec$stage, rec$dest)) {
+      base::stop("Failed to publish staged BAM to destination: ", rec$dest)
     }
-  } else {
-    for (j in base::seq_len(base::length(bams))) {
-      filter_one(j)
+    pub.bam[j] <- TRUE
+    if (base::isTRUE(make.index)) {
+      if (!publish_file(rec$stage.bai, rec$dest.bai)) {
+        base::stop("Failed to publish staged BAM index to destination: ", rec$dest.bai)
+      }
+      pub.bai[j] <- TRUE
     }
+  }
+
+  committed <- TRUE
+  for (j in base::seq_len(n.bams)) {
+    if (!base::is.na(bak.bam[j]) && path_occupied(bak.bam[j])) base::unlink(bak.bam[j])
+    if (!base::is.na(bak.bai[j]) && path_occupied(bak.bai[j])) base::unlink(bak.bai[j])
+    if (!base::is.na(bak.alt[j]) && path_occupied(bak.alt[j])) base::unlink(bak.alt[j])
   }
   return(base::invisible(NULL))
 }
