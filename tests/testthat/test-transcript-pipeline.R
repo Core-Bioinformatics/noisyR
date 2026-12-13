@@ -600,4 +600,14 @@ test_that("Wave 9 BAM two-phase atomic transaction preserves existing outputs on
     make.index = FALSE, overwrite = TRUE
   ))
   expect_true(all(file.exists(c(out_st1, out_st2))))
+
+  # 4. Cross-slot primary/alternative index collision (test.bam + test.bam.bam) rejected before touching disk
+  expect_error(
+    suppressMessages(remove_noise_from_bams(
+      c(bam_ok, bam_ok2), genes_t, expr_ok, noise.thresholds = c(0, 0),
+      destination.files = c(file.path(td, "col.bam"), file.path(td, "col.bam.bam")),
+      mapq.unique = 99, make.index = TRUE, overwrite = TRUE
+    )),
+    "colliding"
+  )
 })

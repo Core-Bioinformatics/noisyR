@@ -233,6 +233,9 @@ remove_noise_from_bams <- function(
   if (base::anyDuplicated(out.bai.canon)) {
     base::stop("destination.files produce duplicate BAM index sidecar paths")
   }
+  if (base::anyDuplicated(base::c(out.bai.canon, out.alt.bai.canon))) {
+    base::stop("destination.files produce colliding primary and alternative BAM index sidecar paths")
+  }
   self.overlap <- base::intersect(out.canon, base::unique(base::c(out.bai.canon, out.bai.resolved)))
   if (base::length(self.overlap) > 0L) {
     base::stop(
@@ -383,8 +386,25 @@ remove_noise_from_bams <- function(
   }
 
   n.bams <- base::length(bams)
+  # Pre-create staging directories & deterministic temp paths BEFORE parallel dispatch
+  # so on.exit() always cleans every worker's staged BAM/index even if a sibling worker fails.
+  stage.dirs <- base::character(n.bams)
+  stage.paths <- base::character(n.bams)
+  for (j in base::seq_len(n.bams)) {
+    d.raw <- base::dirname(out.canon[j])
+    if (!base::dir.exists(d.raw)) base::dir.create(d.raw, recursive = TRUE, showWarnings = FALSE)
+    stage.dirs[j] <- base::normalizePath(d.raw, winslash = "/", mustWork = TRUE)
+    stage.paths[j] <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = stage.dirs[j], fileext = ".bam")
+  }
   stage.records <- base::vector("list", n.bams)
   stage.cleanup <- function() {
+    for (sp in stage.paths) {
+      if (base::nzchar(sp)) {
+        if (base::file.exists(sp)) base::unlink(sp)
+        sb <- base::paste0(sp, ".bai")
+        if (base::file.exists(sb)) base::unlink(sb)
+      }
+    }
     for (rec in stage.records) {
       if (base::is.list(rec)) {
         if (!base::is.null(rec$stage) && base::file.exists(rec$stage)) base::unlink(rec$stage)
@@ -397,11 +417,7 @@ remove_noise_from_bams <- function(
   stage_one <- function(j) {
     base::message("  denoising BAM file ", j, " of ", n.bams)
     dest.raw <- out.canon[j]
-    dest.dir <- base::dirname(dest.raw)
-    if (!base::dir.exists(dest.dir)) {
-      base::dir.create(dest.dir, recursive = TRUE, showWarnings = FALSE)
-    }
-    real.dir <- base::normalizePath(dest.dir, winslash = "/", mustWork = TRUE)
+    real.dir <- stage.dirs[j]
     dest <- base::file.path(real.dir, base::basename(dest.raw))
     dest.bai <- base::paste0(dest, ".bai")
     dest.alt.bai <- base::sub("\\.bam$", ".bai", dest, ignore.case = TRUE)
@@ -424,7 +440,7 @@ remove_noise_from_bams <- function(
       }
     }
 
-    stage <- base::tempfile(pattern = ".noisyr_stage_", tmpdir = real.dir, fileext = ".bam")
+    stage <- stage.paths[j]
     stage.bai <- base::paste0(stage, ".bai")
     stage.ok <- FALSE
     base::on.exit({
@@ -489,15 +505,19 @@ remove_noise_from_bams <- function(
   committed <- FALSE
 
   restore_one <- function(bak.path, dst.path, was.published) {
-    if (base::isTRUE(was.published) && path_occupied(dst.path) && !base::dir.exists(dst.path)) {
-      base::unlink(dst.path)
-    }
-    if (!base::is.na(bak.path) && path_occupied(bak.path)) {
-      ok.r <- base::isTRUE(base::file.rename(bak.path, dst.path))
-      if (!ok.r) {
-        base::warning("Rollback failed to restore prior file '", dst.path, "' from backup '", bak.path, "'")
+    base::tryCatch({
+      if (base::isTRUE(was.published) && path_occupied(dst.path) && !base::dir.exists(dst.path)) {
+        base::unlink(dst.path)
       }
-    }
+      if (!base::is.na(bak.path) && path_occupied(bak.path)) {
+        ok.r <- base::isTRUE(base::file.rename(bak.path, dst.path))
+        if (!ok.r) {
+          base::warning("Rollback failed to restore prior file '", dst.path, "' from backup '", bak.path, "'")
+        }
+      }
+    }, error = function(e) {
+      base::warning("Rollback exception restoring '", dst.path, "': ", base::conditionMessage(e))
+    })
   }
 
   rollback_all <- function() {

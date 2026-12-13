@@ -804,6 +804,7 @@ utils::write.csv(pbmc_grn_df, file.path(cfg$outdir, "pbmc3k_grn_summary.csv"), r
 
 pbmc_reg_qc <- calculate_regulator_reproducibility(pbmc_ridge_reps, method = "pearson", n.perm = 1000L, seed = 42L)
 pbmc_reg_df <- as.data.frame(pbmc_reg_qc)
+pbmc_reg_df$grn_method <- "Signed_Ridge"
 pbmc_reg_df$n_collectri_targets <- as.integer(table(ct_pbmc$from)[pbmc_reg_df$regulator])
 pbmc_reg_df$n_collectri_targets[is.na(pbmc_reg_df$n_collectri_targets)] <- 0L
 utils::write.csv(pbmc_reg_df, file.path(cfg$outdir, "pbmc3k_regulators.csv"), row.names = FALSE)

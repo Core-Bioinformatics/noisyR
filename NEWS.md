@@ -5,22 +5,25 @@
 * **Two-Phase Atomic BAM Transaction Safety (`R/remove_noise_from_bams.R`):**
   - Split `remove_noise_from_bams()` into a strict two-phase all-BAM transaction:
     Phase 1 validates inputs (accepting both `<input>.bam.bai` and
-    `<input_stem>.bai` when `make.index = FALSE`) and stages every filtered BAM
-    and index into temporary files without touching any existing output; Phase 2
-    backs up and publishes all slots with explicit per-slot ownership tracking
-    (`pub.bam`, `pub.bai`, `bak.bam`, `bak.bai`, `bak.alt`) so rollback restores
-    only files backed up by the current transaction and removes only paths
-    published by the current transaction.
+    `<input_stem>.bai` when `make.index = FALSE`), rejects cross-slot
+    primary/alternative index collisions (e.g. `c("test.bam", "test.bam.bam")`),
+    and stages every filtered BAM and index into deterministic temporary files
+    (cleaned unconditionally on exit, including under parallel worker failure)
+    without touching any existing output; Phase 2 backs up and publishes all
+    slots with explicit per-slot ownership tracking (`pub.bam`, `pub.bai`,
+    `bak.bam`, `bak.bai`, `bak.alt`) and per-file isolated restoration so one
+    rollback error cannot abort restoration of the remaining files.
   - Added `path_occupied()` (`file.exists() || nzchar(Sys.readlink())`) so
     dangling destination symlinks are blocked under `overwrite = FALSE` and never
-    silently overwritten.
-* **Exact Per-Replicate Degree-Conditioned Finite Group Regulator Null & Compact Peer Storage (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
+    silently overwritten (single-writer filesystem semantics).
+* **Exact Per-Replicate Integer Degree-Conditioned Finite Group Regulator Null & Compact Peer Storage (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
   - Replaced coarse heuristic degree strata with the exact per-replicate
-    degree-conditioned finite relabelling group
+    integer degree-conditioned finite relabelling group
     $\mathcal{G}_{\mathrm{deg}} = \prod_{r=1}^R \prod_d S_{C_r(d)}$ where each
-    regulator permutes strictly within its exact active-degree class in each
-    replicate, with exact enumeration (`m_exact <= min(b_lim, 10000)`), exact
-    Besag-Clifford sequential stopping (`h_stop = 10`), and honest
+    regulator permutes strictly within its exact integer active-degree class
+    `nz.r` in each replicate (with zero saturated-degree pooling), keeping exact
+    enumeration (`m_exact <= min(b_lim, 10000)`), exact Besag-Clifford
+    sequential stopping (`h_stop = 10`), and honest
     `perm_method = "insufficient_null_support"` abstention whenever conditional
     degree-class support is too small for formal testing.
   - Eliminated heterogeneous-degree and continuous-degree null inflation across
@@ -30,54 +33,67 @@
     FWER (`6 x 10, seed 18`: `299/10,000 [2.99%]`; `6 x 30, seed 1`:
     `145/10,000 [1.45%]`) and full power on degree-matched and dense GRNs.
   - Replaced quadratic per-regulator peer-ID expansion with compact $O(R \cdot N)$
-    per-replicate class tables (`cls_members`, `cls_start`, `cls_len`): peak
+    per-replicate class tables (`cls_members`, `cls_start`, `cls_len`): largest
     allocation on `10,000` equal-degree sparse regulators drops from `~400 MB`
-    to `40.1 MB` (`0.61s`), and `20,000 x 20,000 x 5` sparse adaptive QC
-    resolves `3/3` TP, `0/19,997` FP (`q = 0.01667`) in `17.5s`.
+    to `8.39 MB` (linear scaling `2.10 -> 4.19 -> 8.39 MB`), and
+    `20,000 x 20,000 x 5` sparse adaptive QC resolves `3/3` TP, `0/19,997` FP
+    (`q = 0.01667`) in `~18-24s` (`~443 MiB` RSS).
 * **Exact Common-Support Cosine/Spearman & IEEE-754 Replicate Canonicalization (`src/sliding_cor.c`, `R/noisyr_adjacency_ext.R`):**
   - Aligned sparse 1-coordinate nonzero cosine parity with the dense path
-    (`1 - diag(3)`: `0/3` discoveries, `p = 1` in both dense and sparse storage).
+    (`1 - diag(3)`: `0/3`, `p = 1`) and added direct common-support
+    recomputation for numerically marginal dense cells (`1 - Va^2 < 1e-4`),
+    eliminating `1e4, 1, 1` cancellation divergence (`0/3`, `p = 1` across both
+    dense and sparse storage).
   - Added exact C99 tie-aware common-support Spearman (`noisyr_spearman_common_c`)
-    ranking strictly on the eligible common support rather than pre-ranked
-    vectors (`matrix(1:20, 20, 20, byrow = TRUE)`: `0/20` discoveries, `p = 1`
-    in both dense and sparse storage).
-  - Replaced rounded-digit replicate fingerprints with exact unrounded IEEE-754
-    bit-level canonical replicate ordering (`1 + sample(1:20)*1e-13` replicate
-    reversal now produces bit-identical `p_value`s and identical discoveries).
-* **Provably Irreducible Auxiliary-State Watched Curveball Chain (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
-  - Replaced `P_strict`-only transitions with a watched auxiliary-state Markov
-    chain on the product space $\tilde{\Omega} = \prod_c F_c$ targeting
-    $\pi_\beta(G) \propto \exp(-\beta V(G))$ (where $V(G) = \sum \max(0, \text{occ} - 1)$
-    via dual `ht_ck` + `ht_occ` hash tables and $O(1)$ `ov_slots[]` / `ov_cls_cnt[]`
-    tracking), recording draws strictly at $V = 0$ (exact stationary distribution
-    $\mathrm{Unif}(\Omega_0)$ across all directed/undirected simple/loopy/self-excluded
-    multi-class degree sequences).
-  - Added exact 50/50 mixture Hastings ratios combining single-overlap (Branch A)
-    and same-class double-overlap (Branch B) proposals, subcritical Boltzmann
-    scaling ($\beta$ scaling with $\log(E_{\text{tot}}) + \log(E_{\max})$),
-    precomputed state-invariant class lists, rectangular `H_core` weighting
-    between row-pair and col-pair transposes, and `n_aux_excursions` /
-    `n_aux_accepted` diagnostics:
+    ranking strictly on the eligible common support (`matrix(1:20, 20, 20,
+    byrow = TRUE)`: `0/20`, `p = 1`), and guarded degenerate `< 2`-coordinate
+    common-support Pearson/Spearman nulls (`nc < 4` with overlapping self-targets)
+    via honest `insufficient_null_support` abstention (`3 x 3` 4,000-trial
+    Gaussian null: `694/4,000 -> 0/4,000`).
+  - Added an exact unrounded IEEE-754 tie-breaking comparator behind the initial
+    replicate fingerprint sort (`1 + sample(1:20)*1e-13` replicate reversal
+    produces identical `p_value`s and discoveries).
+* **Watched Auxiliary-State Curveball Chain & Explicit MCMC Mixing Gate (`src/sliding_cor.c`, `R/noisyr_adjacency.R`):**
+  - Augmented `P_strict` with a watched auxiliary-state Markov chain on the
+    product space $\tilde{\Omega} = \prod_c F_c$ targeting
+    $\pi_\beta(G) \propto \exp(-\beta V(G))$ (dual `ht_ck` + `ht_occ` tables,
+    $O(1)$ `ov_slots[]` / `ov_cls_cnt[]`, exact 50/50 single-overlap /
+    double-overlap Hastings ratios, subcritical temperature scaling, precomputed
+    class lists, rectangular `H_core` weighting, and `n_aux_excursions` /
+    `n_aux_accepted` diagnostics), recording draws strictly at $V = 0$
+    (asymptotic stationary distribution $\mathrm{Unif}(\Omega_0)$):
     - Previously disconnected `4 x 4 exclude.self = TRUE` signed counterexample
-      (`B = 19,999`, `2.92s`) visits all 3 states `{2: 0.4453, 5: 0.2201, 7: 0.3346}`
-      matching exact `{4/9, 2/9, 3/9}` (`chi2_p = 0.7669`, `min_ess = 19,681.4`).
+      (`B = 19,999`, `2.92s`) visits all 3 realizations `{2: 0.4453, 5: 0.2201,
+      7: 0.3346}` matching exact `{4/9, 2/9, 3/9}` (`chi2_p = 0.7669`,
+      `min_ess = 19,681.4`).
     - Previously disconnected 4-vertex undirected loopy signed counterexample
-      visits all 3 states (`min_ess = 9,999/9,999`, `chain_frozen = FALSE`).
+      (`M4_lp`, 5 realizations / 3 distinct overlap values) visits all 5
+      realizations (`min_ess = 9,999/9,999`, `chain_frozen = FALSE`).
     - All 12 `(direction, sign, delta)` cross-grid coherence checks show `0`
       inversions, and `150 x 1,512` 100%-dense (`226,650`-edge) matrices run
-      cleanly (`41.15s` at `B = 20`, `0` excursions, `chain_frozen = FALSE`).
-* **Universal Parity-Split $h = 2$ Butler CC1 Saddlepoint & Exact CGF Acceleration (`src/sliding_cor.c`):**
-  - Replaced the fixed `S_cap_odd <= 128` mixed-lattice DP cutoff with an exact
-    universal Parity-Split $h = 2$ Butler CC1 saddlepoint tracking division-free
-    $(R, R', R'')$ and cancellation-free $(\mathrm{sgn}, q)$ parity moments
-    across arbitrary odd-stratum counts: eliminates the `q = 128 -> 129`
-    boundary cliff (`q = 128, 129, 250, 500, 2000` mixed-lattice fixtures all
-    stay within `4.21e-7 - 5.40e-7` absolute error, all matching exact `> 0.05`).
-  - Added an exact `N <= 4096` log-factorial lookup table, closed-form quadratic
-    tilted mode `h_star`, multiplicative zero-transcendental inner loops,
-    $O(1)$ `lp_u` hypergeometric recurrences, closed-form `t = 0` moments, and
-    exact parity-saturation short-circuiting into plain `signed_cgf_t`: full
-    55-point `150 x 1,512` `signed within_target` drops ~6x to `37.1s`.
+      without hanging (`~40s` at `B = 20`).
+  - Added an explicit finite-chain MCMC mixing gate in `.read_topset_k()`:
+    whenever a significant `degree_preserving` call (`global.p <= alpha`) has
+    `chain_frozen = TRUE` or `min_ess < min(10, 0.25 * n.perm)`, noisyR emits a
+    warning and abstains cleanly (`status = "unreliable_null_mixing"`,
+    `global.p.value = NA`, `n.edges = 0L`) rather than reporting unreliable
+    finite-draw significance (e.g. frozen fixed-row chains or full-domain
+    low-ESS chains).
+* **Widened Exact Stratified DP (`<= 2048`), Universal Parity-Split $h = 2$ Butler CC1 Saddlepoint & Exact CGF Acceleration (`src/sliding_cor.c`):**
+  - Widened the exact log-space DP convolution window (`S_need <= 2048` and
+    complementary `S_miss <= 2048`), making low-variance interior sums such as
+    `h = 520, q = 1075, n = 250` (`S_need = 1048`) machine-exact (`p_global =
+    0.050259 > 0.05`, `0` false selections).
+  - Replaced the fixed `S_cap_odd <= 128` mixed-lattice cutoff with a universal
+    asymptotic Parity-Split $h = 2$ Butler CC1 saddlepoint (`cum_p_method =
+    "saddlepoint"`) tracking division-free $(R, R', R'')$ and cancellation-free
+    $(\mathrm{sgn}, q)$ parity moments (`q = 128, 129, 250, 500, 2000`
+    mixed-lattice fixtures all within `4.21e-7 - 5.40e-7` absolute error).
+  - Added an exact `N <= 4096` log-factorial table, closed-form quadratic tilted
+    mode `h_star`, multiplicative zero-transcendental inner loops, $O(1)$ `lp_u`
+    recurrences, closed-form `t = 0` moments, and exact parity-saturation
+    short-circuiting (`150 x 1,512` full 55-point `signed within_target`:
+    `34.7s - 37.1s`, ~6x faster).
 * **Universe Consistency, Per-Edge Multi-Omic Provenance, Centralized `log.global.p.value` & P1 Hardening (`R/`, `inst/shiny/noisyR_app/app.R`):**
   - `prepare_adjacency_edges()` now errors explicitly when an explicit
     `exclude.self` or `symmetric` argument conflicts with a supplied
@@ -91,27 +107,32 @@
     `select_edges()`, `noisyr_adjacency()`, `noisyr_adjacency_streaming()`, and
     `analysis/grn_noise/run_biological_benchmark_v2.R`.
   - Invalidated cached `grn_fit(NULL)` in `inst/shiny/noisyR_app/app.R` on
-    failed adaptive refits; rejected fractional `min.cells` and whitespace-only
-    donor/condition/cell-type/batch IDs in `pseudobulk_hierarchy()`; replaced
-    global-mean coordinate shifting in `split_spatial_blocks()` with chunked
-    direct coordinate differences (`c(0, 1e9, 1e9+1, 1e9+2) -> 1.0`).
+    failed adaptive refits; rejected fractional `min.cells` and trimmed
+    whitespace-only donor/condition/cell-type/batch IDs in
+    `pseudobulk_hierarchy()`; replaced global-mean coordinate shifting in
+    `split_spatial_blocks()` with chunked direct coordinate differences
+    (`c(0, 1e9, 1e9+1, 1e9+2) -> 1.0`).
 * **Regenerated Real-Data Biological Benchmarks (`analysis/grn_noise/run_biological_benchmark_v2.R`, `1,074s` total — 2.1x faster than Wave 8):**
-  - All 6 underflowing `log_global_p` cells match exact combined shell+cumulative
-    log-probabilities to `0.00e+00`.
+  - All 26 underflowing `log_global_p` selector rows match exact combined
+    shell+cumulative log-probabilities to `0.00e+00`.
   - **Papalexi et al. (2021) THP-1 Perturb-seq** (`2,375` controls across 3
     transduction replicates vs `18,277` disjoint perturbed cells; `2,609`
     perturbation-associated responses [`6.91%`] + `1,833` CollecTRI edges
-    [`0.81%`]): `Signed_Ridge` `degree_preserving` (`K = 64`, `1.51s`, `17.39x`
-    CollecTRI [`9/64`, `9/9` signs], `14.48x` KO [`1/1`]), `exchangeable`
-    (`K = 124`, `1.15s`, `16.95x` CollecTRI [`17/124`, `14/15` signs]);
-    `Signed_CLR` `within_target` (`K = 778`, `2.46s`, `6.18x` KO [`35/82 = 42.7%`]),
-    `degree_preserving` (`K = 442`, `1.23s`, `8.67x` CollecTRI [`31/442`,
-    `25/26` signs]); unsigned `GENIE3_RF` `within_target` (`K = 1,065`, `2.70s`,
-    `5.87x` KO [`58/143 = 40.6%`], `9.41x` CollecTRI [`81/1,065`]) and
-    `degree_preserving` (`K = 79`, `1.24s`, `11.26x` KO [`7/9 = 77.8%`],
-    `20.35x` CollecTRI [`13/79`]) vs `fixed_top_1pct` (`4.77x` KO, `7.15x`
-    CollecTRI). Matched-`K` baselines confirm that these gains reflect automatic
-    cutoff calibration rather than equal-budget edge re-ranking.
+    [`0.81%`]): under the configured `top.m = 5,000` domain, `Signed_Ridge`
+    `degree_preserving` (`K = 64`, `min_ess = 74.5`, `1.51s`, `17.39x`
+    CollecTRI [`9/64`, `9/9` signs], `14.48x` KO [`1/1`]; note: full-domain
+    mixing collapses to `min_ess = 1.33` and now abstains via the mixing gate)
+    and `exchangeable` (`K = 124`, `1.15s`, `16.95x` CollecTRI [`17/124`,
+    `14/15` signs]); `Signed_CLR` `within_target` (`K = 778`, `2.46s`, `6.18x`
+    KO [`35/82 = 42.7%`]), `degree_preserving` (`K = 442`, `1.23s`, `8.67x`
+    CollecTRI [`31/442`, `25/26` signs]); unsigned `GENIE3_RF` `within_target`
+    (`K = 1,065`, `2.70s`, `5.87x` KO [`58/143 = 40.6%`], `9.41x` CollecTRI
+    [`81/1,065`]) and `degree_preserving` (`K = 79`, `1.24s`, `11.26x` KO
+    [`7/9 = 77.8%`], `20.35x` CollecTRI [`13/79`]) vs `fixed_top_1pct` (`4.77x`
+    KO, `7.15x` CollecTRI). Across all 37 nonempty selector configs with
+    matched-`K` baselines, full-score top-`K` achieves identical hit counts —
+    confirming that noisyR v2 provides automatic cutoff calibration rather than
+    equal-budget edge re-ranking.
   - **10x Human PBMC 3k** (`2,700` cells x `32,738` genes, `n_donors = 1`,
     `single_donor_only`, `0/4` biologically replicated strata): counts workflow
     (`6.8s`) retains `6,728/16,634` nonzero genes (`59.55%` removed, `12/12`
@@ -121,15 +142,16 @@
     `within_target`, `13.61x` (`8/105`, `1.80s`) on `Signed_CLR`
     `degree_preserving`, and `11.80x` (`30/454`, `1.89s`) on unsigned `GENIE3_RF`
     `degree_preserving` (vs `1.76x` `exchangeable`, `7.62x` `fixed_top_1pct`).
-  - **Regulator QC under exact $\mathcal{G}_{\mathrm{deg}}$:** retains full
-    power on dense GRNs (Papalexi `GENIE3_RF`: `114/150` `q <= 0.05`, `49/150`
-    `reproducible` led by `IRF1`, `NFKBIA`, `UBE2L6`, `SPI1`, `IFNGR2`; Papalexi
-    `Signed_Ridge`: `125/150` `q <= 0.05`, `18/150` `reproducible`; PBMC 3k
-    `GENIE3_RF`: `42/150` `q <= 0.05`, `6/150` `reproducible`: `SPI1`, `CEBPD`,
-    `NPM1`, `CEBPB`, `HOPX`, `IRF8`) while honestly abstaining on sparse
-    continuous-degree `Signed_CLR` (`139/150` `insufficient_null_support`,
-    `0/150` `reproducible`) where exact degree classes lack permutation support.
-* **Quality Gates:** **`818/818`** `testthat` expectations passing under UBSan
+  - **Regulator QC under exact integer $\mathcal{G}_{\mathrm{deg}}$:** retains
+    full power on dense GRNs (Papalexi `GENIE3_RF`: `114/150` `q <= 0.05`,
+    `49/150` `reproducible` led by `IRF1`, `NFKBIA`, `UBE2L6`, `SPI1`, `IFNGR2`;
+    Papalexi `Signed_Ridge`: `121/150` `q <= 0.05`, `18/150` `reproducible`;
+    PBMC 3k `Signed_Ridge` [now explicitly tagged with `grn_method`]: `42/150`
+    `q <= 0.05`, `6/150` `reproducible`: `SPI1`, `CEBPD`, `NPM1`, `CEBPB`,
+    `HOPX`, `IRF8`) while honestly abstaining on sparse continuous-degree
+    `Signed_CLR` (`139/150` `insufficient_null_support`, `0/150` `reproducible`)
+    where exact integer degree classes lack permutation support.
+* **Quality Gates:** **`832/832`** `testthat` expectations passing under UBSan
   (`-O1 -g -Wall -Wextra -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all`,
   `0` non-`DL_FUNC` compiler warnings, `0` fail, `0` warn, `0` skip, `0` UBSan
   aborts); full `R CMD check --as-cran --no-manual` with vignette rebuild:
@@ -144,8 +166,9 @@
     exact group enumeration (`p = exc / m^R`, identity included) when
     $m^R \le \min(B_{\max}, 10000)$, and exact Besag-Clifford (1991) sequential
     stopping (`h_stop = 10`) on i.i.d. group draws: reduces `nr = 6` complete
-    Gaussian null 10,000-trial FWER from `6.66%` (`666/10,000`) to **`1.45%`
-    (`145/10,000 <= 5%`)**.
+    Gaussian null 10,000-trial FWER from `666/10,000 (6.66%)` to **`299/10,000
+    (2.99%)`** on `6 x 10 (seed 18)` and from `209/10,000 (2.09%)` to
+    **`145/10,000 (1.45%)`** on `6 x 30 (seed 1)` (both `<= 5%`).
   - Replaced name-sorted sliding windows with name-invariant, gap-aware
     (`log1p` gap `> 0.5`), span-bounded (`log1p` span `> 0.7`), tie-preserving
     disjoint degree strata (`attr("n_degree_strata")`), testing regulator-specific

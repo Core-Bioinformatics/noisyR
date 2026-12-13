@@ -2623,7 +2623,39 @@ calculate_edge_concordance <- function(
   tau.used <- base::numeric(n.rep)
   peak.excess <- base::numeric(n.rep)
 
-  # Global FWER gate: abstain cleanly when network-level null is not rejected
+  # Global FWER gate: abstain cleanly when network-level null is not rejected,
+  # OR when a fixed-degree Curveball MCMC chain failed to mix reliably (fixes P0.4 safety).
+  is.cb.null <- base::identical(curves$null.model, "degree_preserving") || use.cb.maxz
+  if (use.null.gate && is.cb.null && base::is.finite(global.p) && global.p <= alpha) {
+    cb.frozen <- base::isTRUE(curves$chain_frozen)
+    cb.ess <- if (!base::is.null(curves$min_ess)) curves$min_ess else NA_real_
+    cb.nperm <- if (!base::is.null(cal.obj) && !base::is.null(cal.obj$n_perm)) {
+      cal.obj$n_perm
+    } else if (!base::is.null(curves$mc_n_perm) && base::is.finite(curves$mc_n_perm)) {
+      curves$mc_n_perm
+    } else {
+      20L
+    }
+    cb.ess.min <- base::min(10, 0.25 * cb.nperm)
+    if (cb.frozen || (!base::is.na(cb.ess) && cb.ess < cb.ess.min)) {
+      base::warning(
+        "Fixed-degree Curveball null chain did not mix reliably (chain_frozen = ", cb.frozen,
+        ", min_ess = ", if (base::is.na(cb.ess)) "NA" else base::round(cb.ess, 2),
+        " < ", cb.ess.min, "); abstaining from edge selection. ",
+        "Consider larger n.perm, a focused top.m domain, or null.model = 'within_target'."
+      )
+      for (j in base::seq_len(n.rep)) {
+        all.fin <- base::c(curves$shell_excess[, j], curves$cum_excess[, j])
+        all.fin <- all.fin[base::is.finite(all.fin)]
+        peak.excess[j] <- if (base::length(all.fin) > 0L) base::max(all.fin) else 0
+        tau.used[j] <- if (thr.spec$auto) NA_real_ else thr.spec$value
+      }
+      return(base::list(
+        n.ge = n.ge, tau.used = tau.used, peak.excess = peak.excess,
+        global_p_value = NA_real_, log_global_p_value = NA_real_, status = "unreliable_null_mixing"
+      ))
+    }
+  }
   if (use.null.gate && has.exact.p && base::is.finite(global.p) && global.p > alpha) {
     for (j in base::seq_len(n.rep)) {
       all.fin <- base::c(curves$shell_excess[, j], curves$cum_excess[, j])

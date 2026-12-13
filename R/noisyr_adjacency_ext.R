@@ -2436,6 +2436,17 @@ calculate_regulator_reproducibility <- function(
       ok <- (sa > 1e-12) & (sb > 1e-12)
       out <- base::matrix(0, ns, ns)
       out[ok] <- C.ac[ok] / base::sqrt(sa[ok] * sb[ok])
+      # Recompute numerically marginal cells directly on common support (avoids 1 - Va^2 cancellation)
+      marg <- base::which((drop.a | drop.b) & (sa < 1e-4 | sb < 1e-4), arr.ind = TRUE)
+      if (base::nrow(marg) > 0L) {
+        for (mi in base::seq_len(base::nrow(marg))) {
+          ii <- marg[mi, 1L]; jj <- marg[mi, 2L]
+          ex <- base::unique(stats::na.omit(base::c(sc.sub[ii], sc.sub[jj])))
+          va <- Ua[-ex, ii]; vb <- Ub[-ex, jj]
+          na2 <- base::sum(va * va); nb2 <- base::sum(vb * vb)
+          out[ii, jj] <- if (na2 > 0 && nb2 > 0) base::sum(va * vb) / base::sqrt(na2 * nb2) else 0
+        }
+      }
       return(base::pmin(base::pmax(out, -1), 1))
     }
     ne.a.m <- base::matrix(base::rep(ne.sub, times = ns), ns, ns)
@@ -2449,6 +2460,17 @@ calculate_regulator_reproducibility <- function(
     ok <- (n.com >= 2) & (sa > 1e-12) & (sb > 1e-12)
     out <- base::matrix(0, ns, ns)
     out[ok] <- (C.ac[ok] - (Va[ok] * Vb[ok]) / n.com[ok]) / base::sqrt(sa[ok] * sb[ok])
+    marg <- base::which((drop.a | drop.b) & (n.com >= 2) & (sa < 1e-4 | sb < 1e-4), arr.ind = TRUE)
+    if (base::nrow(marg) > 0L) {
+      for (mi in base::seq_len(base::nrow(marg))) {
+        ii <- marg[mi, 1L]; jj <- marg[mi, 2L]
+        ex <- base::unique(stats::na.omit(base::c(sc.sub[ii], sc.sub[jj])))
+        va <- Ua[-ex, ii]; vb <- Ub[-ex, jj]
+        va <- va - base::mean(va); vb <- vb - base::mean(vb)
+        na2 <- base::sum(va * va); nb2 <- base::sum(vb * vb)
+        out[ii, jj] <- if (na2 > 1e-24 && nb2 > 1e-24) base::sum(va * vb) / base::sqrt(na2 * nb2) else 0
+      }
+    }
     base::pmin(base::pmax(out, -1), 1)
   }
 
@@ -2477,10 +2499,9 @@ calculate_regulator_reproducibility <- function(
       nz.r <- raw.nz.mat[deg.ord, r]
       act.r <- active.mat[deg.ord, r]
       ne.r <- n.elig.vec[deg.ord]
-      # Saturated (all eligible targets nonzero) share key -1L even when self-exclusion
-      # shifts n_elig by 1; inactive regulators in replicate r get key -2L; sparse active
-      # regulators match their exact integer active target count nz.r!
-      dk <- base::ifelse(!act.r, -2L, base::ifelse(nz.r >= ne.r, -1L, nz.r))
+      # Exact per-replicate integer active-degree key (-2L for inactive regulators in rep r;
+      # exact integer nz.r for every active regulator, without pooling distinct saturated degrees).
+      dk <- base::ifelse(!act.r, -2L, nz.r)
       deg.keys[, r] <- dk
       ord.r <- base::order(dk, base::seq_len(n.v))
       dk.s <- dk[ord.r]
@@ -2596,8 +2617,21 @@ calculate_regulator_reproducibility <- function(
         n.adapt.refined <- 0L
         n.exact.used <- 0L
         any.cal <- FALSE
+        # Guard degenerate <2-coordinate common support for Pearson/Spearman under exclude.self
+        # (e.g. nc <= 3 with overlapping self-targets: off-diagonal cor is undefined while diagonal has 2 coords).
+        degen.cor.support <- method %in% c("pearson", "spearman") && base::isTRUE(exclude.self) && nc < 4L
         for (ei in base::seq_len(n.act)) {
           i <- deg.ord[ei]
+          if (degen.cor.support && !base::is.na(self.col[i]) &&
+              base::any(!base::is.na(self.col[deg.ord]) & self.col[deg.ord] != self.col[i])) {
+            n.null.pairs[i] <- 0L
+            perm.method[i] <- "insufficient_null_support"
+            exact.min.p[i] <- NA_real_
+            mc.min.p[i] <- NA_real_
+            min.att.p[i] <- NA_real_
+            cal.status[i] <- "insufficient_null_support"
+            next
+          }
           m.ex <- reg.res$m_exact[ei]
           drw <- reg.res$n_draws[ei]
           exc <- reg.res$exceed[ei]

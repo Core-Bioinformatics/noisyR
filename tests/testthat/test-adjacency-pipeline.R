@@ -1886,4 +1886,49 @@ test_that("Wave 9: exact degree-group regulator QC, watched Curveball, parity-sp
   coords_mix <- cbind(c(0, 1e9, 1e9 + 1, 1e9 + 2), 0)
   sp_mix <- split_spatial_blocks(coords_mix, n.rep = 2L, groups = c("a", "a", "b", "b"), seed = 1L)
   expect_equal(attr(sp_mix, "min_cross_fold_dist"), 1, tolerance = 1e-12)
+
+  # 11. Wave 9.1: literal integer-degree group (no saturated-degree pooling), 3-target cor abstention,
+  #     marginal 1-coord cosine dense==sparse parity, frozen Curveball abstention, and exact DP <= 2048
+  set.seed(23)
+  x_sat <- matrix(stats::rnorm(40), 5, 8, dimnames = list(c("g1", "g2", "r3", "r4", "r5"), paste0("g", 1:8)))
+  qc_sat <- calculate_regulator_reproducibility(rep(list(x_sat), 3), center.targets = FALSE)
+  expect_identical(qc_sat$perm_method[1:2], c("insufficient_null_support", "insufficient_null_support"))
+  expect_equal(sum(qc_sat$reproducible), 0L)
+
+  x33 <- matrix(1:3, 3, 3, byrow = TRUE)
+  for (meth in c("pearson", "spearman")) {
+    qc33 <- calculate_regulator_reproducibility(rep(list(x33), 4), method = meth, center.targets = FALSE)
+    expect_equal(sum(qc33$reproducible), 0L)
+    expect_true(all(qc33$perm_method == "insufficient_null_support"))
+  }
+
+  x_c1 <- matrix(c(1e4, 1, 1), 3, 3, byrow = TRUE)
+  qc_cd <- calculate_regulator_reproducibility(rep(list(x_c1), 8), method = "cosine", center.targets = FALSE, n.perm = 6561L)
+  qc_cs <- calculate_regulator_reproducibility(rep(list(Matrix::Matrix(x_c1, sparse = TRUE)), 8), method = "cosine", center.targets = FALSE, n.perm = 6561L)
+  expect_equal(qc_cd$p_value, qc_cs$p_value, tolerance = 1e-12)
+  expect_equal(sum(qc_cd$reproducible), 0L)
+
+  # Frozen Curveball chain MUST abstain rather than emit a false significant selection
+  m_frz <- rbind(M4_ex, matrix(1, 2, 4))
+  dimnames(m_frz) <- list(paste0("r", 1:6), paste0("r", 1:4))
+  e_frz <- prepare_adjacency_edges(list(m_frz, m_frz), symmetric = FALSE, exclude.self = TRUE, weight.mode = "signed")
+  z_frz <- calculate_edge_topset(e_frz, grid.k = 15, delta = 0, null.model = "degree_preserving", n.perm = 199L, seed = 366L)
+  expect_warning(
+    sel_frz <- adjacency_edges_from_curves(z_frz, e_frz, similarity.threshold = 0.3),
+    "did not mix reliably"
+  )
+  expect_identical(sel_frz$n.edges, 0L)
+  expect_identical(sel_frz$status, "unreliable_null_mixing")
+
+  # Exact stratified DP covers low-variance mixed lattice S_need = 1048 <= 2048 without reversal
+  h_m <- 520L; q_m <- 1075L; n_m <- 250L
+  xm <- ym <- matrix(0, n_m, h_m + q_m)
+  xm[, 1:h_m] <- -1; xm[1, 1:h_m] <- 1
+  ym[, 1:h_m] <- 1; ym[2, 1:h_m] <- -1
+  xm[1, h_m + 1:q_m] <- 1; ym[2, h_m + 1:q_m] <- 1
+  ym[2, h_m + 1:8] <- 0; ym[1, h_m + 1:8] <- 1
+  em <- prepare_adjacency_edges(list(xm, ym), symmetric = FALSE, exclude.self = FALSE, weight.mode = "signed")
+  zm <- calculate_edge_topset(em, grid.k = h_m * n_m + q_m, delta = 0, null.model = "within_target")
+  expect_gt(zm$global_p_value, 0.05)
+  expect_identical(adjacency_edges_from_curves(zm, em, similarity.threshold = 1e-5)$n.edges, 0L)
 })

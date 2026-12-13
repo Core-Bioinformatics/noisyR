@@ -2510,8 +2510,9 @@ static double exact_unsigned_sum_upper_tail_log(
   int64_t S_need = S - S_det;
   if (S_need <= 0LL) { *method_out = PVAL_METHOD_EXACT; return 0.0; }
   if (S_need > S_cap) { *method_out = PVAL_METHOD_EXACT; return R_NegInf; }
+  int64_t S_miss64 = S_cap - S_need;
 
-  if (S_need <= 1024LL) {
+  if (S_need <= 2048LL && S_need <= S_miss64) {
     int Sn = (int)S_need;
     *method_out = PVAL_METHOD_EXACT;
     double *cur = dp_a;
@@ -2570,9 +2571,8 @@ static double exact_unsigned_sum_upper_tail_log(
     return (log_tail > 0.0) ? 0.0 : log_tail;
   }
 
-  /* Exact complementary DP on misses Z_k = h_max - H_k when S_miss = S_cap - S_need <= 1024 */
-  int64_t S_miss64 = S_cap - S_need;
-  if (S_miss64 <= 1024LL) {
+  /* Exact complementary DP on misses Z_k = h_max - H_k when S_miss = S_cap - S_need <= 2048 */
+  if (S_miss64 <= 2048LL) {
     int S_miss = (int)S_miss64;
     *method_out = PVAL_METHOD_EXACT_COMPLEMENT;
     if (S_miss == 0) {
@@ -3709,12 +3709,12 @@ SEXP noisyr_topset_overlap_c(
   double *cu_hits = (double *) checked_r_alloc(RG, sizeof(double));
 
   /* Scratch buffers for exact log-space discrete convolution (size 1026) */
-  double *dp_a   = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *dp_b   = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *lpmf_k = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *lsuf_k = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *tmp_hp = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *tmp_hm = (double *) checked_r_alloc(1026u, sizeof(double));
+  double *dp_a   = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *dp_b   = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *lpmf_k = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *lsuf_k = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *tmp_hp = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *tmp_hm = (double *) checked_r_alloc(2050u, sizeof(double));
   double *M_tmp  = (double *) checked_r_alloc((size_t)R, sizeof(double));
   double *Mp_tmp = (double *) checked_r_alloc((size_t)R, sizeof(double));
   double *Mn_tmp = (double *) checked_r_alloc((size_t)R, sizeof(double));
@@ -3997,8 +3997,9 @@ static double exact_stratified_tail_log(
   int64_t S_need = S_obs - S_det;
   if (S_need <= 0LL) { *method_out = PVAL_METHOD_EXACT; return 0.0; }
   if (S_need > S_cap) { *method_out = PVAL_METHOD_EXACT; return R_NegInf; }
+  int64_t S_miss64 = S_cap - S_need;
 
-  if (S_need <= 1024LL) {
+  if (S_need <= 2048LL && S_need <= S_miss64) {
     int Sn = (int)S_need;
     *method_out = PVAL_METHOD_EXACT;
     double *cur = dp_a;
@@ -4126,8 +4127,7 @@ static double exact_stratified_tail_log(
     return (log_tail > 0.0) ? 0.0 : log_tail;
   }
 
-  int64_t S_miss64 = S_cap - S_need;
-  if (S_miss64 <= 1024LL) {
+  if (S_miss64 <= 2048LL) {
     int S_miss = (int)S_miss64;
     *method_out = PVAL_METHOD_EXACT_COMPLEMENT;
     double *cur = dp_a;
@@ -4641,12 +4641,12 @@ SEXP noisyr_topset_stratified_c(
   double *sh_hits = (double *) checked_r_alloc(RG, sizeof(double));
   double *cu_hits = (double *) checked_r_alloc(RG, sizeof(double));
 
-  double *dp_a   = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *dp_b   = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *lpmf_k = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *lsuf_k = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *tmp_hp = (double *) checked_r_alloc(1026u, sizeof(double));
-  double *tmp_hm = (double *) checked_r_alloc(1026u, sizeof(double));
+  double *dp_a   = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *dp_b   = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *lpmf_k = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *lsuf_k = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *tmp_hp = (double *) checked_r_alloc(2050u, sizeof(double));
+  double *tmp_hm = (double *) checked_r_alloc(2050u, sizeof(double));
 
   const int R_other = R - 1;
   memset(ref_sh_tot, 0, (size_t)S * sizeof(double));
